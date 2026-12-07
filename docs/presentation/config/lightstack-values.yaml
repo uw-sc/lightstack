@@ -1,0 +1,63 @@
+# Lightstack for the presentation: one node, real VMs, SQLite.
+#
+# Chart: oci://registry:5000/charts/lightstack, its highest release (no --version)
+# Image: registry:5000/lightstack:latest, pulled on every pod start
+#
+# The install command: ../INSTALL.md.
+# The node's Kubernetes name must equal nodeSelector below.
+#
+# The two secrets stay out of this file and are passed with --set at install.
+# A new jwtSecret invalidates every issued token.
+
+image:
+  repository: registry:5000/lightstack
+  tag: latest
+  pullPolicy: Always
+
+deploymentMode: single-node
+
+# SQLite file on the node, beside (not inside) the VM/volume/image trees.
+database:
+  url: sqlite:///var/lib/lightstack/db/lightstack.db
+
+# SQLite needs the pod pinned to one node. Must match `kubectl get nodes`.
+nodeSelector:
+  kubernetes.io/hostname: lightstack-demo
+
+secrets:
+  adminUser: admin
+  # jwtSecret and adminPassword: --set at install, see above.
+
+# Real mode on every service.
+nova:
+  libvirtMode: real
+neutron:
+  networkingMode: iptables
+  securityGroupMode: iptables
+cinder:
+  storageMode: local
+glance:
+  # Caveat: deleting the last server booted from an image also deletes that image's
+  # data (Nova's base-image reclaim removes the file local Glance stores it in). The
+  # image stays "active" but no longer boots. Re-upload it before booting again.
+  storageMode: local
+
+realMode:
+  enabled: true
+  # APIs listen on the node's own address: 35357, 8774, 9696, 8776, 9292, 8775.
+  hostNetwork: true
+  # Default socket path lets the binary pick virtqemud-sock or libvirt-sock.
+  libvirtSocketPath: /var/run/libvirt/libvirt-sock
+  hostStoragePath: /var/lib/lightstack
+
+# Namespace is labelled with kubectl at install; a chart-rendered Namespace would clash
+# with the one `kubectl create namespace` made.
+podSecurity:
+  applyPrivilegedNamespaceLabel: false
+
+# noVNC console on the node's port 6080. The proxy image comes from registry:5000, a copy of
+# bonigarcia/novnc:1.3.0 with the same digest, so the chart's digest pin still holds.
+consoleProxy:
+  enabled: true
+  image:
+    repository: registry:5000/novnc

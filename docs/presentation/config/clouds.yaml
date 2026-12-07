@@ -1,0 +1,15 @@
+# OpenStack client settings for the presentation's Lightstack.
+#
+# Replace CHANGE-ME with the admin password from INSTALL.md, step 1, then copy the file to
+# ~/.config/openstack/clouds.yaml. The client reads it from there; with one cloud in it, no
+# OS_CLOUD is needed.
+clouds:
+  lightstack-demo:
+    auth:
+      auth_url: http://192.168.122.11:35357/v3
+      username: admin
+      password: CHANGE-ME
+      project_name: default
+      user_domain_name: Default
+      project_domain_name: Default
+    identity_api_version: 3

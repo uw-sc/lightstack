@@ -1,0 +1,20 @@
+# Horizon for the presentation: the dashboard in front of the demo's Lightstack.
+#
+# Chart: oci://registry:5000/charts/lightstack-horizon, its highest release
+# The install command: ../INSTALL.md, step 2.
+#
+# The session-signing secret stays out of this file and is passed with --set at install.
+
+# Horizon calls Lightstack at the node's address, from inside the cluster. Lightstack builds the
+# service catalog and the console links from that address, so the browser has to reach it too.
+lightstack:
+  host: 192.168.122.11
+
+# Copies in registry:5000 of quay.io/openstack.kolla/horizon and docker.io/library/memcached,
+# under the chart's own tags.
+horizon:
+  image:
+    repository: registry:5000/kolla/horizon
+memcached:
+  image:
+    repository: registry:5000/memcached

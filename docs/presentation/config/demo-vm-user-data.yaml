@@ -1,0 +1,22 @@
+#cloud-config
+# User data for the presentation's instance demo-vm (../USECASE-CLI.md, step 7).
+#
+# Before booting, set access_key and secret_key to the pair step 6 printed. Each run of step 6
+# creates a new pair, so update them on every clean rerun. host_base and host_bucket are the
+# node's address with the relay's port 7480; change them only on another node.
+package_update: true
+packages:
+  - s3cmd
+  - iputils-ping
+write_files:
+  - path: /home/ubuntu/.s3cfg
+    owner: ubuntu:ubuntu
+    permissions: "0600"
+    defer: true
+    content: |
+      [default]
+      access_key = CHANGE-ME
+      secret_key = CHANGE-ME
+      host_base = 192.168.122.11:7480
+      host_bucket = 192.168.122.11:7480
+      use_https = False

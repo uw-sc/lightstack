@@ -1,0 +1,35 @@
+# Ceph configuration for the presentation's RGW: S3 authentication through Lightstack's Keystone.
+#
+# Rook reads this ConfigMap into every Ceph daemon of the cluster in minikube profile `rook`.
+# The RGW reads it only at start, so it is restarted after this is applied (../INSTALL.md, step 3).
+#
+# envsubst fills in Keystone's URL and the admin password at apply time, so the password never lands
+# in this file. The apply command is in ../INSTALL.md, step 3.
+#
+# The first two settings keep Ceph healthy on one node; setup-rook-rgw.sh sets them too. The rest:
+# - admin user/password/project/domain: the RGW signs in to Keystone itself before it may ask
+#   /v3/s3tokens whether an EC2 key is valid.
+# - implicit tenants = s3: each project gets its own bucket namespace.
+# - token cache size = 0: a deleted EC2 credential is refused on the next request.
+# The RGW's own S3 user (lightstack) keeps working: the RGW looks up local users first.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: rook-config-override
+  namespace: rook-ceph
+data:
+  config: |
+    [global]
+    osd pool default size = 2
+    osd crush chooseleaf type = 0
+    rgw s3 auth use keystone = true
+    rgw keystone url = http://192.168.122.11:35357
+    rgw keystone api version = 3
+    rgw keystone implicit tenants = s3
+    rgw keystone accepted roles = admin,member,reader
+    rgw keystone verify ssl = false
+    rgw keystone admin user = admin
+    rgw keystone admin password = CHANGE-ME
+    rgw keystone admin project = default
+    rgw keystone admin domain = Default
+    rgw keystone token cache size = 0
