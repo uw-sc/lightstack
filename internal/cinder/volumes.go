@@ -754,26 +754,29 @@ func (svc *Service) CreateVolume(c *gin.Context) {
 	})
 }
 
-// ListVolumes lists all volumes (brief)
-// volumeListScope decides the project predicate for the volume listings (the
-// summary and the detail variant share it): cinder's cross-project semantics
-// are all_tenants (every project, admin-only — `volume list --all-projects`)
-// and project_id (that one project, admin-only — `volume list --project`).
-// Both are IGNORED for non-administrators, whose listing stays their own
-// project — upstream ignores administrator-only query parameters the same
-// way nova's all_tenants does (FR-005b, SPEC-031). Before this, an admin's
-// --project filter was silently dropped and the ADMIN's volumes were
-// presented as the target project's.
-func volumeListScope(c *gin.Context) (tenant string, allTenants bool) {
-	if !common.HasRole(c, common.RoleAdmin) {
-		return "", false
+// listScope adds a Cinder listing's project predicate on column to f, and reports whether the
+// listing crosses projects. Cinder's cross-project semantics are all_tenants (every project,
+// `--all-projects`) and project_id (that one project, `--project`), for administrators only; both are
+// IGNORED for everyone else, whose listing stays their own project, as upstream ignores
+// administrator-only query parameters the way nova's all_tenants does (FR-005b, SPEC-031). OSC sends
+// all_tenants together with project_id for --project, and the explicit project wins: all_tenants
+// enables cross-project access, it does not discard the requested scope. A deleted project's volumes,
+// snapshots and groups are found this way (SPEC-035 FR-027).
+func listScope(c *gin.Context, f *common.SQLFilter, column string) (crossProject bool) {
+	tenant, all := "", false
+	if common.HasRole(c, common.RoleAdmin) {
+		tenant, all = c.Query("project_id"), common.QueryFlag(c, "all_tenants")
 	}
-	// OSC sends all_tenants together with project_id for --project. Keep
-	// the explicit project filter: all_tenants enables cross-project access,
-	// it does not discard the requested scope.
-	return c.Query("project_id"), common.QueryFlag(c, "all_tenants")
+	switch {
+	case tenant != "":
+		f.Eq(column+"::text", tenant)
+	case !all:
+		f.Eq(column, c.GetString("project_id"))
+	}
+	return all || tenant != ""
 }
 
+// ListVolumes lists all volumes (brief)
 func (svc *Service) ListVolumes(c *gin.Context) {
 	projectID := c.GetString("project_id")
 
@@ -792,14 +795,7 @@ func (svc *Service) ListVolumes(c *gin.Context) {
 	}
 
 	f := &common.SQLFilter{}
-	volTenant, volAllTenants := volumeListScope(c)
-	volCrossProject := volAllTenants || volTenant != ""
-	switch {
-	case volTenant != "":
-		f.Eq("project_id::text", volTenant)
-	case !volAllTenants:
-		f.Eq("project_id", projectID)
-	}
+	volCrossProject := listScope(c, f, "project_id")
 
 	// Marker-based pagination over the SAME total order the ORDER BY uses. Resolving the marker to
 	// `created_at < $n` excluded every volume sharing its timestamp rather than only those before it,
@@ -885,14 +881,7 @@ func (svc *Service) ListVolumesDetail(c *gin.Context) {
 	}
 
 	f := &common.SQLFilter{}
-	volTenant, volAllTenants := volumeListScope(c)
-	volCrossProject := volAllTenants || volTenant != ""
-	switch {
-	case volTenant != "":
-		f.Eq("v.project_id::text", volTenant)
-	case !volAllTenants:
-		f.Eq("v.project_id", projectID)
-	}
+	volCrossProject := listScope(c, f, "v.project_id")
 
 	// Marker paging over a TOTAL order. This ordered by v.created_at alone, which is not unique, so
 	// ties had no defined relative order and two identical requests could return them differently —
@@ -1307,18 +1296,22 @@ func serializeSnapshot(s snapshotRow) gin.H {
 	}
 }
 
-// DeleteVolume deletes a volume
+// DeleteVolume deletes a volume: the caller's own, or any project's by id for an administrator, a
+// deleted project's included (SPEC-035 FR-027). A name resolves in the caller's project only, as on
+// show.
 func (svc *Service) DeleteVolume(c *gin.Context) {
-	volumeID := c.Param("id")
+	ref := c.Param("id")
 	projectID := c.GetString("project_id")
 
-	// Check if volume is attached (support lookup by ID or name)
+	// Check if volume is attached
+	var volumeID string
 	var attachedTo sql.NullString
 	var status string
 	err := svc.pool.QueryRow(c.Request.Context(),
-		"SELECT attached_to_instance_id, status FROM volumes WHERE project_id = $2 AND ((id::text = $1) OR (name = $1))",
-		volumeID, projectID,
-	).Scan(&attachedTo, &status)
+		"SELECT id::text, attached_to_instance_id, status FROM volumes WHERE (id::text = $1 AND "+
+			common.OwnerOrAdmin("project_id", "$2", "$3")+") OR (name = $1 AND project_id = $2) LIMIT 1",
+		ref, projectID, common.HasRole(c, common.RoleAdmin),
+	).Scan(&volumeID, &attachedTo, &status)
 
 	if errors.Is(err, database.ErrNoRows) {
 		common.SendError(c, common.NewNotFoundError("volume"))
@@ -1328,7 +1321,7 @@ func (svc *Service) DeleteVolume(c *gin.Context) {
 	// zero-valued, skip both the attach and snapshot guards, and destroy the backing
 	// store below on nothing worse than a transient DB error.
 	if err != nil {
-		log.Error().Err(err).Str("operation", "delete_volume_lookup").Str("volume_id", volumeID).Msg("failed to look up volume")
+		log.Error().Err(err).Str("operation", "delete_volume_lookup").Str("volume_id", ref).Msg("failed to look up volume")
 		common.SendError(c, common.NewInternalServerError("failed to delete volume"))
 		return
 	}
@@ -1370,11 +1363,8 @@ func (svc *Service) DeleteVolume(c *gin.Context) {
 		return
 	}
 
-	// Delete from database
-	_, err = svc.pool.Exec(c.Request.Context(),
-		"DELETE FROM volumes WHERE id = $1 AND project_id = $2",
-		volumeID, projectID,
-	)
+	// Delete from database; the lookup above has already decided the caller may.
+	_, err = svc.pool.Exec(c.Request.Context(), "DELETE FROM volumes WHERE id = $1", volumeID)
 	if err != nil {
 		log.Error().Err(err).Str("operation", "delete_volume_db").Str("volume_id", volumeID).Msg("failed to delete volume from database")
 		common.SendError(c, common.NewInternalServerError("failed to delete volume"))
@@ -1971,14 +1961,13 @@ func (svc *Service) finaliseSnapshot(ctx context.Context, spec snapshotSpec) err
 
 // ListSnapshotsDetail is an alias that works with both URL patterns
 func (svc *Service) ListSnapshotsDetail(c *gin.Context) {
-	projectID := c.GetString("project_id")
-
+	f := &common.SQLFilter{}
+	listScope(c, f, "project_id")
 	rows, err := svc.pool.Query(c.Request.Context(), `
 		SELECT id, name, COALESCE(description, ''), volume_id, size_gb, status, created_at
-		FROM snapshots
-		WHERE project_id = $1
+		FROM snapshots`+f.Where()+`
 		ORDER BY created_at DESC, id DESC
-	`, projectID)
+	`, f.Args()...)
 
 	if err != nil {
 		log.Error().Err(err).Str("operation", "list_snapshots_detail").Msg("failed to query snapshots")
@@ -2047,14 +2036,13 @@ func (svc *Service) GetDefaultVolumeType(c *gin.Context) {
 
 // ListSnapshots lists all snapshots
 func (svc *Service) ListSnapshots(c *gin.Context) {
-	projectID := c.GetString("project_id")
-
+	f := &common.SQLFilter{}
+	listScope(c, f, "project_id")
 	rows, err := svc.pool.Query(c.Request.Context(), `
 		SELECT id, name, COALESCE(description, ''), volume_id, size_gb, status, created_at
-		FROM snapshots
-		WHERE project_id = $1
+		FROM snapshots`+f.Where()+`
 		ORDER BY created_at DESC, id DESC
-	`, projectID)
+	`, f.Args()...)
 
 	if err != nil {
 		log.Error().Err(err).Str("operation", "list_snapshots").Msg("failed to query snapshots")
@@ -2157,7 +2145,8 @@ func (svc *Service) GetSnapshot(c *gin.Context) {
 	})
 }
 
-// DeleteSnapshot deletes a snapshot
+// DeleteSnapshot deletes a snapshot: the caller's own, or any project's for an administrator, a
+// deleted project's included (SPEC-035 FR-027).
 func (svc *Service) DeleteSnapshot(c *gin.Context) {
 	snapshotID := c.Param("id")
 	projectID := c.GetString("project_id")
@@ -2171,8 +2160,8 @@ func (svc *Service) DeleteSnapshot(c *gin.Context) {
 	// Get volume ID
 	var volumeID, status string
 	err := svc.pool.QueryRow(c.Request.Context(),
-		"SELECT volume_id, status FROM snapshots WHERE id = $1 AND project_id = $2",
-		snapshotID, projectID,
+		"SELECT volume_id, status FROM snapshots WHERE id = $1 AND "+common.OwnerOrAdmin("project_id", "$2", "$3"),
+		snapshotID, projectID, common.HasRole(c, common.RoleAdmin),
 	).Scan(&volumeID, &status)
 
 	if errors.Is(err, database.ErrNoRows) {
@@ -2197,11 +2186,8 @@ func (svc *Service) DeleteSnapshot(c *gin.Context) {
 		return
 	}
 
-	// Delete from database
-	_, err = svc.pool.Exec(c.Request.Context(),
-		"DELETE FROM snapshots WHERE id = $1 AND project_id = $2",
-		snapshotID, projectID,
-	)
+	// Delete from database; the lookup above has already decided the caller may.
+	_, err = svc.pool.Exec(c.Request.Context(), "DELETE FROM snapshots WHERE id = $1", snapshotID)
 	if err != nil {
 		log.Error().Err(err).Str("operation", "delete_snapshot_db").Str("snapshot_id", snapshotID).Msg("failed to delete snapshot from database")
 		common.SendError(c, common.NewInternalServerError("failed to delete snapshot"))
