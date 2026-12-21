@@ -1,23 +1,14 @@
 <!--
 SYNC IMPACT REPORT — constitution amendment
 ===========================================
-Version change: 2.0.0 → 2.1.0 (MINOR — Article I's necessity limit admits a security ground;
-entries 6, 7 and 8 in the Known Divergences register; refined 2026-12-21: Article II's reservation
-exception, limit 4, covers a live process's failed removal).
+Version change: 2.1.0 → 2.2.0 (MINOR — entry 9 in the Known Divergences register).
 
-Modified principles:
-  - I. OpenStack API Compatibility — the exception's first limit (Necessity) gains a third ground:
-    matching upstream would leave open an attack that a rule of upstream's own exists to stop. The
-    other three limits are unchanged.
-  - II. Synchronous Operations — the reservation exception's fourth limit: the periodic pass also
-    corrects a reservation a live process's request left when its removal failed, once no request of
-    that process holds it; a held reservation is never touched (refined 2026-12-21).
+Modified principles: none. Article I's four limits are unchanged.
 
 Changed sections:
-  - Known Divergences from Upstream: entry 6, a `web-download` image import answers `202` after the
-    fetch (SPEC-038 FR-021); entry 7, image imports refuse unspecified addresses (SPEC-038 FR-022);
-    entry 8, an image a stopped process left mid-write becomes `killed` (SPEC-038 FR-020).
-  - Amendment Log: entry for v2.1.0.
+  - Known Divergences from Upstream: entry 9, Network's router-interface and trunk-subport member
+    actions require the member persona (SPEC-039 FR-017b).
+  - Amendment Log: entry for v2.2.0.
 
 Added sections: none.
 Removed sections: none.
@@ -28,12 +19,12 @@ Template deferral check (templates are never edited — report only):
   - ✅ $HOME/.specify/templates/spec-template.md, tasks-template.md — no register entry named.
 
 Runtime guidance updated in the repo:
-  - docs/specs/038-image-release-api/ — spec (FR-020, FR-021, FR-022), plan (Constitution Check),
-    research (R9, R10, R12).
-  - ✅ docs/UPGRADING.md — the synchronous `web-download` answer, the refused unspecified
-    addresses and the `killed` correction.
+  - docs/specs/039-block-storage-release-api/ — spec (FR-017b, Known findings, Clarifications),
+    plan (Constitution Check), research (R15).
+  - ⚠ docs/UPGRADING.md — states the refused member actions with SPEC-039's other client-visible
+    changes (FR-021), at implementation.
 
-Follow-up TODOs (carried from v2.0.0):
+Follow-up TODOs (carried from v2.1.0):
   - ⚠ CLAUDE.md "The Nine Articles (Constitution)" and .claude/memory/constitution.md (v1.0,
     "Library-First" …) still describe a different, generic document (flagged since v1.2.0; unchanged
     here — needs a decision).
@@ -309,6 +300,7 @@ defect or an undocumented departure, and both are bugs.
 | 6 | An image import with the `web-download` method answers `202` once the fetch has ended: the image is `active`, or back in `queued` after a failed fetch. The request lasts as long as the fetch | `202` at once; a background task fetches, and the image reads `importing` meanwhile | Not implementable here: a background fetch is an async worker, which Article II forbids, so the fetch can only run inside the request. Never silent: the answer arrives with the image already `active` or `queued`, which the client reads | SPEC-038 FR-021 |
 | 7 | An image import with the `web-download` method, and an `import` task's `import_from`, refuse a host — named, resolved or a redirect's target — that is an unspecified address (`0.0.0.0`, `::`, IPv4-mapped included), with `400` and the filter's message | Accepted: the filter refuses loopback and link-local addresses only, and the fetch then connects to the local host | Security ground: upstream's filter exists to keep imports off the local host (it refuses loopback), and on Linux a connection to an unspecified address reaches it, so matching upstream leaves that rule's attack open. Never silent: `400` naming the URI, as for any filtered source | SPEC-038 FR-022 |
 | 8 | An image a stopped process left in `saving` or `importing` is set to `killed` by its node's sweep, within two minutes; deleting it reclaims its data | The image stays in `saving` or `importing` until an operator deletes it; upstream has no correction | Not implementable here: a row left in a transitional state by a stopped process breaks Article II's reservation exception (limit 4), which requires its node to set it to its failed state. Never silent: the client reads `killed`, upstream's own status for an image whose upload failed | SPEC-038 FR-020 |
+| 9 | Network's member actions `add_router_interface`, `remove_router_interface` (routers) and `add_subports`, `remove_subports` (trunks) require the member persona on the resource's project; a caller who can see the resource but fails the rule gets `403` "rule:<rule> is disallowed by policy" | The rules are registered as member, but the served (pecan) stack never evaluates policy for member actions: any role on the project may run them, a reader included | Security ground: upstream's own rule exists to keep readers from changing routing and trunk membership, and its served stack leaves that rule unenforced. Never silent: `403` naming the rule | SPEC-039 FR-017b |
 
 **Entry 2 is the cautionary one.** It predates every feature that has examined it, was not introduced
 by any decision anyone recorded, and was found only when a later feature's research read upstream's
@@ -406,6 +398,22 @@ Amendments require:
 - Migration plan for existing deployments
 
 ## Amendment Log
+
+### v2.2.0 — 2026-12-21 — register entry 9 (Article I)
+
+**Rationale**: SPEC-039 (cloud-storage#677) brings every service's policy personas to upstream.
+Neutron registers `add_router_interface`, `remove_router_interface`, `add_subports` and
+`remove_subports` as member rules, but its served stack returns before evaluating policy for member
+actions (`pecan_wsgi/hooks/policy_enforcement.py:89-90`), so upstream lets a reader of the project
+attach and detach router interfaces and trunk subports. Matching that would leave open the attack the
+rule exists to stop, through a gap in upstream's implementation of it: the security ground v2.1.0
+added. Lightstack enforces the registered rule (entry 9).
+
+**Scope**: MINOR. One register entry; no limit changes. Necessity: the security ground. Recorded as
+SPEC-039 FR-017b. Narrow: four action keys on two resources. Never silent: `403` naming the rule.
+
+**Migration plan**: none for deployments. `docs/UPGRADING.md` states that a reader can no longer run
+these actions, with SPEC-039's other persona changes.
 
 ### v2.1.0 — 2026-12-17, refined 2026-12-21 — a security ground for necessity; register entries 6, 7 and 8 (Article I); a live process's failed removal (Article II)
 
@@ -634,4 +642,4 @@ forbidden, and the synchronous-operations rule for API operations is unchanged.
 **Migration plan**: none required. No behaviour changes. One shipped component stops being a deviation,
 and SPEC-025's compute state reconciler and action-history reclamation are permitted on the same terms.
 
-**Version**: 2.1.0 | **Ratified**: 2026-03-13 | **Last Amended**: 2026-12-21
+**Version**: 2.2.0 | **Ratified**: 2026-03-13 | **Last Amended**: 2026-12-21
