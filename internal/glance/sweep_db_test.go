@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"net/http"
-	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -86,7 +85,7 @@ func TestSweepKillsImagesAStoppedProcessLeftMidWrite(t *testing.T) {
 	elsewhere := insertOwner(t, node+"-other", time.Now().Add(-2*reservation.StaleAfter))
 
 	ownLive := claimedImage(t, svc, "importing", node, svc.owner.ID)
-	defer svc.inFlight.hold(ownLive)() // a request of this process is still writing it
+	defer svc.inFlight.Hold(ownLive)() // a request of this process is still writing it
 	saving := claimedImage(t, svc, "saving", node, stopped)
 	importing := claimedImage(t, svc, "importing", node, stopped)
 	untouched := map[string]string{
@@ -122,10 +121,10 @@ func TestKilledImageRefusesDataAndDeletes(t *testing.T) {
 	r := newGlanceTestRouterForService(t, svc)
 	id := claimedImage(t, svc, "killed", svc.owner.Node, "")
 
-	if code, body := doReqBody(r, http.MethodPut, "/images/"+id+"/file", "data", hdr(seededProjectID, "member")); code != http.StatusConflict {
+	if code, body := doReqBody(r, http.MethodPut, "/v2/images/"+id+"/file", "data", hdr(seededProjectID, "member")); code != http.StatusConflict {
 		t.Errorf("upload to a killed image = %d %s; want 409", code, body)
 	}
-	if code, body := doReq(r, http.MethodDelete, "/images/"+id, hdr(seededProjectID, "member")); code != http.StatusNoContent {
+	if code, body := doReq(r, http.MethodDelete, "/v2/images/"+id, hdr(seededProjectID, "member")); code != http.StatusNoContent {
 		t.Fatalf("delete a killed image = %d %s; want 204", code, body)
 	}
 	if storedData(t, svc, id) {
@@ -202,7 +201,7 @@ func TestSweepReturnsOwnLeftoverClaimsToQueued(t *testing.T) {
 	leftSaving := claimedImage(t, svc, "saving", node, self)
 	leftImporting := claimedImage(t, svc, "importing", node, self)
 	held := claimedImage(t, svc, "saving", node, self)
-	defer svc.inFlight.hold(held)()
+	defer svc.inFlight.Hold(held)()
 
 	svc.SweepInterruptedWrites(ctx)
 
@@ -213,49 +212,6 @@ func TestSweepReturnsOwnLeftoverClaimsToQueued(t *testing.T) {
 	}
 	if status, by, owner := claimOf(t, held); status != "saving" || owner.String != self || by.String != node {
 		t.Errorf("held claim = %q, (%v, %v) after the sweep; want it left saving, claimed by this process", status, by, owner)
-	}
-}
-
-// A hold is counted, so a second request's failed claim of an image another request is writing
-// does not release the first's hold.
-func TestInFlightHoldsAreCounted(t *testing.T) {
-	var w writeHolds
-	first := w.hold("img")
-	second := w.hold("img")
-	second()
-	if !w.holds("img") {
-		t.Fatal("releasing one of two holds released the image")
-	}
-	first()
-	if w.holds("img") {
-		t.Fatal("the image is still held after both holds were released")
-	}
-}
-
-// No request can hold an image, and so claim it, between the sweep's check that none holds it and
-// its reset. Otherwise the reset, compare-and-set on the status and this process, would match a
-// retry's live claim: a newer write of the same image by the same process, which then fails, and
-// meanwhile the image would be queued under a live writer.
-func TestNoHoldDuringTheLeftoverReset(t *testing.T) {
-	var w writeHolds
-	release := w.hold("held")
-	defer release()
-	var reset []string
-	w.withUnheld([]string{"held", "left"}, func(unheld []string) {
-		reset = unheld
-		holding := make(chan struct{})
-		go func() {
-			defer w.hold("left")()
-			close(holding)
-		}()
-		select {
-		case <-holding:
-			t.Error("a request held the image while the sweep was resetting it")
-		case <-time.After(100 * time.Millisecond):
-		}
-	})
-	if !slices.Equal(reset, []string{"left"}) {
-		t.Errorf("reset %v; want only the unheld [left]", reset)
 	}
 }
 

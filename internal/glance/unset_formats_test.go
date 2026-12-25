@@ -49,7 +49,7 @@ func TestImageWithUnsetFormatsStaysReadable(t *testing.T) {
 		}
 	}
 
-	code, body := doReq(r, http.MethodGet, "/images", hdr(caller, "member"))
+	code, body := doReq(r, http.MethodGet, "/v2/images", hdr(caller, "member"))
 	if code != http.StatusOK {
 		t.Errorf("list = %d %s; want 200", code, body)
 	} else {
@@ -69,7 +69,7 @@ func TestImageWithUnsetFormatsStaysReadable(t *testing.T) {
 		}
 	}
 
-	code, body = doReq(r, http.MethodGet, "/images/"+imageID, hdr(caller, "member"))
+	code, body = doReq(r, http.MethodGet, "/v2/images/"+imageID, hdr(caller, "member"))
 	if code != http.StatusOK {
 		t.Errorf("show = %d %s; want 200", code, body)
 	} else {

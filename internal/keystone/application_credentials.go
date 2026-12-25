@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"errors"
+	"slices"
 	"time"
 
 	"github.com/cobaltcore-dev/lightstack/internal/database"
@@ -20,10 +21,8 @@ import (
 func (svc *Service) ListApplicationCredentials(c *gin.Context) {
 	userID := c.Param("id")
 
-	// Self-or-admin: credential metadata and role
-	// lists are footprint information.
-	userID, denied := denyIfNotSelfOrAdmin(c, userID)
-	if denied {
+	// The route's rule (self or admin) has passed; validate the id after it (#515).
+	if denyIfMalformedID(c, "user", userID) {
 		return
 	}
 	rows, err := svc.pool.Query(c.Request.Context(), `
@@ -91,14 +90,6 @@ func (svc *Service) ListApplicationCredentials(c *gin.Context) {
 // CreateApplicationCredential creates a new application credential
 func (svc *Service) CreateApplicationCredential(c *gin.Context) {
 	userID := c.Param("id")
-
-	// Self-or-admin: the 201 response hands back the
-	// plaintext secret, and requested roles are stored verbatim — minting one
-	// for another user would be both secret disclosure and impersonation.
-	userID, denied := denyIfNotSelfOrAdmin(c, userID)
-	if denied {
-		return
-	}
 	var req struct {
 		ApplicationCredential struct {
 			Name         string           `json:"name" binding:"required"`
@@ -112,6 +103,13 @@ func (svc *Service) CreateApplicationCredential(c *gin.Context) {
 
 	if err := c.ShouldBindJSON(&req); err != nil {
 		common.SendError(c, common.NewBadRequestError("invalid request body"))
+		return
+	}
+
+	// Upstream's order: the body, then the rule — the user is the caller: upstream's
+	// create_application_credential has no administrator clause, since the 201 hands back the
+	// plaintext secret and the roles are the caller's own — then the id (#515).
+	if !svc.authorize(c, urlUser(c)) || denyIfMalformedID(c, "user", userID) {
 		return
 	}
 
@@ -142,51 +140,12 @@ func (svc *Service) CreateApplicationCredential(c *gin.Context) {
 		}
 	}
 
-	// Resolve the requested roles BEFORE writing anything. With no explicit
-	// list, Keystone carries the creator's token roles into the credential.
-	requestedRoles := req.ApplicationCredential.Roles
-	if len(requestedRoles) == 0 {
-		for _, name := range c.GetStringSlice("roles") {
-			requestedRoles = append(requestedRoles, map[string]any{"name": name})
-		}
-	}
-	// A role entry may
-	// name an id or a name (upstream accepts both); the old code type-asserted
-	// role["id"] unconditionally, so a role given by name only panicked —
-	// recovered by gin as a 500 after the credential row was already committed
-	// (SPEC-031). Unresolvable roles are the caller's error now, and nothing
-	// is written.
-	type resolvedRole struct{ id, name string }
-	var resolved []resolvedRole
-	seenRoles := map[string]bool{}
-	for _, role := range requestedRoles {
-		idStr, _ := role["id"].(string)
-		nameStr, _ := role["name"].(string)
-		var rid, rname string
-		var err error
-		switch {
-		case idStr != "":
-			err = svc.pool.QueryRow(c.Request.Context(),
-				"SELECT id::text, name FROM roles WHERE id = $1", idStr).Scan(&rid, &rname)
-		case nameStr != "":
-			err = svc.pool.QueryRow(c.Request.Context(),
-				"SELECT id::text, name FROM roles WHERE name = $1", nameStr).Scan(&rid, &rname)
-		default:
-			common.SendError(c, common.NewBadRequestError("each role must have an id or name"))
-			return
-		}
-		if err != nil {
-			common.SendError(c, common.NewBadRequestError("application credential references a role that does not exist"))
-			return
-		}
-		if !common.HasRole(c, rname) {
-			common.SendError(c, common.NewBadRequestError("Cannot create an application credential with unassigned role"))
-			return
-		}
-		if !seenRoles[rid] {
-			resolved = append(resolved, resolvedRole{rid, rname})
-			seenRoles[rid] = true
-		}
+	// Resolve the roles BEFORE writing anything: an unresolvable role is the caller's error, and
+	// nothing is written (SPEC-031).
+	resolved, apiErr := svc.credentialRoleSet(c, req.ApplicationCredential.Roles)
+	if apiErr != nil {
+		common.SendError(c, apiErr)
+		return
 	}
 
 	err = database.WithTx(c.Request.Context(), svc.pool, func(tx database.Tx) error {
@@ -255,17 +214,88 @@ func (svc *Service) CreateApplicationCredential(c *gin.Context) {
 	c.JSON(201, gin.H{"application_credential": credential})
 }
 
+// resolvedRole is one role an application credential carries.
+type resolvedRole struct{ id, name string }
+
+// credentialRoleSet resolves the roles a new application credential carries, as upstream's
+// _get_roles (users.py:704-736): the requested ones, or the creator's token roles when none are
+// requested, each with the roles it implies, each held by the token, without duplicates.
+func (svc *Service) credentialRoleSet(c *gin.Context, requested []map[string]any) ([]resolvedRole, *common.OpenStackError) {
+	queue, queued := credentialRoleQueue(c, requested)
+	var resolved []resolvedRole
+	seen := map[string]bool{}
+	for i := 0; i < len(queue); i++ {
+		role, apiErr := svc.lookupCredentialRole(c, queue[i])
+		if apiErr != nil {
+			return nil, apiErr
+		}
+		if seen[role.id] {
+			continue
+		}
+		seen[role.id] = true
+		resolved = append(resolved, role)
+		for _, implied := range common.ImpliedRoles([]string{role.name})[1:] {
+			if !queued[implied] {
+				queued[implied] = true
+				queue = append(queue, map[string]any{"name": implied})
+			}
+		}
+	}
+	return resolved, nil
+}
+
+// credentialRoleQueue is where credentialRoleSet starts: the requested roles, or the creator's token
+// roles when none are requested, and the names among them.
+func credentialRoleQueue(c *gin.Context, requested []map[string]any) ([]map[string]any, map[string]bool) {
+	queue := slices.Clone(requested)
+	if len(queue) == 0 {
+		for _, name := range c.GetStringSlice("roles") {
+			queue = append(queue, map[string]any{"name": name})
+		}
+	}
+	queued := map[string]bool{}
+	for _, role := range queue {
+		if name, _ := role["name"].(string); name != "" {
+			queued[name] = true
+		}
+	}
+	return queue, queued
+}
+
+// lookupCredentialRole resolves one role entry, by id or by name as upstream accepts both, and
+// refuses a role the creator's token does not hold.
+func (svc *Service) lookupCredentialRole(c *gin.Context, entry map[string]any) (resolvedRole, *common.OpenStackError) {
+	var role resolvedRole
+	query, value := "SELECT id::text, name FROM roles WHERE id = $1", entry["id"]
+	if id, _ := value.(string); id == "" {
+		query, value = "SELECT id::text, name FROM roles WHERE name = $1", entry["name"]
+	}
+	if v, _ := value.(string); v == "" {
+		return role, common.NewBadRequestError("each role must have an id or name")
+	}
+	if err := svc.pool.QueryRow(c.Request.Context(), query, value).Scan(&role.id, &role.name); err != nil {
+		return role, common.NewBadRequestError("application credential references a role that does not exist")
+	}
+	if !common.HasRole(c, role.name) {
+		return role, common.NewBadRequestError("Cannot create an application credential with unassigned role")
+	}
+	return role, nil
+}
+
+// appCredentialOwner looks up the owner of an application credential and checks the route's rule on
+// it, as upstream does: the URL user is replaced by the credential's, kept only when no credential
+// matches (users.py:182-215). A missing credential is therefore checked on the URL's user: whoever
+// the rule allows on that user gets its 404. It answers the request and returns false when it
+// refuses.
+func (svc *Service) appCredentialOwner(c *gin.Context, credID string) bool {
+	return svc.authorizeOwned(c, "SELECT user_id FROM application_credentials WHERE id = $1",
+		credID, c.Param("id"), "Application Credential")
+}
+
 // GetApplicationCredential returns a specific application credential
 func (svc *Service) GetApplicationCredential(c *gin.Context) {
-	userID := c.Param("id")
 	credID := c.Param("cred_id")
-
-	// Self-or-admin.
-	userID, denied := denyIfNotSelfOrAdmin(c, userID)
-	if denied {
-		return
-	}
-	if denyIfMalformedID(c, "Application Credential", credID) {
+	if !svc.appCredentialOwner(c, credID) {
 		return
 	}
 
@@ -277,8 +307,8 @@ func (svc *Service) GetApplicationCredential(c *gin.Context) {
 	err := svc.pool.QueryRow(c.Request.Context(), `
 		SELECT id, user_id, project_id, name, description, expires_at, unrestricted
 		FROM application_credentials
-		WHERE id = $1 AND user_id = $2
-	`, credID, userID).Scan(&id, &userIDVal, &projectID, &name, &description, &expiresAt, &unrestricted)
+		WHERE id = $1
+	`, credID).Scan(&id, &userIDVal, &projectID, &name, &description, &expiresAt, &unrestricted)
 
 	if errors.Is(err, database.ErrNoRows) {
 		common.SendError(c, common.NewIdentityNotFoundError("Application Credential", credID))
@@ -320,22 +350,13 @@ func (svc *Service) GetApplicationCredential(c *gin.Context) {
 
 // DeleteApplicationCredential deletes an application credential
 func (svc *Service) DeleteApplicationCredential(c *gin.Context) {
-	userID := c.Param("id")
 	credID := c.Param("cred_id")
-
-	// Self-or-admin: deleting another user's
-	// credential is an availability attack on their automation.
-	userID, denied := denyIfNotSelfOrAdmin(c, userID)
-	if denied {
-		return
-	}
-	if denyIfMalformedID(c, "Application Credential", credID) {
+	if !svc.appCredentialOwner(c, credID) {
 		return
 	}
 
 	result, err := svc.pool.Exec(c.Request.Context(),
-		"DELETE FROM application_credentials WHERE id = $1 AND user_id = $2",
-		credID, userID)
+		"DELETE FROM application_credentials WHERE id = $1", credID)
 
 	if err != nil {
 		log.Error().Err(err).Str("operation", "delete_application_credential").Str("cred_id", credID).Msg("Failed to delete application credential")

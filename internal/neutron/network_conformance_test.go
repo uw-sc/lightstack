@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cobaltcore-dev/lightstack/internal/common/policytest"
 	"github.com/cobaltcore-dev/lightstack/internal/database/dbtest"
 	"github.com/cobaltcore-dev/lightstack/pkg/cache"
 	"github.com/gin-gonic/gin"
@@ -258,11 +259,14 @@ func TestSubnetPoolReportsOwningProjectForSharedPool_DB(t *testing.T) {
 
 	ownerHdr := hdr(tenantA, "member")
 	otherHdr := hdr(tenantB, "member")
+	// A shared pool is an administrator's to create (create_subnetpool:shared); in tenantA, it is
+	// tenantA's.
+	adminHdr := hdr(tenantA, "admin")
 
 	createPool := func(name string, shared bool) string {
 		t.Helper()
 		code, body := doReqBody(r, http.MethodPost, "/v2.0/subnetpools",
-			fmt.Sprintf(`{"subnetpool":{"name":%q,"prefixes":["198.51.100.0/24"],"shared":%t}}`, name, shared), ownerHdr)
+			fmt.Sprintf(`{"subnetpool":{"name":%q,"prefixes":["198.51.100.0/24"],"shared":%t}}`, name, shared), adminHdr)
 		if code != http.StatusCreated {
 			t.Fatalf("create pool %s: code=%d (body=%s)", name, code, body)
 		}
@@ -816,9 +820,7 @@ func TestGetNetworkCacheDoesNotCrossRoles_DB(t *testing.T) {
 		if p := c.GetHeader("X-Test-Project"); p != "" {
 			c.Set("project_id", p)
 		}
-		if roles := c.GetHeader("X-Test-Roles"); roles != "" {
-			c.Set("roles", strings.Split(roles, ","))
-		}
+		c.Set("roles", policytest.HeaderRoles(c))
 	})
 	NewService(testPool, testRelease, "stub", cacheInst).RegisterRoutes(&r.RouterGroup)
 

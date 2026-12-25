@@ -18,11 +18,6 @@ import (
 	"github.com/cobaltcore-dev/lightstack/internal/database"
 )
 
-// UpdateQuotaRequest represents a quota update request
-type UpdateQuotaRequest struct {
-	QuotaSet map[string]int `json:"quota_set"`
-}
-
 // GetQuotaSet returns quota limits and usage for a project
 func (svc *Service) GetQuotaSet(c *gin.Context) {
 	projectID, apiErr := common.QuotaTargetProject(c, svc.pool)
@@ -129,15 +124,9 @@ func (svc *Service) GetQuotaSet(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"quota_set": quotaSet})
 }
 
-// UpdateQuotaSet updates quota limits for a project (admin only)
+// UpdateQuotaSet updates quota limits for a project (os_compute_api:os-quota-sets:update, an
+// administrator's, checked by the route before the body is read)
 func (svc *Service) UpdateQuotaSet(c *gin.Context) {
-	// Admin-only operation. Authorization is checked BEFORE the body is bound so a
-	// non-admin gets 403 rather than a 400 that leaks request-validation detail.
-	if !common.HasRole(c, common.RoleAdmin) {
-		common.SendError(c, common.NewForbiddenError("Policy doesn't allow quota updates to be performed. Admin role required."))
-		return
-	}
-
 	// Resolved exactly as the reads resolve it, so `default` names the same project on
 	// PUT as on GET — the caller's own. Any other target must exist: quotas.project_id
 	// references projects(id), so an unknown project would surface as an FK violation
@@ -148,20 +137,18 @@ func (svc *Service) UpdateQuotaSet(c *gin.Context) {
 		return
 	}
 
-	var req UpdateQuotaRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
-		common.SendError(c, common.NewBadRequestError("invalid request body"))
-		return
+	// The route has checked the body against upstream's schema (quotaUpdateSchema): each resource's
+	// limit an integer from -1, or a string spelling one, and force, which has no meaning here.
+	var req struct {
+		QuotaSet map[string]any `json:"quota_set"`
 	}
-
+	_ = c.ShouldBindJSON(&req)
 	now := time.Now()
-
-	// Update each quota in the request
-	for resource, limit := range req.QuotaSet {
-		// Skip special fields
-		if resource == "id" {
+	for resource, value := range req.QuotaSet {
+		if resource == "force" {
 			continue
 		}
+		limit, _ := schemaInt(value)
 
 		_, err := svc.pool.Exec(c.Request.Context(), `
 			INSERT INTO quotas (project_id, resource, hard_limit, created_at, updated_at)
@@ -185,10 +172,6 @@ func (svc *Service) UpdateQuotaSet(c *gin.Context) {
 // to the defaults by removing its rows, as upstream's delete does (202). The project need not exist:
 // a deleted project's quotas stay until removed this way (SPEC-035 FR-027).
 func (svc *Service) DeleteQuotaSet(c *gin.Context) {
-	if !common.HasRole(c, common.RoleAdmin) {
-		common.SendError(c, common.NewForbiddenError("Policy doesn't allow quota deletes to be performed. Admin role required."))
-		return
-	}
 	projectID, apiErr := common.TargetProjectAllowGone(c, svc.pool)
 	if apiErr != nil {
 		common.SendError(c, apiErr)
@@ -332,23 +315,32 @@ func countUsage(ctx context.Context, pool database.DB, resource, query, arg stri
 // quotas-table overlay and no usage), read from the same source as every other
 // quota view so the values cannot drift (FR-003).
 func (svc *Service) GetQuotaSetDefaults(c *gin.Context) {
-	projectID, apiErr := common.QuotaTargetProject(c, svc.pool)
-	if apiErr != nil && apiErr.StatusCode == http.StatusForbidden {
-		// Upstream's os-quota-sets:defaults is RULE_ANY: anyone may read the defaults, which
-		// are the same for every project, so a non-admin naming another project is not refused.
-		projectID, apiErr = c.GetString("project_id"), nil
-	}
+	projectID, apiErr := svc.defaultsProject(c)
 	if apiErr != nil {
 		common.SendError(c, apiErr)
 		return
 	}
-
 	quotaSet := gin.H{"id": projectID}
 	for resource, limit := range quotaDefaults {
 		quotaSet[resource] = limit
 	}
-
 	c.JSON(http.StatusOK, gin.H{"quota_set": quotaSet})
+}
+
+// defaultsProject is the id the defaults are answered under. Upstream's os-quota-sets:defaults is
+// RULE_ANY: the defaults are the same for every project, answered under the id the path names
+// (quota_sets.py defaults). Its verify_project_id asks Keystone, which shows an administrator every
+// project and refuses anyone else another project's, which upstream takes as valid: so only an
+// administrator's id is looked up.
+func (svc *Service) defaultsProject(c *gin.Context) (string, *common.OpenStackError) {
+	switch projectID := c.Param("id"); {
+	case projectID == "" || projectID == "default":
+		return c.GetString("project_id"), nil
+	case common.HasRole(c, common.RoleAdmin):
+		return common.QuotaTargetProject(c, svc.pool)
+	default:
+		return projectID, nil
+	}
 }
 
 // quotaDefaults holds the default hard limits when no quota row exists in the DB.

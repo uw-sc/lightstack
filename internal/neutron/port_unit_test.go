@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/cobaltcore-dev/lightstack/internal/common"
+	"github.com/cobaltcore-dev/lightstack/internal/common/policytest"
 	"github.com/cobaltcore-dev/lightstack/pkg/networking"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
@@ -84,9 +85,7 @@ func newNeutronTestRouterInMode(mode string) (*gin.Engine, *Service) {
 		if p := c.GetHeader("X-Test-Project"); p != "" {
 			c.Set("project_id", p)
 		}
-		if roles := c.GetHeader("X-Test-Roles"); roles != "" {
-			c.Set("roles", strings.Split(roles, ","))
-		}
+		c.Set("roles", policytest.HeaderRoles(c))
 	})
 	svc := NewService(testPool, testRelease, mode, nil)
 	svc.RegisterNodeRoutes(&r.RouterGroup)
@@ -382,6 +381,22 @@ func TestPortUnitFailuresUndo(t *testing.T) {
 		}
 	})
 
+	// A create bound to a node gives that node the port's chains before a later node fails; the undo
+	// takes them away again, as it takes the port's record.
+	t.Run("a bound create is undone on its node", func(t *testing.T) {
+		rig := newPortRig(t, "stub")
+		g := rig.group(t)
+		h := rig.group(t, `{"direction":"ingress","ethertype":"IPv4","remote_group_id":"`+g+`"}`)
+		q, _ := rig.port(t, h)
+		bind(t, q, portNode2) // its rules expand g: the create converges node 2 after node 1
+		rig.firewalls[portNode2].failFirst(1, errNode)
+		rig.must(t, rig.admin, http.StatusInternalServerError, http.MethodPost, "/v2.0/ports",
+			`{"port":{"network_id":"`+rig.network+`","security_groups":["`+g+`"],"binding:host_id":"`+portNode1+`"}}`)
+		if held := rig.firewalls[portNode1].heldPorts(); len(held) != 0 {
+			t.Errorf("%s holds %v after the create's undo; want no port's chains", portNode1, held)
+		}
+	})
+
 	t.Run("a binding is undone", func(t *testing.T) {
 		rig := newPortRig(t, "stub")
 		p, _ := rig.port(t, rig.group(t, ruleSSH))
@@ -394,6 +409,58 @@ func TestPortUnitFailuresUndo(t *testing.T) {
 			t.Errorf("the binding after the undo: %v, %v; want none", node, err)
 		}
 	})
+}
+
+// TestPortUnitPortAPIBinding: a binding:host_id written through the port API converges as Nova's
+// binding does (convergeBinding): a create bound to a node gives that node the port's chains; a move
+// gives them to the new node and converges the old one from its records, naming no port; a move to a
+// host that is no node takes them from the old node, and no node holds them.
+func TestPortUnitPortAPIBinding(t *testing.T) {
+	requireDB(t)
+	rig := newPortRig(t, "iptables")
+	g := rig.group(t, ruleSSH)
+	var p string
+	for _, step := range []struct {
+		name, host string
+		holds      string // the node holding the port's chains after the step, "" for none
+		from       string // the node converged from its records, "" for none
+	}{
+		{"create bound to a node", portNode1, portNode1, ""},
+		{"moved to another node", portNode2, portNode2, portNode1},
+		{"moved to a host that is no node", "spec039-no-node", "", portNode2},
+	} {
+		before := len(rig.caller.recorded())
+		if p == "" {
+			p = createdID(t, rig.must(t, rig.admin, http.StatusCreated, http.MethodPost, "/v2.0/ports",
+				`{"port":{"network_id":"`+rig.network+`","security_groups":["`+g+`"],"binding:host_id":"`+step.host+`"}}`), "port")
+		} else {
+			rig.must(t, rig.admin, http.StatusOK, http.MethodPut, "/v2.0/ports/"+p, `{"port":{"binding:host_id":"`+step.host+`"}}`)
+		}
+		for node, fw := range rig.firewalls {
+			if _, ok := fw.port(p); ok != (node == step.holds) {
+				t.Errorf("%s: %s holds the port's chains: %v; want %v", step.name, node, ok, node == step.holds)
+			}
+		}
+		calls := map[string]unitRequest{}
+		for _, c := range rig.caller.recorded()[before:] {
+			if c.Req.Unit == unitPorts {
+				calls[c.Node] = c.Req
+			}
+		}
+		if req, ok := calls[step.host]; !ok || len(req.IDs) != 1 || req.IDs[0] != p {
+			t.Errorf("%s: the call to %s %+v (made %v); want the port present", step.name, step.host, req, ok)
+		}
+		want := 1
+		if step.from != "" {
+			want++
+			if req, ok := calls[step.from]; !ok || len(req.IDs)+len(req.AbsentIDs) != 0 {
+				t.Errorf("%s: the call to %s %+v (made %v); want it converging from the records, naming no port", step.name, step.from, req, ok)
+			}
+		}
+		if len(calls) != want {
+			t.Errorf("%s: ports calls %+v; want %d", step.name, calls, want)
+		}
+	}
 }
 
 func TestPortUnitUnboundPortHasNoChains(t *testing.T) {

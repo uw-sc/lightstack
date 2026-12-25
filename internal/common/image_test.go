@@ -11,9 +11,11 @@ import (
 
 // TestVisibleImage pins upstream Glance's rule for reading one image
 // (glance/db/utils.py is_image_visible), which decides whether a server or a volume may
-// be made from it and whether Glance shows it: an administrator sees every image; anyone
-// sees a public or community image, or one with no owner; the owner sees its own; and a
-// project a shared image was shared with sees it, whatever the membership's status. An
+// be made from it: an administrator sees every image; anyone sees a public or community
+// image, or a non-private one with no owner; the owner sees its own; and a project a shared
+// image was shared with sees it, whatever the membership's status. An ownerless private
+// image passes the database rule but not get_image, which Compute and Block Storage reach
+// through Glance upstream, so it is visible to administrators only. An
 // unknown or malformed id is visible to no one. A visible image's status comes back with
 // it, because only an active image can be booted.
 func TestVisibleImage(t *testing.T) {
@@ -59,6 +61,7 @@ func TestVisibleImage(t *testing.T) {
 	foreignPublic := image("foreign-public", "public", owner)
 	foreignCommunity := image("foreign-community", "community", owner)
 	ownerless := image("ownerless", "private", "")
+	ownerlessPublic := image("ownerless-public", "public", "")
 	sharedPending := image("shared-pending", "shared", owner)
 	member(sharedPending, caller, "pending")
 	sharedDashFree := image("shared-dash-free", "shared", owner)
@@ -81,7 +84,9 @@ func TestVisibleImage(t *testing.T) {
 		{"another project's private image, as an administrator", foreignPrivate, true, true},
 		{"a public image", foreignPublic, false, true},
 		{"a community image", foreignCommunity, false, true},
-		{"an image with no owner", ownerless, false, true},
+		{"a private image with no owner", ownerless, false, false},
+		{"a private image with no owner, as an administrator", ownerless, true, true},
+		{"a public image with no owner", ownerlessPublic, false, true},
 		{"a shared image, membership pending", sharedPending, false, true},
 		{"a shared image, member id without dashes", sharedDashFree, false, true},
 		{"a shared image shared with another project", sharedOther, false, false},
@@ -126,4 +131,37 @@ func newTestProject(t *testing.T, prefix string) string {
 		dbtest.DeleteProject(t, testPool, id)
 	})
 	return id
+}
+
+// TestMemberIDMatches: a membership stored with a project id in one form is found by the id in any
+// other — with or without dashes, in either case — and by no other id.
+func TestMemberIDMatches(t *testing.T) {
+	requireDB(t)
+	ctx := context.Background()
+	imageID, project := uuid.New().String(), uuid.New().String()
+	if _, err := testPool.Exec(ctx, `INSERT INTO image_members (image_id, member_id, status) VALUES ($1, $2, 'pending')`,
+		imageID, project); err != nil {
+		t.Fatalf("adding member: %v", err)
+	}
+	t.Cleanup(func() {
+		_, _ = testPool.Exec(context.Background(), `DELETE FROM image_members WHERE image_id = $1`, imageID)
+	})
+	for _, tc := range []struct {
+		name, member string
+		want         bool
+	}{
+		{"as stored", project, true},
+		{"dash-free", strings.ReplaceAll(project, "-", ""), true},
+		{"upper case, dash-free", strings.ToUpper(strings.ReplaceAll(project, "-", "")), true},
+		{"another project", uuid.New().String(), false},
+	} {
+		var n int
+		if err := testPool.QueryRow(ctx, `SELECT count(*) FROM image_members WHERE image_id = $1 AND `+MemberIDMatches("member_id", "$2"),
+			imageID, tc.member).Scan(&n); err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		if got := n == 1; got != tc.want {
+			t.Errorf("%s: matched %v, want %v", tc.name, got, tc.want)
+		}
+	}
 }

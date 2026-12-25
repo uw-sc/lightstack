@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strings"
 
 	"github.com/cobaltcore-dev/lightstack/internal/common"
@@ -36,6 +37,8 @@ import (
 // owner-or-administrator rule as every other server operation (SPEC-023 FR-001,
 // FR-004): an administrator may open any project's console or read its boot log,
 // everyone else only their own, and "absent" and "someone else's" are both 404.
+// Its policy rule is checked after that lookup, except for the legacy console
+// actions, which upstream checks before it (legacyConsoleTarget).
 // The console used to carry its own copy of that rule; it is no longer a special
 // case. The RESOLVED id — not the raw path parameter, which may be a name — is
 // what the token, the hypervisor readback and the serial log are keyed on.
@@ -45,96 +48,99 @@ const (
 	consoleProtocolVNC = "vnc"
 )
 
-// GetConsoleRequest represents a console access request
-type GetConsoleRequest struct {
-	RemoteConsole struct {
-		Protocol string `json:"protocol" binding:"required"` // "vnc" or "serial"
-		Type     string `json:"type" binding:"required"`     // "novnc", "xvpvnc", "serial"
-	} `json:"remote_console"`
-}
-
-// GetRemoteConsole handles POST /servers/{id}/remote-consoles (microversion 2.6+).
+// GetRemoteConsole handles POST /servers/{id}/remote-consoles, which upstream serves from microversion
+// 2.6 (remote_consoles.py create, @wsgi.api_version("2.6")): below, 404 before anything else, as the
+// legacy console actions are above 2.5. From 2.6 the route has checked the body against upstream's
+// schema (remoteConsoleCreateSchema): a remote_console of a protocol and a type.
 func (svc *Service) GetRemoteConsole(c *gin.Context) {
-	var req GetConsoleRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
-		common.SendError(c, common.NewBadRequestError("invalid request body"))
+	if !requestedMicroversion(c).AtLeast(microversionRemoteConsoles) {
+		common.SendError(c, common.NewItemNotFoundError("The resource could not be found."))
 		return
 	}
+	console := remoteConsoleRequest(c)
 
-	// Upstream picks the console by protocol and only then checks the type against
-	// it, so a novnc type under another protocol is no VNC console there; answering
-	// one here would label a VNC URL with a protocol it does not speak.
-	if req.RemoteConsole.Protocol != consoleProtocolVNC {
+	// The server is looked up (404) and the rule checked (403) before the console is: upstream
+	// refuses an unavailable console from its handler, after both (remote_consoles.py:152-185).
+	instanceID, ownerProject, ok := svc.resolveServer(c, c.Param("id"))
+	if !ok || refuseUnservedConsole(c, console.Protocol, console.Type) {
+		return
+	}
+	if console.URL, ok = svc.issueConsoleURL(c, instanceID, ownerProject); ok {
+		c.JSON(http.StatusOK, gin.H{"remote_console": console})
+	}
+}
+
+// remoteConsole is a remote console request's remote_console, and the answer's with its URL.
+type remoteConsole struct {
+	Protocol string `json:"protocol"`
+	Type     string `json:"type"`
+	URL      string `json:"url"`
+}
+
+// remoteConsoleRequest is the request's remote_console, which the route has checked: a protocol and a
+// type, and nothing else.
+func remoteConsoleRequest(c *gin.Context) remoteConsole {
+	var req struct {
+		Console remoteConsole `json:"remote_console"`
+	}
+	_ = c.ShouldBindJSON(&req)
+	return req.Console
+}
+
+// refuseUnservedConsole refuses, 400, a console this deployment does not serve — any but a novnc
+// console over vnc — and reports whether it did.
+//
+// Upstream picks the console by protocol and only then checks the type against it, so a novnc type
+// under another protocol is no VNC console there; answering one here would label a VNC URL with a
+// protocol it does not speak. An honest refusal rather than a plausible URL: returning 200 with an
+// unreachable URL for the other types cost real debugging time during the SPEC-018 verification pass.
+func refuseUnservedConsole(c *gin.Context, protocol, consoleType string) bool {
+	switch {
+	case protocol != consoleProtocolVNC:
 		common.SendError(c, common.NewBadRequestError(fmt.Sprintf(
 			"unsupported console protocol %q: this deployment serves only %q (type %q)",
-			req.RemoteConsole.Protocol, consoleProtocolVNC, consoleTypeNoVNC)))
-		return
+			protocol, consoleProtocolVNC, consoleTypeNoVNC)))
+	case consoleType != consoleTypeNoVNC:
+		common.SendError(c, common.NewBadRequestError(unsupportedConsoleTypeMsg(consoleType)))
+	default:
+		return false
 	}
-
-	if req.RemoteConsole.Type != consoleTypeNoVNC {
-		// Honest refusal rather than a plausible URL. Lightstack serves one console type;
-		// returning 200 with an unreachable URL for the others cost real debugging
-		// time during the SPEC-018 verification pass.
-		common.SendError(c, common.NewBadRequestError(unsupportedConsoleTypeMsg(req.RemoteConsole.Type)))
-		return
-	}
-
-	consoleURL, ok := svc.issueConsoleURL(c)
-	if !ok {
-		return // issueConsoleURL already sent the error
-	}
-
-	c.JSON(http.StatusOK, gin.H{
-		"remote_console": gin.H{
-			"protocol": req.RemoteConsole.Protocol,
-			"type":     req.RemoteConsole.Type,
-			"url":      consoleURL,
-		},
-	})
+	return true
 }
 
-// GetVNCConsole handles the legacy os-getVNCConsole body form.
-func (svc *Service) GetVNCConsole(c *gin.Context) {
-	var req struct {
-		GetVNCConsole struct {
-			Type string `json:"type"` // "novnc" or "xvpvnc"
-		} `json:"os-getVNCConsole"`
-	}
-
-	if err := c.ShouldBindJSON(&req); err != nil {
-		common.SendError(c, common.NewBadRequestError("invalid request body"))
-		return
-	}
-
-	svc.getVNCConsoleResponse(c, req.GetVNCConsole.Type)
+// legacyConsoleActions are the console actions upstream serves at microversions 2.1–2.5 only
+// (remote_consoles.py); ServerAction answers them 404 above.
+var legacyConsoleActions = map[string]bool{
+	"os-getVNCConsole": true, "os-getSPICEConsole": true, "os-getRDPConsole": true, "os-getSerialConsole": true,
 }
 
-// GetVNCConsoleAction handles os-getVNCConsole dispatched from the action API.
+// legacyConsoleTarget checks a legacy console action's rule as upstream does — before the server is
+// looked up, with no target, so on the caller's own project (remote_consoles.py) — and then resolves
+// the server. A caller the rule refuses is refused whether or not the server exists.
+func (svc *Service) legacyConsoleTarget(c *gin.Context) (id, owner string, ok bool) {
+	if !svc.authorize(c, common.CallerTarget(c)) {
+		return "", "", false
+	}
+	return resolveServerOr404(c, svc.pool, c.Param("id"))
+}
+
+// GetVNCConsoleAction handles os-getVNCConsole dispatched from the action API. ServerAction has
+// checked its body against upstream's schema: a type, novnc or xvpvnc.
 func (svc *Service) GetVNCConsoleAction(c *gin.Context, vncConsole any) {
-	consoleMap, ok := vncConsole.(map[string]any)
+	body, _ := vncConsole.(map[string]any)
+	consoleType, _ := body["type"].(string)
+	instanceID, ownerProject, ok := svc.legacyConsoleTarget(c)
 	if !ok {
-		common.SendError(c, common.NewBadRequestError("invalid console request"))
 		return
 	}
-
-	consoleType, ok := consoleMap["type"].(string)
-	if !ok {
-		consoleType = consoleTypeNoVNC
-	}
-
-	svc.getVNCConsoleResponse(c, consoleType)
-}
-
-// getVNCConsoleResponse is the shared legacy path. It deliberately routes
-// through the same issuance as the modern endpoint (FR-005): two code paths
-// returning two different URLs for one instance is how consoles rot.
-func (svc *Service) getVNCConsoleResponse(c *gin.Context, consoleType string) {
 	if consoleType != consoleTypeNoVNC {
 		common.SendError(c, common.NewBadRequestError(unsupportedConsoleTypeMsg(consoleType)))
 		return
 	}
 
-	consoleURL, ok := svc.issueConsoleURL(c)
+	// The same issuance as the modern endpoint (FR-005): two code paths returning
+	// two different URLs for one instance is how consoles rot.
+	consoleURL, ok := svc.issueConsoleURL(c, instanceID, ownerProject)
 	if !ok {
 		return
 	}
@@ -147,22 +153,16 @@ func (svc *Service) getVNCConsoleResponse(c *gin.Context, consoleType string) {
 	})
 }
 
-// issueConsoleURL performs the whole issuance: authorize, read the live console
-// endpoint from libvirt, persist a token, and build the URL. It writes the error
-// response itself and reports success via the bool, so each caller stays a thin
-// wrapper around its own response shape.
-func (svc *Service) issueConsoleURL(c *gin.Context) (string, bool) {
+// issueConsoleURL performs the whole issuance for a server its caller resolved and
+// authorized: read the live console endpoint from libvirt, persist a token, and
+// build the URL. It writes the error response itself and reports success via the
+// bool, so each caller stays a thin wrapper around its own response shape.
+//
+// The owning project — not the caller's — is what the token is issued against, so
+// an administrator's console lands in the affected tenant's records (SPEC-023
+// FR-007).
+func (svc *Service) issueConsoleURL(c *gin.Context, instanceID, ownerProject string) (string, bool) {
 	ctx := c.Request.Context()
-
-	// Owner-or-administrator, resolved once and shared with every other server
-	// operation (SPEC-023 FR-001): without the override the Admin panel's Console
-	// tab is broken for every instance the administrator does not own. The owning
-	// project — not the caller's — is what the token is issued against, so an
-	// administrator's console lands in the affected tenant's records (FR-007).
-	instanceID, ownerProject, ok := resolveServerOr404(c, svc.pool, c.Param("id"))
-	if !ok {
-		return "", false
-	}
 
 	if svc.consoleStore == nil {
 		// No store means no revocable token, and an unrevocable console is worse
@@ -381,9 +381,6 @@ func unsupportedConsoleTypeMsg(consoleType string) string {
 // projection directory without asking us, so nothing about the console depends
 // on this endpoint working — but `openstack` and third-party tooling expect it.
 func (svc *Service) ShowConsoleAuthToken(c *gin.Context) {
-	if !common.RequireAdmin(c, "os-console-auth-tokens:show") {
-		return
-	}
 	if svc.consoleStore == nil {
 		common.SendError(c, common.NewNotFoundError("console token"))
 		return
@@ -430,45 +427,60 @@ func (svc *Service) GetConsoleOutputAction(c *gin.Context, consoleOutput any) {
 	// The same resolution issueConsoleURL uses (SPEC-021 FR-013, SPEC-023 FR-001):
 	// an administrator who may open a tenant's framebuffer must not 404 on that
 	// same instance's boot log.
-	instanceID, _, ok := resolveServerOr404(c, svc.pool, c.Param("id"))
+	instanceID, _, ok := svc.resolveServer(c, c.Param("id"))
 	if !ok {
 		return
 	}
+	body, _ := consoleOutput.(map[string]any)
+	c.JSON(http.StatusOK, gin.H{"output": consoleOutputText(svc.consoleOutput(instanceID), body["length"])})
+}
 
-	// Parse length parameter
-	length := 0
-	if consoleMap, ok := consoleOutput.(map[string]any); ok {
-		if lengthVal, ok := consoleMap["length"].(float64); ok {
-			length = int(lengthVal)
-		}
-	}
+// consoleControlChars are the characters upstream removes from a console's output: every control
+// character but tab and newline (console_output.py).
+var consoleControlChars = regexp.MustCompile("[\x00-\x08\x0B-\x1F]")
 
-	// In real mode, return the VM's captured serial console log (SPEC-009 WS-0).
+// consoleOutputText is the answer's output: the log cut to length (tailLog), its control characters
+// removed.
+func consoleOutputText(output string, length any) string {
+	return consoleControlChars.ReplaceAllString(tailLog(output, length), "")
+}
+
+// consoleOutput is the server's whole console log: in real mode the guest's captured serial log
+// (SPEC-009 WS-0), keyed on the resolved id — the caller may have addressed the server by name. In stub
+// mode, or before a booting guest has written any, a synthetic one.
+func (svc *Service) consoleOutput(instanceID string) string {
 	if svc.libvirtMode == "real" {
-		// The resolved id, not the path parameter: the caller may have addressed
-		// the instance by name, and the log is stored under the UUID.
-		if out, rerr := hypervisor.ReadConsoleLog(instanceID, length); rerr == nil {
-			c.JSON(http.StatusOK, gin.H{"output": out})
-			return
+		if out, err := hypervisor.ReadConsoleLog(instanceID); err == nil {
+			return out
 		}
-		// No console captured yet (VM still booting) — fall through to a placeholder.
 	}
+	return fmt.Sprintf("Console output for instance %s\n", instanceID) +
+		"Booting from Hard Disk...\n" +
+		"Cloud-init v. 22.1-14 running 'init-local' at Wed, 11 Mar 2026 10:00:00 +0000\n" +
+		"Cloud-init v. 22.1-14 running 'init' at Wed, 11 Mar 2026 10:00:05 +0000\n" +
+		"System is ready.\n"
+}
 
-	// Stub mode (or no console captured yet): synthetic console output.
-	output := fmt.Sprintf("Console output for instance %s\n", instanceID)
-	output += "Booting from Hard Disk...\n"
-	output += "Cloud-init v. 22.1-14 running 'init-local' at Wed, 11 Mar 2026 10:00:00 +0000\n"
-	output += "Cloud-init v. 22.1-14 running 'init' at Wed, 11 Mar 2026 10:00:05 +0000\n"
-	output += "System is ready.\n"
-
-	// Trim to requested length if specified
-	if length > 0 && len(output) > length {
-		output = output[len(output)-length:]
+// tailLog cuts output to the length a request asked for, as upstream's compute manager does
+// (manager.py _tail_log): the output split on "\n" and the last int(length) pieces joined again, nothing
+// for 0, everything for no length. ServerAction has checked length against upstream's schema: null, or
+// an integer from -1 — a JSON integer, 10.0 among them, or a string spelling one. -1 keeps upstream's
+// slice, every piece but the first.
+func tailLog(output string, length any) string {
+	if length == nil {
+		return output
 	}
-
-	c.JSON(http.StatusOK, gin.H{
-		"output": output,
-	})
+	n, ok := schemaInt(length)
+	if !ok || n == 0 {
+		return ""
+	}
+	lines := strings.Split(output, "\n")
+	if n > 0 {
+		lines = lines[max(len(lines)-n, 0):]
+	} else {
+		lines = lines[min(-n, len(lines)):]
+	}
+	return strings.Join(lines, "\n")
 }
 
 // GetSerialConsoleAction handles os-getSerialConsole.
@@ -476,11 +488,17 @@ func (svc *Service) GetConsoleOutputAction(c *gin.Context, consoleOutput any) {
 // Lightstack captures a serial LOG but serves no interactive serial console, so this
 // refuses instead of returning a ws:// URL nothing listens on (FR-025).
 func (svc *Service) GetSerialConsoleAction(c *gin.Context, _ any) {
+	if _, _, ok := svc.legacyConsoleTarget(c); !ok {
+		return
+	}
 	common.SendError(c, common.NewBadRequestError(unsupportedConsoleTypeMsg("serial")))
 }
 
 // GetSPICEConsoleAction handles os-getSPICEConsole — not served (FR-025).
 func (svc *Service) GetSPICEConsoleAction(c *gin.Context, _ any) {
+	if _, _, ok := svc.legacyConsoleTarget(c); !ok {
+		return
+	}
 	common.SendError(c, common.NewBadRequestError(unsupportedConsoleTypeMsg("spice-html5")))
 }
 

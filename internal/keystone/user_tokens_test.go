@@ -76,8 +76,8 @@ func TestRevokeUserTokensSelf(t *testing.T) {
 		t.Fatalf("self: code=%d; want 204", code)
 	}
 	for label, tok := range map[string]string{"first": first, "second (the caller's own)": second} {
-		if code, _ := validate(r, tok); code != http.StatusUnauthorized {
-			t.Errorf("%s token after ending all sessions: code=%d; want 401", label, code)
+		if code, _ := validate(r, tok); code != refused {
+			t.Errorf("%s token after ending all sessions: code=%d; want %d", label, code, refused)
 		}
 	}
 	// Issued after the call returned — within the same second as the revocation, very likely.
@@ -86,8 +86,8 @@ func TestRevokeUserTokensSelf(t *testing.T) {
 	}
 	// On another node too.
 	other := newTokenRouter(testRelease, newTokenAuthService())
-	if code, _ := validate(other, first); code != http.StatusUnauthorized {
-		t.Errorf("first token on another node: code=%d; want 401", code)
+	if code, _ := validate(other, first); code != refused {
+		t.Errorf("first token on another node: code=%d; want %d", code, refused)
 	}
 }
 
@@ -103,8 +103,8 @@ func TestRevokeUserTokensAdmin(t *testing.T) {
 	if code := userTokensCall(r, http.MethodDelete, id, rgwCompatSeededAdminID, true); code != http.StatusNoContent {
 		t.Fatalf("admin for another user: code=%d; want 204", code)
 	}
-	if code, _ := validate(r, userTok); code != http.StatusUnauthorized {
-		t.Errorf("the user's token: code=%d; want 401", code)
+	if code, _ := validate(r, userTok); code != refused {
+		t.Errorf("the user's token: code=%d; want %d", code, refused)
 	}
 	if code, _ := validate(r, adminTok); code != http.StatusOK {
 		t.Errorf("the admin's own token: code=%d; want 200", code)

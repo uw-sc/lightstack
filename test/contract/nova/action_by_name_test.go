@@ -74,8 +74,8 @@ func createServer(t *testing.T, token, name, extra string) string {
 	return out.Server.ID
 }
 
-// T065 (FR-029, FR-030, FR-033): every action the dispatcher dispatches, addressed by
-// name, must behave as it would by id — and in particular must never be a 500.
+// T065 (FR-029, FR-030, FR-033): a server action addressed by name must behave as it would
+// by id — and in particular must never be a 500.
 func TestNovaActionsByName_Contract(t *testing.T) {
 	skipIfLightstackNotRunning(t)
 	token := issueToken(t)
@@ -88,8 +88,8 @@ func TestNovaActionsByName_Contract(t *testing.T) {
 	id := createNamedServerOnNetwork(t, token, name, netID)
 	require.NotEmpty(t, awaitAddresses(t, token, id), "the server never got a port")
 
-	// Every entry in the serverActions dispatch table, plus the lifecycle tail. Bodies
-	// are the minimal valid form for each.
+	// The actions whose handlers once read the raw reference (cloud-storage#547 B14), and the
+	// lifecycle tail. Bodies are the minimal valid form for each.
 	actions := []struct {
 		label string
 		body  string
@@ -106,7 +106,6 @@ func TestNovaActionsByName_Contract(t *testing.T) {
 		{"os-stop", `{"os-stop": null}`},
 		{"os-start", `{"os-start": null}`},
 		{"reboot", `{"reboot": {"type": "SOFT"}}`},
-		{"os-resetNetwork", `{"os-resetNetwork": null}`},
 		{"changePassword", `{"changePassword": {"adminPass": "sekrit-1234"}}`},
 		{"addSecurityGroup", `{"addSecurityGroup": {"name": "default"}}`},
 		{"removeSecurityGroup", `{"removeSecurityGroup": {"name": "default"}}`},
@@ -118,7 +117,7 @@ func TestNovaActionsByName_Contract(t *testing.T) {
 		{"createImage", `{"createImage": {"name": "spec025-snap"}}`},
 		{"resize", `{"resize": {"flavorRef": "m1.small"}}`},
 		{"os-resetState", `{"os-resetState": {"state": "active"}}`},
-		{"os-migrateLive", `{"os-migrateLive": {"host": null}}`},
+		{"os-migrateLive", `{"os-migrateLive": {"host": null, "block_migration": "auto"}}`},
 		{"evacuate", `{"evacuate": {}}`},
 	}
 

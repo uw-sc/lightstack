@@ -6,6 +6,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cobaltcore-dev/lightstack/internal/apiversion"
+	"github.com/cobaltcore-dev/lightstack/internal/common"
 	"github.com/gin-gonic/gin"
 )
 
@@ -27,17 +29,19 @@ func serverFilterCtx(rawQuery, projectID string, admin bool) *gin.Context {
 	c.Request = httptest.NewRequest("GET", "/v2.1/servers?"+rawQuery, nil)
 	c.Set("project_id", projectID)
 	if admin {
-		c.Set("roles", []string{"admin"})
+		c.Set("roles", common.ImpliedRoles([]string{common.RoleAdmin}))
 	} else {
-		c.Set("roles", []string{"member"})
+		c.Set("roles", common.ImpliedRoles([]string{common.RoleMember}))
 	}
 	return c
 }
 
-// TestNewServerFilterScope: FR-005, FR-005b. Widening is opt-in AND
-// administrator-only, so three of these four cases must stay scoped. The
-// admin-without-all_tenants case is the compatibility guarantee — an operator's
-// ordinary listing must not silently start spanning the deployment.
+// TestNewServerFilterScope: FR-005. Widening is opt-in AND administrator-only.
+// The admin-without-all_tenants case is the compatibility guarantee — an operator's
+// ordinary listing must not silently start spanning the deployment. A
+// non-administrator's all_tenants is refused 403 before the listing (SPEC-039
+// FR-017a, subrules_test.go), where SPEC-023 FR-005b ignored it; should one reach
+// the filter anyway, it stays scoped.
 func TestNewServerFilterScope(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	const project = "00000000-0000-0000-0000-0000000000a1"
@@ -49,7 +53,7 @@ func TestNewServerFilterScope(t *testing.T) {
 		wantWhere string
 	}{
 		{"member, no opt-in", "", false, " WHERE project_id = $1"},
-		{"member opting in is ignored", "all_tenants=1", false, " WHERE project_id = $1"},
+		{"member opting in stays scoped", "all_tenants=1", false, " WHERE project_id = $1"},
 		{"admin without opt-in stays scoped", "", true, " WHERE project_id = $1"},
 		{"admin opting in widens", "all_tenants=1", true, ""},
 		{"admin, valueless form widens", "all_tenants", true, ""},
@@ -192,7 +196,7 @@ func TestApplyQueryFiltersUnfilteredAddsNothing(t *testing.T) {
 			c := serverFilterCtx(tc.query, project, tc.admin)
 			f := newServerFilter(c, "")
 			before := f.Where()
-			if err := f.applyQueryFilters(c, nil, ""); err != nil {
+			if err := f.applyQueryFilters(c, nil, "", tc.admin); err != nil {
 				t.Fatalf("applyQueryFilters(%q) returned %v; an unfiltered request must not be refused", tc.query, err)
 			}
 			if got := f.Where(); got != before {
@@ -213,7 +217,7 @@ func TestApplyQueryFiltersRefusesUnrecordable(t *testing.T) {
 		t.Run(param, func(t *testing.T) {
 			c := serverFilterCtx(param+"=x", project, true)
 			f := newServerFilter(c, "")
-			err := f.applyQueryFilters(c, nil, "")
+			err := f.applyQueryFilters(c, nil, "", true)
 			if err == nil {
 				t.Fatalf("?%s=x was accepted; FR-004 requires it be refused", param)
 			}
@@ -224,5 +228,53 @@ func TestApplyQueryFiltersRefusesUnrecordable(t *testing.T) {
 				t.Errorf("?%s=x refusal does not name the filter: %s / %s", param, err.Message, err.Details)
 			}
 		})
+	}
+}
+
+// TestNonAdminListFiltersFollowTheMicroversion: a caller os_compute_api:servers:allow_all_filters
+// refuses may filter on what upstream's allow-list holds at the negotiated microversion
+// (servers.py _get_server_search_options): locked from 2.73; user_id, key_name, task_state and
+// power_state from 2.83; project_id and tenant_id never. Below, the filter is ignored, as upstream
+// drops it — the clause is the unfiltered one.
+func TestNonAdminListFiltersFollowTheMicroversion(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	const project = "00000000-0000-0000-0000-0000000000a1"
+	const scoped = " WHERE project_id = $1"
+	for _, tc := range []struct {
+		query, version, want string
+	}{
+		{"locked=true", "2.72", scoped},
+		{"locked=true", "2.73", scoped + " AND locked = $2"},
+		{"key_name=zz", "2.82", scoped},
+		{"key_name=zz", "2.83", scoped + " AND key_name = $2"},
+		{"user_id=u", "2.83", scoped + " AND user_id::text = $2"},
+		{"task_state=x", "2.83", scoped + " AND task_state = $2"},
+		{"power_state=1", "2.83", scoped + " AND power_state = $2"},
+		{"project_id=p", "2.90", scoped},
+		{"tenant_id=p", "2.90", scoped},
+	} {
+		c := serverFilterCtx(tc.query, project, false)
+		v, _ := apiversion.ParseMicroversion(tc.version)
+		c.Set(microversionKey, v)
+		f := newServerFilter(c, "")
+		if err := f.applyQueryFilters(c, nil, "", false); err != nil {
+			t.Fatalf("?%s at %s: refused %v", tc.query, tc.version, err)
+		}
+		if got := f.Where(); got != tc.want {
+			t.Errorf("?%s at %s as a member: %q; want %q", tc.query, tc.version, got, tc.want)
+		}
+	}
+}
+
+// TestLockedFilterIsReadStrictly: locked is read as upstream's is_locked reads it, strictly
+// (common.py:516-528): a value it cannot read is 400, never ignored.
+func TestLockedFilterIsReadStrictly(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for _, query := range []string{"locked=maybe", "locked="} {
+		c := serverFilterCtx(query, "00000000-0000-0000-0000-0000000000a1", true)
+		f := newServerFilter(c, "")
+		if err := f.applyQueryFilters(c, nil, "", true); err == nil || err.StatusCode != 400 {
+			t.Errorf("?%s: %v; want 400", query, err)
+		}
 	}
 }

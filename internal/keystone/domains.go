@@ -17,13 +17,6 @@ import (
 // domain instead of the one they asked for (SPEC-022 FR-001a). Names are matched
 // exactly — upstream treats domain names as case-sensitive.
 func (svc *Service) ListDomains(c *gin.Context) {
-	// Admin-only: the identity management surface
-	// must not honor a plain member — this is the role/assignment/catalog
-	// authority.
-	if !common.RequireAdmin(c, "keystone:identity-management") {
-		return
-	}
-
 	query := `SELECT id, name, description, enabled FROM domains`
 	args := []any{}
 	if name := c.Query("name"); name != "" {
@@ -81,13 +74,6 @@ func (svc *Service) ListDomains(c *gin.Context) {
 
 // CreateDomain handles POST /v3/domains
 func (svc *Service) CreateDomain(c *gin.Context) {
-	// Admin-only: the identity management surface
-	// must not honor a plain member — this is the role/assignment/catalog
-	// authority.
-	if !common.RequireAdmin(c, "keystone:identity-management") {
-		return
-	}
-
 	var req struct {
 		Domain struct {
 			Name        string `json:"name" binding:"required"`
@@ -98,6 +84,10 @@ func (svc *Service) CreateDomain(c *gin.Context) {
 
 	if err := c.ShouldBindJSON(&req); err != nil {
 		common.SendError(c, common.NewBadRequestError("invalid request body"))
+		return
+	}
+
+	if !svc.authorize(c, common.Target{}) {
 		return
 	}
 
@@ -142,13 +132,7 @@ func (svc *Service) CreateDomain(c *gin.Context) {
 func (svc *Service) GetDomain(c *gin.Context) {
 	domainID := c.Param("id")
 
-	// Admin-only: domain records enumerate the
-	// deployment's trust structure. Checked before the alias resolution
-	// below, which doubles as this route's in-handler id validation (#515).
-	if !common.RequireAdmin(c, "keystone:identity-management") {
-		return
-	}
-
+	// The route's rule (admin, or a member of a project in the domain) has passed.
 	// This route is registered on the non-validating group precisely so the `default`
 	// alias reaches here (see the note in RegisterRoutes). Resolve it to a real id
 	// first; the resolver also rejects any other non-identifier value without a query,
@@ -199,17 +183,6 @@ func (svc *Service) GetDomain(c *gin.Context) {
 func (svc *Service) UpdateDomain(c *gin.Context) {
 	domainID := c.Param("id")
 
-	// Admin-only: the identity management surface
-	// must not honor a plain member — this is the role/assignment/catalog
-	// authority.
-	if !common.RequireAdmin(c, "keystone:identity-management") {
-		return
-	}
-	// Authorization passed; validate the ids after it so 403 precedes the 404 (#515).
-	if denyIfMalformedID(c, "domain", domainID) {
-		return
-	}
-
 	var req struct {
 		Domain map[string]any `json:"domain" binding:"required"`
 	}
@@ -219,8 +192,8 @@ func (svc *Service) UpdateDomain(c *gin.Context) {
 		return
 	}
 
-	// Verify domain exists
-	if svc.rowExistsOr404(c, domainExistsQuery, "domain", domainID) {
+	// Upstream's order: the body's schema, then the domain is looked up (404), then the rule.
+	if svc.rowExistsOr404(c, domainExistsQuery, "domain", domainID) || !svc.authorize(c, common.Target{}) {
 		return
 	}
 
@@ -294,18 +267,8 @@ func (svc *Service) UpdateDomain(c *gin.Context) {
 func (svc *Service) DeleteDomain(c *gin.Context) {
 	domainID := c.Param("id")
 
-	// Admin-only: the identity management surface
-	// must not honor a plain member — this is the role/assignment/catalog
-	// authority.
-	if !common.RequireAdmin(c, "keystone:identity-management") {
-		return
-	}
-	// Authorization passed; validate the ids after it so 403 precedes the 404 (#515).
-	if denyIfMalformedID(c, "domain", domainID) {
-		return
-	}
-
-	// Check if domain is enabled
+	// Upstream's order: the domain is looked up (404), then the rule, then the
+	// enabled domain's refusal, which is not a policy one (resource/core.py:916-922).
 	var enabled bool
 	err := svc.pool.QueryRow(c.Request.Context(), `
 		SELECT enabled FROM domains WHERE id = $1
@@ -315,9 +278,12 @@ func (svc *Service) DeleteDomain(c *gin.Context) {
 		notFoundOr500(c, err, "domain", domainID)
 		return
 	}
+	if !svc.authorize(c, common.Target{}) {
+		return
+	}
 
 	if enabled {
-		common.SendError(c, common.NewForbiddenError("cannot delete enabled domain; disable it first"))
+		common.SendError(c, common.NewForbiddenError("Cannot delete a domain that is enabled, please disable it first."))
 		return
 	}
 
@@ -344,13 +310,7 @@ func (svc *Service) DeleteDomain(c *gin.Context) {
 func (svc *Service) GetDomainConfig(c *gin.Context) {
 	domainID := c.Param("id")
 
-	// Admin-only: the identity management surface
-	// must not honor a plain member — this is the role/assignment/catalog
-	// authority.
-	if !common.RequireAdmin(c, "keystone:identity-management") {
-		return
-	}
-	// Authorization passed; validate the ids after it so 403 precedes the 404 (#515).
+	// The route's rule has passed; validate the ids after it so 403 precedes the 404 (#515).
 	if denyIfMalformedID(c, "domain", domainID) {
 		return
 	}

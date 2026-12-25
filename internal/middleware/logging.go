@@ -57,13 +57,6 @@ func InitLogger(config *common.LoggingConfig) {
 	log.Logger = logger
 }
 
-// CallerProjectKey holds the project of the authenticated CALLER, as distinct from
-// "project_id", which handlers may rebind to the project being acted upon.
-//
-// Exported so the auth middleware sets it and the logging middleware reads it without
-// either depending on a bare string literal in the other.
-const CallerProjectKey = "caller_project_id"
-
 // LoggingMiddleware logs HTTP requests with structured logging
 func LoggingMiddleware() gin.HandlerFunc {
 	return func(c *gin.Context) {
@@ -110,13 +103,13 @@ func LoggingMiddleware() gin.HandlerFunc {
 		//
 		// "project_id" is the EFFECTIVE project after any handler rebinding, so reading
 		// it alone attributed an operator's cross-tenant action to the tenant acted upon
-		// (cloud-storage#547 B15). CallerProjectKey is set by the auth middleware from
+		// (cloud-storage#547 B15). common.CallerProjectKey is set by the auth middleware from
 		// the token and is never rebound, so it is the caller.
 		//
 		// The target appears only when it DIFFERS (FR-046a): an ordinary same-project
 		// line must stay byte-identical to what it was, and the existing caller field is
 		// never renamed — it is the one operators already grep.
-		callerProject, _ := c.Get(CallerProjectKey)
+		callerProject, _ := c.Get(common.CallerProjectKey)
 		effectiveProject, _ := c.Get("project_id")
 
 		projectID := callerProject

@@ -1,9 +1,10 @@
 package cinder
 
 import (
-	"encoding/json"
+	"database/sql"
 	"errors"
 	"net/http"
+	"strings"
 
 	"github.com/cobaltcore-dev/lightstack/internal/database"
 
@@ -13,17 +14,122 @@ import (
 	"github.com/rs/zerolog/log"
 )
 
+// volumeTypeRow is a volume type as stored. Description is NULL for a type created without one, and
+// extra_specs is scanned any-valued so a non-string value passes through instead of failing the row
+// (SPEC-031).
+type volumeTypeRow struct {
+	ID, Name    string
+	Description sql.NullString
+	IsPublic    bool
+	ExtraSpecs  map[string]any
+}
+
+// volumeTypeColumns are the columns volumeTypeRow.fields scans, in order.
+const volumeTypeColumns = "id, name, description, is_public, COALESCE(extra_specs, '{}'::jsonb)"
+
+func (t *volumeTypeRow) fields() []any {
+	return []any{&t.ID, &t.Name, &t.Description, &t.IsPublic, &t.ExtraSpecs}
+}
+
+// typeVisible is the predicate of the volume types a caller sees, given placeholders for whether it
+// is an administrator and for its project: every type for an administrator, else the public ones and
+// those its project was granted (db/api.py _volume_type_get_query).
+func typeVisible(admin, project string) string {
+	return "(" + admin + " OR is_public OR id IN (SELECT volume_type_id FROM volume_type_access WHERE project_id = " + project + "))"
+}
+
+// typeListFilter is the type list's predicate for the caller, with its arguments (api/v3/types.py
+// _get_volume_types; db/api.py _process_volume_types_filters). A non-administrator gets the types it
+// sees (typeVisible), whatever it asks. An administrator's is_public parameter is parsed as
+// api_utils._parse_is_public: absent or true, the public types and those granted to its project;
+// false, the private types; none, every type; any other value is refused.
+func typeListFilter(c *gin.Context) (string, []any, *common.OpenStackError) {
+	project := c.GetString("project_id")
+	param, given := c.GetQuery("is_public")
+	if !common.HasRole(c, common.RoleAdmin) || !given {
+		return typeVisible("$1", "$2"), []any{false, project}, nil
+	}
+	if strings.EqualFold(param, "none") {
+		return "TRUE", nil, nil
+	}
+	isPublic, ok := common.ParseQueryBool(param)
+	switch {
+	case !ok:
+		return "", nil, common.NewBadRequestError("Invalid is_public filter [" + param + "]")
+	case isPublic:
+		return typeVisible("$1", "$2"), []any{false, project}, nil
+	default:
+		return "NOT is_public", nil, nil
+	}
+}
+
+// lookupVolumeType reads the type typeID if the caller may see it, else answers upstream's
+// VolumeTypeNotFound (exception.py:366-367). A non-UUID reference names nothing (SPEC-031).
+func (svc *Service) lookupVolumeType(c *gin.Context, typeID string) (volumeTypeRow, bool) {
+	notFound := volumeTypeNotFound(typeID)
+	if !isID(typeID) {
+		common.SendError(c, notFound)
+		return volumeTypeRow{}, false
+	}
+	return svc.scanVolumeType(c, false, notFound, "id = $3", typeID)
+}
+
+// resolveVolumeType reads the type ref names by id or by name, upstream's
+// VolumeType.get_by_name_or_id (volume/volume_types.py): a UUID-like ref is an id first and a name
+// second, since a type may be named like one. Unless elevated, only a type the caller sees is found
+// (typeVisible). A ref naming nothing answers VolumeTypeNotFound when UUID-like, else
+// VolumeTypeNotFoundByName (exception.py:366-372). Upstream's default type is a row; Lightstack's is
+// defaultTypeRow, which ref names by its name.
+func (svc *Service) resolveVolumeType(c *gin.Context, ref string, elevated bool) (volumeTypeRow, bool) {
+	if ref == defaultVolumeType {
+		return defaultTypeRow(), true
+	}
+	if id, err := uuid.Parse(ref); err == nil {
+		return svc.scanVolumeType(c, elevated, volumeTypeNotFound(ref), "(id = $3 OR name = $4) ORDER BY (name = $4)", id.String(), ref)
+	}
+	return svc.scanVolumeType(c, elevated, common.NewNotFoundError("Volume type with name "+ref), "name = $3", ref)
+}
+
+// scanVolumeType reads the first type match selects, its placeholders from $3 on bound to args, among
+// those the caller sees, or every type when elevated. A type that is not found answers notFound; a
+// failed lookup is logged and answers 500.
+func (svc *Service) scanVolumeType(c *gin.Context, elevated bool, notFound *common.OpenStackError, match string, args ...any) (volumeTypeRow, bool) {
+	var t volumeTypeRow
+	err := svc.pool.QueryRow(c.Request.Context(),
+		"SELECT "+volumeTypeColumns+" FROM volume_types WHERE "+typeVisible("$1", "$2")+" AND "+match+" LIMIT 1",
+		append([]any{elevated || common.HasRole(c, common.RoleAdmin), c.GetString("project_id")}, args...)...,
+	).Scan(t.fields()...)
+	if errors.Is(err, database.ErrNoRows) {
+		common.SendError(c, notFound)
+		return t, false
+	}
+	if err != nil {
+		log.Error().Err(err).Str("operation", "get_volume_type").Str("type", notFound.Message).Msg("failed to query volume type")
+		common.SendError(c, common.NewInternalServerError("failed to get volume type"))
+		return t, false
+	}
+	if t.ExtraSpecs == nil {
+		t.ExtraSpecs = map[string]any{}
+	}
+	return t, true
+}
+
+// defaultTypeRow is the default type Lightstack presents, upstream's __DEFAULT__: what a volume with
+// no type reads back (serializeVolume) and GET /v3/types/default shows. No row holds it.
+func defaultTypeRow() volumeTypeRow {
+	return volumeTypeRow{
+		ID: defaultVolumeType, Name: defaultVolumeType,
+		Description: sql.NullString{String: "Default volume type", Valid: true}, IsPublic: true,
+	}
+}
+
+// volumeTypeNotFound is upstream's VolumeTypeNotFound (exception.py:366-367).
+func volumeTypeNotFound(typeID string) *common.OpenStackError {
+	return common.NewNotFoundError("Volume type " + typeID)
+}
+
 // CreateVolumeType creates a new volume type
 func (svc *Service) CreateVolumeType(c *gin.Context) {
-	// Admin-only: volume types, QoS specs and the
-	// manage/unmanage surface shape storage for every tenant and address
-	// host-level backends (upstream: volume_extension:* and
-	// volume_extension:volume_admin_actions:*, all admin_api). Checked before
-	// the body is bound so a non-admin gets 403, not a 400.
-	if !common.RequireAdmin(c, "cinder:CreateVolumeType") {
-		return
-	}
-
 	var req struct {
 		VolumeType struct {
 			Name        string  `json:"name" binding:"required"`
@@ -54,28 +160,17 @@ func (svc *Service) CreateVolumeType(c *gin.Context) {
 		return
 	}
 
-	c.JSON(http.StatusOK, gin.H{
-		"volume_type": map[string]any{
-			"id":                              typeID,
-			"name":                            req.VolumeType.Name,
-			"description":                     req.VolumeType.Description,
-			"os-volume-type-access:is_public": isPublic,
-			"extra_specs":                     map[string]string{},
-		},
-	})
+	description := sql.NullString{}
+	if req.VolumeType.Description != nil {
+		description = sql.NullString{String: *req.VolumeType.Description, Valid: true}
+	}
+	c.JSON(http.StatusOK, gin.H{"volume_type": svc.typeView(c, volumeTypeRow{
+		ID: typeID, Name: req.VolumeType.Name, Description: description, IsPublic: isPublic,
+	}, true)})
 }
 
 // UpdateVolumeType updates a volume type
 func (svc *Service) UpdateVolumeType(c *gin.Context) {
-	// Admin-only: volume types, QoS specs and the
-	// manage/unmanage surface shape storage for every tenant and address
-	// host-level backends (upstream: volume_extension:* and
-	// volume_extension:volume_admin_actions:*, all admin_api). Checked before
-	// the body is bound so a non-admin gets 403, not a 400.
-	if !common.RequireAdmin(c, "cinder:UpdateVolumeType") {
-		return
-	}
-
 	typeID := c.Param("id")
 
 	var req struct {
@@ -91,15 +186,7 @@ func (svc *Service) UpdateVolumeType(c *gin.Context) {
 		return
 	}
 
-	// Check if type exists
-	var exists bool
-	err := svc.pool.QueryRow(c.Request.Context(),
-		"SELECT EXISTS(SELECT 1 FROM volume_types WHERE id = $1)",
-		typeID,
-	).Scan(&exists)
-
-	if err != nil || !exists {
-		common.SendError(c, common.NewNotFoundError("volume type"))
+	if _, ok := svc.lookupVolumeType(c, typeID); !ok {
 		return
 	}
 
@@ -125,34 +212,23 @@ func (svc *Service) UpdateVolumeType(c *gin.Context) {
 
 	query := "UPDATE volume_types SET " + u.Assignments() + " WHERE id = " + u.Arg(typeID)
 
-	_, err = svc.pool.Exec(c.Request.Context(), query, u.Args()...)
-
-	if err != nil {
+	if _, err := svc.pool.Exec(c.Request.Context(), query, u.Args()...); err != nil {
 		log.Error().Err(err).Str("operation", "update_volume_type").Msg("failed to update volume type")
 		common.SendError(c, common.NewInternalServerError("failed to update volume type"))
 		return
 	}
 
-	// Return updated type
-	svc.GetVolumeType(c)
+	t, ok := svc.lookupVolumeType(c, typeID)
+	if !ok {
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"volume_type": svc.typeView(c, t, false)})
 }
 
 // DeleteVolumeType deletes a volume type
 func (svc *Service) DeleteVolumeType(c *gin.Context) {
-	// Admin-only: volume types, QoS specs and the
-	// manage/unmanage surface shape storage for every tenant and address
-	// host-level backends (upstream: volume_extension:* and
-	// volume_extension:volume_admin_actions:*, all admin_api). Checked before
-	// the body is bound so a non-admin gets 403, not a 400.
-	if !common.RequireAdmin(c, "cinder:DeleteVolumeType") {
-		return
-	}
-
 	typeID := c.Param("id")
-
-	// See GetVolumeType: a non-UUID reference must 404, not 500 (SPEC-031).
-	if _, err := uuid.Parse(typeID); err != nil {
-		common.SendError(c, common.NewNotFoundError("volume type"))
+	if _, ok := svc.lookupVolumeType(c, typeID); !ok {
 		return
 	}
 
@@ -168,54 +244,25 @@ func (svc *Service) DeleteVolumeType(c *gin.Context) {
 	}
 
 	if result.RowsAffected() == 0 {
-		common.SendError(c, common.NewNotFoundError("volume type"))
+		common.SendError(c, volumeTypeNotFound(typeID))
 		return
 	}
 
 	c.Status(http.StatusAccepted)
 }
 
-// ListVolumeTypeExtraSpecs lists extra specs for a volume type
+// ListVolumeTypeExtraSpecs lists the extra specs of a type the caller sees, as far as it may read them.
 func (svc *Service) ListVolumeTypeExtraSpecs(c *gin.Context) {
-	typeID := c.Param("id")
-
-	// Check if type exists
-	var extraSpecs map[string]string
-	err := svc.pool.QueryRow(c.Request.Context(),
-		"SELECT COALESCE(extra_specs, '{}'::jsonb) FROM volume_types WHERE id = $1",
-		typeID,
-	).Scan(&extraSpecs)
-
-	if errors.Is(err, database.ErrNoRows) {
-		common.SendError(c, common.NewNotFoundError("volume type"))
+	t, ok := svc.lookupVolumeType(c, c.Param("id"))
+	if !ok {
 		return
 	}
-	if err != nil {
-		log.Error().Err(err).Str("operation", "list_extra_specs").Msg("failed to query extra specs")
-		common.SendError(c, common.NewInternalServerError("failed to list extra specs"))
-		return
-	}
-
-	if extraSpecs == nil {
-		extraSpecs = make(map[string]string)
-	}
-
-	c.JSON(http.StatusOK, gin.H{"extra_specs": extraSpecs})
+	c.JSON(http.StatusOK, gin.H{"extra_specs": svc.extraSpecsFor(c, t.ExtraSpecs)})
 }
 
-// CreateVolumeTypeExtraSpecs handles POST /v3/types/:id/extra_specs
+// CreateVolumeTypeExtraSpecs handles POST /v3/types/:id/extra_specs: the body's specs set on the type,
+// its others kept (db.volume_type_extra_specs_update_or_create), answering the body's.
 func (svc *Service) CreateVolumeTypeExtraSpecs(c *gin.Context) {
-	// Admin-only: volume types, QoS specs and the
-	// manage/unmanage surface shape storage for every tenant and address
-	// host-level backends (upstream: volume_extension:* and
-	// volume_extension:volume_admin_actions:*, all admin_api). Checked before
-	// the body is bound so a non-admin gets 403, not a 400.
-	if !common.RequireAdmin(c, "cinder:CreateVolumeTypeExtraSpecs") {
-		return
-	}
-
-	typeID := c.Param("id")
-
 	var req struct {
 		ExtraSpecs map[string]string `json:"extra_specs" binding:"required"`
 	}
@@ -223,70 +270,36 @@ func (svc *Service) CreateVolumeTypeExtraSpecs(c *gin.Context) {
 		common.SendError(c, common.NewBadRequestError("invalid request body"))
 		return
 	}
-
-	// Convert to JSONB
-	extraSpecsJSON, err := json.Marshal(req.ExtraSpecs)
-	if err != nil {
-		log.Error().Err(err).Str("operation", "create_extra_specs").Msg("failed to marshal extra specs")
-		common.SendError(c, common.NewInternalServerError("failed to create extra specs"))
+	t, ok := svc.lookupVolumeType(c, c.Param("id"))
+	if !ok || !svc.changeExtraSpecs(c, t.ID, "create_extra_specs", func(specs map[string]any) error {
+		for key, value := range req.ExtraSpecs {
+			specs[key] = value
+		}
+		return nil
+	}) {
 		return
 	}
-
-	_, err = svc.pool.Exec(c.Request.Context(),
-		"UPDATE volume_types SET extra_specs = $1 WHERE id = $2",
-		extraSpecsJSON, typeID,
-	)
-	if err != nil {
-		log.Error().Err(err).Str("operation", "create_extra_specs").Msg("failed to update extra specs")
-		common.SendError(c, common.NewInternalServerError("failed to create extra specs"))
-		return
-	}
-
 	c.JSON(http.StatusOK, gin.H{"extra_specs": req.ExtraSpecs})
 }
 
 // GetVolumeTypeExtraSpecKey handles GET /v3/types/:id/extra_specs/:key
 func (svc *Service) GetVolumeTypeExtraSpecKey(c *gin.Context) {
-	typeID := c.Param("id")
 	key := c.Param("key")
-
-	var extraSpecs map[string]string
-	err := svc.pool.QueryRow(c.Request.Context(),
-		"SELECT COALESCE(extra_specs, '{}'::jsonb) FROM volume_types WHERE id = $1",
-		typeID,
-	).Scan(&extraSpecs)
-
-	if errors.Is(err, database.ErrNoRows) {
-		common.SendError(c, common.NewNotFoundError("volume type"))
+	t, ok := svc.lookupVolumeType(c, c.Param("id"))
+	if !ok {
 		return
 	}
-	if err != nil {
-		log.Error().Err(err).Str("operation", "get_extra_spec_key").Msg("failed to query extra specs")
-		common.SendError(c, common.NewInternalServerError("failed to get extra spec"))
-		return
-	}
-
-	value, ok := extraSpecs[key]
+	// A key the caller may not read is a key it cannot find (read_sensitive).
+	value, ok := svc.extraSpecsFor(c, t.ExtraSpecs)[key]
 	if !ok {
 		common.SendError(c, common.NewNotFoundError("extra spec key"))
 		return
 	}
-
 	c.JSON(http.StatusOK, gin.H{key: value})
 }
 
 // UpdateVolumeTypeExtraSpecKey handles PUT /v3/types/:id/extra_specs/:key
 func (svc *Service) UpdateVolumeTypeExtraSpecKey(c *gin.Context) {
-	// Admin-only: volume types, QoS specs and the
-	// manage/unmanage surface shape storage for every tenant and address
-	// host-level backends (upstream: volume_extension:* and
-	// volume_extension:volume_admin_actions:*, all admin_api). Checked before
-	// the body is bound so a non-admin gets 403, not a 400.
-	if !common.RequireAdmin(c, "cinder:UpdateVolumeTypeExtraSpecKey") {
-		return
-	}
-
-	typeID := c.Param("id")
 	key := c.Param("key")
 
 	var req map[string]string
@@ -294,119 +307,80 @@ func (svc *Service) UpdateVolumeTypeExtraSpecKey(c *gin.Context) {
 		common.SendError(c, common.NewBadRequestError("invalid request body"))
 		return
 	}
-
 	value, ok := req[key]
 	if !ok {
 		common.SendError(c, common.NewBadRequestError("key not found in request body"))
 		return
 	}
-
-	// Get existing extra specs
-	var extraSpecs map[string]string
-	err := svc.pool.QueryRow(c.Request.Context(),
-		"SELECT COALESCE(extra_specs, '{}'::jsonb) FROM volume_types WHERE id = $1",
-		typeID,
-	).Scan(&extraSpecs)
-
-	if errors.Is(err, database.ErrNoRows) {
-		common.SendError(c, common.NewNotFoundError("volume type"))
+	t, ok := svc.lookupVolumeType(c, c.Param("id"))
+	if !ok || !svc.changeExtraSpecs(c, t.ID, "update_extra_spec_key", func(specs map[string]any) error {
+		specs[key] = value
+		return nil
+	}) {
 		return
 	}
-	if err != nil {
-		log.Error().Err(err).Str("operation", "update_extra_spec_key").Msg("failed to query extra specs")
-		common.SendError(c, common.NewInternalServerError("failed to update extra spec"))
-		return
-	}
-
-	if extraSpecs == nil {
-		extraSpecs = make(map[string]string)
-	}
-
-	// Update the key
-	extraSpecs[key] = value
-
-	// Save back to database
-	extraSpecsJSON, err := json.Marshal(extraSpecs)
-	if err != nil {
-		log.Error().Err(err).Str("operation", "update_extra_spec_key").Msg("failed to marshal extra specs")
-		common.SendError(c, common.NewInternalServerError("failed to update extra spec"))
-		return
-	}
-
-	_, err = svc.pool.Exec(c.Request.Context(),
-		"UPDATE volume_types SET extra_specs = $1 WHERE id = $2",
-		extraSpecsJSON, typeID,
-	)
-	if err != nil {
-		log.Error().Err(err).Str("operation", "update_extra_spec_key").Msg("failed to save extra specs")
-		common.SendError(c, common.NewInternalServerError("failed to update extra spec"))
-		return
-	}
-
 	c.JSON(http.StatusOK, gin.H{key: value})
 }
 
-// DeleteVolumeTypeExtraSpecKey handles DELETE /v3/types/:id/extra_specs/:key
+// DeleteVolumeTypeExtraSpecKey handles DELETE /v3/types/:id/extra_specs/:key: the type looked up, then
+// the route's rule, then the key.
 func (svc *Service) DeleteVolumeTypeExtraSpecKey(c *gin.Context) {
-	// Admin-only: volume types, QoS specs and the
-	// manage/unmanage surface shape storage for every tenant and address
-	// host-level backends (upstream: volume_extension:* and
-	// volume_extension:volume_admin_actions:*, all admin_api). Checked before
-	// the body is bound so a non-admin gets 403, not a 400.
-	if !common.RequireAdmin(c, "cinder:DeleteVolumeTypeExtraSpecKey") {
-		return
-	}
-
-	typeID := c.Param("id")
 	key := c.Param("key")
-
-	// Get existing extra specs
-	var extraSpecs map[string]string
-	err := svc.pool.QueryRow(c.Request.Context(),
-		"SELECT COALESCE(extra_specs, '{}'::jsonb) FROM volume_types WHERE id = $1",
-		typeID,
-	).Scan(&extraSpecs)
-
-	if errors.Is(err, database.ErrNoRows) {
-		common.SendError(c, common.NewNotFoundError("volume type"))
+	t, ok := svc.lookupVolumeType(c, c.Param("id"))
+	if !ok || !svc.authorize(c) || !svc.changeExtraSpecs(c, t.ID, "delete_extra_spec_key", func(specs map[string]any) error {
+		if _, held := specs[key]; !held {
+			return errExtraSpecKeyNotFound
+		}
+		delete(specs, key)
+		return nil
+	}) {
 		return
 	}
+	c.Status(http.StatusAccepted) // upstream's 202 (types_extra_specs.py delete)
+}
+
+// errExtraSpecKeyNotFound: the type holds no extra spec under the key a request names.
+var errExtraSpecKeyNotFound = errors.New("extra spec key not found")
+
+// changeExtraSpecs applies change to type typeID's extra specs and stores them, the row locked from
+// the read to the write, so a concurrent change of another key waits for this one instead of being
+// overwritten by a stale copy — upstream upserts each key (db.volume_type_extra_specs_update_or_create).
+// A change refused with errExtraSpecKeyNotFound, or a type deleted since its lookup, answers 404, a
+// failure a logged 500 named by operation; each leaves the specs as they were.
+func (svc *Service) changeExtraSpecs(c *gin.Context, typeID, operation string, change func(map[string]any) error) bool {
+	ctx := c.Request.Context()
+	err := database.WithTx(ctx, svc.pool, func(tx database.Tx) error {
+		var specs map[string]any
+		if err := tx.QueryRow(ctx,
+			"SELECT COALESCE(extra_specs, '{}'::jsonb) FROM volume_types WHERE id = $1 FOR UPDATE", typeID,
+		).Scan(&specs); err != nil {
+			return err
+		}
+		if specs == nil {
+			specs = map[string]any{}
+		}
+		if err := change(specs); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx, "UPDATE volume_types SET extra_specs = $1 WHERE id = $2", specs, typeID)
+		return err
+	})
 	if err != nil {
-		log.Error().Err(err).Str("operation", "delete_extra_spec_key").Msg("failed to query extra specs")
-		common.SendError(c, common.NewInternalServerError("failed to delete extra spec"))
-		return
+		sendExtraSpecsError(c, err, typeID, operation)
 	}
+	return err == nil
+}
 
-	if extraSpecs == nil {
-		extraSpecs = make(map[string]string)
-	}
-
-	// Check if key exists
-	if _, ok := extraSpecs[key]; !ok {
+// sendExtraSpecsError answers a change of type typeID's extra specs that failed with err, as
+// changeExtraSpecs describes.
+func sendExtraSpecsError(c *gin.Context, err error, typeID, operation string) {
+	switch {
+	case errors.Is(err, errExtraSpecKeyNotFound):
 		common.SendError(c, common.NewNotFoundError("extra spec key"))
-		return
+	case errors.Is(err, database.ErrNoRows): // deleted since the lookup
+		common.SendError(c, volumeTypeNotFound(typeID))
+	default:
+		log.Error().Err(err).Str("operation", operation).Str("type_id", typeID).Msg("failed to change extra specs")
+		common.SendError(c, common.NewInternalServerError("failed to change extra specs"))
 	}
-
-	// Delete the key
-	delete(extraSpecs, key)
-
-	// Save back to database
-	extraSpecsJSON, err := json.Marshal(extraSpecs)
-	if err != nil {
-		log.Error().Err(err).Str("operation", "delete_extra_spec_key").Msg("failed to marshal extra specs")
-		common.SendError(c, common.NewInternalServerError("failed to delete extra spec"))
-		return
-	}
-
-	_, err = svc.pool.Exec(c.Request.Context(),
-		"UPDATE volume_types SET extra_specs = $1 WHERE id = $2",
-		extraSpecsJSON, typeID,
-	)
-	if err != nil {
-		log.Error().Err(err).Str("operation", "delete_extra_spec_key").Msg("failed to save extra specs")
-		common.SendError(c, common.NewInternalServerError("failed to delete extra spec"))
-		return
-	}
-
-	c.Status(http.StatusNoContent)
 }

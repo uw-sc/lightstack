@@ -226,8 +226,9 @@ func TestSecurityGroupActions_UnknownOrForeignGroup_404(t *testing.T) {
 }
 
 // SPEC-033 T238: a group named by nothing but blanks, or not named, is refused before any
-// lookup with upstream's 400s (nova's security_groups _parse): "Security group name cannot be empty" for
-// a name that strips to empty, "Security group not specified" for none.
+// lookup with upstream's 400s: an absent or empty name by the action's schema
+// (schemas/security_groups.py: name required, minLength 1), checked before anything else, and a name of
+// blanks by security_groups.py _parse, "Security group name cannot be empty".
 func TestSecurityGroupActions_BlankOrMissingName_400(t *testing.T) {
 	requireDB(t)
 	r, rec := newSGActionRig(t)
@@ -236,8 +237,8 @@ func TestSecurityGroupActions_BlankOrMissingName_400(t *testing.T) {
 	for _, verb := range []string{"addSecurityGroup", "removeSecurityGroup"} {
 		for _, tc := range []struct{ body, message string }{
 			{`{"` + verb + `":{"name":"   "}}`, "Security group name cannot be empty"},
-			{`{"` + verb + `":{"name":""}}`, "Security group name cannot be empty"},
-			{`{"` + verb + `":{}}`, "Security group not specified"},
+			{`{"` + verb + `":{"name":""}}`, "Invalid input for field/attribute name. Value: . '' should be non-empty"},
+			{`{"` + verb + `":{}}`, "Invalid input for field/attribute " + verb + ". Value: {}. 'name' is a required property"},
 		} {
 			code, body := doReq(r, http.MethodPost, "/v2.1/servers/"+server+"/action", tc.body, tenantHdr(seededProjectID))
 			wantStatus(t, tc.body, code, body, http.StatusBadRequest)

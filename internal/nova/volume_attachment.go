@@ -121,7 +121,7 @@ type AttachVolumeRequest struct {
 
 // AttachVolume attaches a volume to an instance
 func (svc *Service) AttachVolume(c *gin.Context) {
-	instanceID, projectID, authorized := resolveServerOr404(c, svc.pool, c.Param("id"))
+	instanceID, projectID, authorized := svc.resolveServer(c, c.Param("id"))
 	if !authorized {
 		return
 	}
@@ -279,7 +279,7 @@ func (svc *Service) AttachVolume(c *gin.Context) {
 // attachment id IS the volume id; the Terraform provider reads the attachment
 // back by that id after create (SPEC-009 / SC-007).
 func (svc *Service) GetVolumeAttachment(c *gin.Context) {
-	instanceID, _, authorized := resolveServerOr404(c, svc.pool, c.Param("id"))
+	instanceID, _, authorized := svc.resolveServer(c, c.Param("id"))
 	if !authorized {
 		return
 	}
@@ -314,7 +314,7 @@ func (svc *Service) GetVolumeAttachment(c *gin.Context) {
 
 // DetachVolume detaches a volume from an instance
 func (svc *Service) DetachVolume(c *gin.Context) {
-	instanceID, projectID, authorized := resolveServerOr404(c, svc.pool, c.Param("id"))
+	instanceID, projectID, authorized := svc.resolveServer(c, c.Param("id"))
 	if !authorized {
 		return
 	}
@@ -418,7 +418,7 @@ func (svc *Service) DetachVolume(c *gin.Context) {
 
 // ListVolumeAttachments lists all volumes attached to an instance
 func (svc *Service) ListVolumeAttachments(c *gin.Context) {
-	instanceID, _, authorized := resolveServerOr404(c, svc.pool, c.Param("id"))
+	instanceID, _, authorized := svc.resolveServer(c, c.Param("id"))
 	if !authorized {
 		return
 	}

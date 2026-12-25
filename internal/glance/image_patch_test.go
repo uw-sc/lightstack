@@ -92,7 +92,7 @@ func TestImagePatchAdd(t *testing.T) {
 	id := seedPatchImage(t)
 	r := newGlanceTestRouter(t)
 
-	code, body := doPatch(r, "/images/"+id, `[{"op":"add","path":"/min_disk","value":7}]`, hdr(seededProjectID, "member"))
+	code, body := doPatch(r, "/v2/images/"+id, `[{"op":"add","path":"/min_disk","value":7}]`, hdr(seededProjectID, "member"))
 	if code != http.StatusOK {
 		t.Fatalf("add: code=%d body=%s; want 200", code, body)
 	}
@@ -122,9 +122,11 @@ func TestImagePatchReplace(t *testing.T) {
 		{"/min_disk", "10", "min_disk_gb", "10"},
 		{"/min_ram", "512", "min_ram_mb", "512"},
 		{"/name", `"renamed"`, "name", "renamed"},
-		{"/visibility", `"public"`, "visibility", "public"},
+		// community, not public: publicize_image is the administrator's (SPEC-039), a member's
+		// write is the control here.
+		{"/visibility", `"community"`, "visibility", "community"},
 	} {
-		code, body := doPatch(r, "/images/"+id,
+		code, body := doPatch(r, "/v2/images/"+id,
 			`[{"op":"replace","path":"`+tc.path+`","value":`+tc.value+`}]`, hdr(seededProjectID, "member"))
 		if code != http.StatusOK {
 			t.Fatalf("replace %s: code=%d body=%s; want 200", tc.path, code, body)
@@ -145,12 +147,12 @@ func TestImagePatchRemoveRefused(t *testing.T) {
 	r := newGlanceTestRouter(t)
 
 	// Give min_disk a value first, so "unchanged" is distinguishable from "was already 0".
-	if code, body := doPatch(r, "/images/"+id, `[{"op":"replace","path":"/min_disk","value":10}]`, hdr(seededProjectID, "member")); code != http.StatusOK {
+	if code, body := doPatch(r, "/v2/images/"+id, `[{"op":"replace","path":"/min_disk","value":10}]`, hdr(seededProjectID, "member")); code != http.StatusOK {
 		t.Fatalf("setup replace: code=%d body=%s", code, body)
 	}
 
 	for _, path := range []string{"/min_disk", "/min_ram", "/name", "/visibility"} {
-		code, body := doPatch(r, "/images/"+id, `[{"op":"remove","path":"`+path+`"}]`, hdr(seededProjectID, "member"))
+		code, body := doPatch(r, "/v2/images/"+id, `[{"op":"remove","path":"`+path+`"}]`, hdr(seededProjectID, "member"))
 		if code != http.StatusForbidden {
 			t.Errorf("remove %s: code=%d body=%s; want 403", path, code, body)
 		}
@@ -174,7 +176,7 @@ func TestImagePatchUnsupportedOperation(t *testing.T) {
 	r := newGlanceTestRouter(t)
 
 	for _, op := range []string{"move", "copy", "test", "frobnicate"} {
-		code, body := doPatch(r, "/images/"+id,
+		code, body := doPatch(r, "/v2/images/"+id,
 			`[{"op":"`+op+`","path":"/min_disk","value":1}]`, hdr(seededProjectID, "member"))
 		if code != http.StatusBadRequest {
 			t.Errorf("op %s: code=%d body=%s; want 400", op, code, body)
@@ -197,7 +199,7 @@ func TestImagePatchUnwritablePath(t *testing.T) {
 	r := newGlanceTestRouter(t)
 
 	for _, path := range []string{"/status", "/id", "/checksum", "/os_glance_import_task", "/hw_disk_bus", "/arbitrary_property"} {
-		code, body := doPatch(r, "/images/"+id,
+		code, body := doPatch(r, "/v2/images/"+id,
 			`[{"op":"replace","path":"`+path+`","value":"x"}]`, hdr(seededProjectID, "member"))
 		if code != http.StatusForbidden {
 			t.Errorf("path %s: code=%d body=%s; want 403", path, code, body)
@@ -220,7 +222,7 @@ func TestImagePatchIsAtomic(t *testing.T) {
 	r := newGlanceTestRouter(t)
 
 	// First operation is valid, second cannot be applied.
-	code, body := doPatch(r, "/images/"+id,
+	code, body := doPatch(r, "/v2/images/"+id,
 		`[{"op":"replace","path":"/min_disk","value":42},{"op":"remove","path":"/name"}]`,
 		hdr(seededProjectID, "member"))
 	if code == http.StatusOK {
@@ -231,7 +233,7 @@ func TestImagePatchIsAtomic(t *testing.T) {
 	}
 
 	// And the all-valid multi-operation case still applies completely.
-	code, body = doPatch(r, "/images/"+id,
+	code, body = doPatch(r, "/v2/images/"+id,
 		`[{"op":"replace","path":"/min_disk","value":3},{"op":"add","path":"/min_ram","value":256}]`,
 		hdr(seededProjectID, "member"))
 	if code != http.StatusOK {
@@ -253,13 +255,13 @@ func TestImagePatchZeroRows(t *testing.T) {
 	r := newGlanceTestRouter(t)
 
 	// An id that does not exist.
-	if code, body := doPatch(r, "/images/"+uuid.NewString(),
+	if code, body := doPatch(r, "/v2/images/"+uuid.NewString(),
 		`[{"op":"replace","path":"/min_disk","value":5}]`, hdr(seededProjectID, "member")); code != http.StatusNotFound {
 		t.Errorf("missing image: code=%d body=%s; want 404", code, body)
 	}
 
 	// An image owned by another project.
-	if code, body := doPatch(r, "/images/"+id,
+	if code, body := doPatch(r, "/v2/images/"+id,
 		`[{"op":"replace","path":"/min_disk","value":5}]`, hdr(patchOtherProject, "member")); code != http.StatusNotFound {
 		t.Errorf("other project's image: code=%d body=%s; want 404", code, body)
 	}
@@ -280,7 +282,7 @@ func TestImagePatchValueType(t *testing.T) {
 		`[{"op":"replace","path":"/min_ram","value":true}]`,
 		`[{"op":"replace","path":"/name","value":42}]`,
 	} {
-		code, resp := doPatch(r, "/images/"+id, body, hdr(seededProjectID, "member"))
+		code, resp := doPatch(r, "/v2/images/"+id, body, hdr(seededProjectID, "member"))
 		if code >= 500 {
 			t.Errorf("%s: code=%d resp=%s; a wrong-typed value must not be a server fault", body, code, resp)
 		}
@@ -303,7 +305,7 @@ func TestImagePatchMalformedDocument(t *testing.T) {
 		`[{"op":"replace","value":1}]`,
 		`["not an object"]`,
 	} {
-		code, resp := doPatch(r, "/images/"+id, body, hdr(seededProjectID, "member"))
+		code, resp := doPatch(r, "/v2/images/"+id, body, hdr(seededProjectID, "member"))
 		if code != http.StatusBadRequest {
 			t.Errorf("%s: code=%d resp=%s; want 400", body, code, resp)
 		}
@@ -348,13 +350,20 @@ func TestImagePatchBindsNumbersAsJSONNumber(t *testing.T) {
 func TestImageVisibilityAcceptsOnlyWhatTheProductHonours(t *testing.T) {
 	requireDB(t)
 	r := newGlanceTestRouter(t)
+	// roles is who may set v: public is the administrator's (publicize_image, SPEC-039).
+	roles := func(v string) string {
+		if v == "public" {
+			return "admin"
+		}
+		return "member"
+	}
 
 	t.Run("patch", func(t *testing.T) {
 		for _, v := range []string{"public", "private", "shared", "community"} {
 			id := seedPatchImage(t)
-			code, body := doPatch(r, "/images/"+id,
+			code, body := doPatch(r, "/v2/images/"+id,
 				`[{"op":"replace","path":"/visibility","value":"`+v+`"}]`,
-				hdr(seededProjectID, "member"))
+				hdr(seededProjectID, roles(v)))
 			if code != http.StatusOK {
 				t.Errorf("visibility=%q: code=%d body=%s; want 200", v, code, body)
 			}
@@ -366,7 +375,7 @@ func TestImageVisibilityAcceptsOnlyWhatTheProductHonours(t *testing.T) {
 		// Refused, and nothing written: none of these is an upstream visibility.
 		for _, v := range []string{"nonsense", "PUBLIC", ""} {
 			id := seedPatchImage(t)
-			code, body := doPatch(r, "/images/"+id,
+			code, body := doPatch(r, "/v2/images/"+id,
 				`[{"op":"replace","path":"/visibility","value":"`+v+`"}]`,
 				hdr(seededProjectID, "member"))
 			if code != http.StatusBadRequest {
@@ -382,10 +391,10 @@ func TestImageVisibilityAcceptsOnlyWhatTheProductHonours(t *testing.T) {
 		// The create path had the same hole, and validating only the patch path would
 		// leave the two accepting different value sets.
 		post := func(v string) (int, string) {
-			req := httptest.NewRequest(http.MethodPost, "/images",
+			req := httptest.NewRequest(http.MethodPost, "/v2/images",
 				strings.NewReader(`{"name":"vis-probe","visibility":"`+v+`"}`))
 			req.Header.Set("Content-Type", "application/json")
-			for k, hv := range hdr(seededProjectID, "member") {
+			for k, hv := range hdr(seededProjectID, roles(v)) {
 				req.Header.Set(k, hv)
 			}
 			w := httptest.NewRecorder()

@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/cobaltcore-dev/lightstack/internal/common"
+	"github.com/cobaltcore-dev/lightstack/internal/database"
 	"github.com/gin-gonic/gin"
 )
 
@@ -93,6 +95,9 @@ func TestCreateEC2Credential_ProjectExistence(t *testing.T) {
 	var created struct {
 		Credential struct {
 			Access string `json:"access"`
+			Links  struct {
+				Self string `json:"self"`
+			} `json:"links"`
 		} `json:"credential"`
 	}
 	if err := json.Unmarshal(w.Body.Bytes(), &created); err == nil && created.Credential.Access != "" {
@@ -100,5 +105,39 @@ func TestCreateEC2Credential_ProjectExistence(t *testing.T) {
 			_, _ = testPool.Exec(context.Background(),
 				"DELETE FROM credentials WHERE access_key = $1", created.Credential.Access)
 		})
+	}
+	// The self link is absolute, on Identity's base URL, as upstream's base_url (users.py
+	// _add_self_referential_link).
+	base, _ := gin.CreateTestContext(httptest.NewRecorder())
+	base.Request = httptest.NewRequest(http.MethodPost, "/v3/users/"+adminID+"/credentials/OS-EC2", nil)
+	if want := identityBaseURL(base) + "/v3/users/" + adminID + "/credentials/OS-EC2/" + created.Credential.Access; created.Credential.Links.Self != want {
+		t.Errorf("self link = %q; want %q", created.Credential.Links.Self, want)
+	}
+}
+
+// concurrentDeleteDB runs every credential DELETE twice: the first stands in for a concurrent delete
+// that won the race, so the handler's own statement matches no row.
+type concurrentDeleteDB struct{ database.DB }
+
+func (d concurrentDeleteDB) Exec(ctx context.Context, query string, args ...any) (database.Result, error) {
+	if strings.HasPrefix(strings.TrimSpace(query), "DELETE FROM credentials") {
+		if _, err := d.DB.Exec(ctx, query, args...); err != nil {
+			return nil, err
+		}
+	}
+	return d.DB.Exec(ctx, query, args...)
+}
+
+// TestDeleteEC2CredentialDeletedMeanwhile: a credential deleted between the handler's lookup and its
+// own delete answers the credential's 404, as a missing one does.
+func TestDeleteEC2CredentialDeletedMeanwhile(t *testing.T) {
+	requireDB(t)
+	seedKeystonePolicy(t)
+	gin.SetMode(gin.TestMode)
+	r := gin.New()
+	NewService(concurrentDeleteDB{testPool}, testRelease, newTokenAuthService()).RegisterRoutes(&r.RouterGroup, ksPolicyAuth, passBody)
+	w := ksSend(r, http.MethodDelete, "/v3/users/"+ksU+"/credentials/OS-EC2/"+ksAccess, "", ksCallerHeaders(common.RoleMember))
+	if want := "Could not find credential: " + ec2CredentialID(ksAccess) + "."; w.Code != http.StatusNotFound || !strings.Contains(w.Body.String(), want) {
+		t.Errorf("%d %s; want 404 %q", w.Code, w.Body.String(), want)
 	}
 }

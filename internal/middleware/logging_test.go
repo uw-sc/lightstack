@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"testing"
 
+	"github.com/cobaltcore-dev/lightstack/internal/common"
 	"github.com/gin-gonic/gin"
 	"github.com/rs/zerolog"
 )
@@ -98,7 +99,7 @@ func TestLoggingNamesTheCallerNotTheTarget(t *testing.T) {
 		// What the auth middleware does.
 		c.Set("user_id", actingUser)
 		c.Set("project_id", callerProj)
-		c.Set(CallerProjectKey, callerProj)
+		c.Set(common.CallerProjectKey, callerProj)
 		// What the compute action dispatcher does: rebind the effective project to the
 		// server's owner so every sub-handler scopes to it.
 		c.Set("project_id", targetProj)
@@ -123,7 +124,7 @@ func TestLoggingSameProjectRequestIsUnchanged(t *testing.T) {
 	line := completedLine(t, func(c *gin.Context) {
 		c.Set("user_id", actingUser)
 		c.Set("project_id", callerProj)
-		c.Set(CallerProjectKey, callerProj)
+		c.Set(common.CallerProjectKey, callerProj)
 		c.Status(http.StatusOK)
 	})
 

@@ -143,6 +143,40 @@ func TestKeystoneCreateUser_Contract(t *testing.T) {
 4. **Skip if not running** - Use `SkipIfLightstackNotRunning(t)` to avoid false CI failures.
 5. **Descriptive names** - Use `Test{Service}{Action}_Contract` naming (e.g., `TestKeystoneCreateUser_Contract`).
 
+### Callers other than the admin
+
+The suite authenticates as the seeded `admin`. A test of what another persona may do asks for a caller
+of its own:
+
+```go
+reader := contract.CallerClients(t, "reader") // a fresh user holding exactly `reader` on the test project
+_, err := volumes.Create(reader.BlockStorage, volumes.CreateOpts{Size: 1}).Extract()
+```
+
+`CallerClients(t, roles...)` creates the user as the admin, assigns each named role, authenticates as
+it and returns its clients (`Provider`, `Identity`, `Compute`, `Network`, `BlockStorage`, `Image`,
+plus `UserID` and `ProjectID`); the user is deleted when the test ends. Tokens carry the role chain
+(`admin` → `manager` → `member` → `reader`), so a `member` caller also passes reader rules. What a
+persona may do differs per `api_version` for Block Storage: read the selected entry with
+`apiversion.Select(os.Getenv("LIGHTSTACK_API_VERSION"))`, as `version_table_test.go` does.
+
+A caller of another project is `CallerClientsOn(t, projectID, roles...)`, the same on a project of the
+test's choosing; `NewProject(t)` creates one, deleted when the test ends:
+
+```go
+other := contract.CallerClientsOn(t, contract.NewProject(t), "member") // a member of a project of its own
+```
+
+A per-service persona test (`<service>/personas_test.go`) lists one read and one write per family as
+`contract.PersonaStep`s — the family, the rule that checks the call, the rule's weakest persona
+(`reader`, `member`, `manager` or `admin`) and the call — and hands them to
+`contract.CheckPersonas(t, steps, contract.Personas[C]{Reader: …, Member: …, Manager: …}, refused)`, `C`
+being what a step calls with — a service client or the `Clients`. It makes every step as each of the
+three callers: one the step's persona admits must succeed, any other must get the service's policy
+refusal naming the rule, as `refused(err, rule)` decides — `contract.PolicyRefusal` for Compute's and
+Block Storage's "Policy doesn't allow <rule> to be performed.", a predicate of the package's own for
+the other services' wording.
+
 ### Gophercloud Packages
 
 - **Keystone**: `github.com/gophercloud/gophercloud/openstack/identity/v3/{users,projects,roles}`

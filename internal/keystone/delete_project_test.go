@@ -105,8 +105,12 @@ func TestTokenOfAGoneProjectIsRefused(t *testing.T) {
 		project, "gone-"+project[:8]); err != nil {
 		t.Fatalf("project: %v", err)
 	}
+	if _, err := testPool.Exec(ctx, `INSERT INTO role_assignments (user_id, project_id, role_id) VALUES ($1, $2, $3)`,
+		rgwCompatSeededAdminID, project, rgwCompatMemberRoleID); err != nil {
+		t.Fatalf("membership: %v", err)
+	}
 	token := mintTestToken(t, &TokenClaims{
-		UserID: "00000000-0000-0000-0000-000000000001", ProjectID: project,
+		UserID: rgwCompatSeededAdminID, ProjectID: project,
 		RegisteredClaims: jwt.RegisteredClaims{ExpiresAt: jwt.NewNumericDate(time.Now().Add(time.Hour))},
 	})
 	validates := func(state string, want bool) {

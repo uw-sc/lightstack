@@ -11,7 +11,9 @@ import (
 	"github.com/google/uuid"
 )
 
-func TestTaskListAndGetAreOwnerScoped(t *testing.T) {
+// TestTasksAreAdministratorOnly: the tasks API is the administrator's, who reads every task
+// (tasks_api_access, contracts/image-policy.md *Tasks*).
+func TestTasksAreAdministratorOnly(t *testing.T) {
 	requireDB(t)
 	r := newGlanceTestRouter(t)
 	ownerID, foreignID := seededUserID, uuid.NewString()
@@ -41,39 +43,23 @@ func TestTaskListAndGetAreOwnerScoped(t *testing.T) {
 		_, _ = testPool.Exec(context.Background(), "DELETE FROM image_tasks WHERE id IN ($1, $2)", ownerTaskID, foreignTaskID)
 	})
 
+	// tasks_api_access is the tasks API's only gate, and it is the administrator's (SPEC-039): a member
+	// is refused before anything is read, its own task included.
 	member := userHdr(ownerID, "member")
-	code, body := doReq(r, http.MethodGet, "/tasks", member)
-	if code != http.StatusOK {
-		t.Fatalf("member list tasks: code=%d body=%s", code, body)
-	}
-	var listed struct {
-		Tasks []map[string]any `json:"tasks"`
-	}
-	if err := json.Unmarshal([]byte(body), &listed); err != nil {
-		t.Fatalf("decode task list: %v", err)
-	}
-	if len(listed.Tasks) != 1 || listed.Tasks[0]["id"] != ownerTaskID {
-		t.Errorf("member task list = %s; want only task %s", body, ownerTaskID)
-	}
-	if strings.Contains(body, "foreign-private-input") {
-		t.Errorf("member task list leaked foreign task data: %s", body)
-	}
-
-	code, body = doReq(r, http.MethodGet, "/tasks/"+ownerTaskID, member)
-	if code != http.StatusOK || !strings.Contains(body, "owner-private-input") {
-		t.Errorf("owner get task: code=%d body=%s; want 200 with own task data", code, body)
-	}
-	code, body = doReq(r, http.MethodGet, "/tasks/"+foreignTaskID, member)
-	if code != http.StatusNotFound || strings.Contains(body, "foreign-private-input") || strings.Contains(body, "internal message") {
-		t.Errorf("foreign get task: code=%d body=%s; want opaque 404", code, body)
+	for _, path := range []string{"/v2/tasks", "/v2/tasks/" + ownerTaskID, "/v2/tasks/" + foreignTaskID} {
+		code, body := doReq(r, http.MethodGet, path, member)
+		if code != http.StatusForbidden || !strings.Contains(body, "You are not authorized to complete tasks_api_access action.") ||
+			strings.Contains(body, "private-input") {
+			t.Errorf("member GET %s: code=%d body=%s; want 403 tasks_api_access", path, code, body)
+		}
 	}
 
 	admin := userHdr(uuid.NewString(), "admin")
-	code, body = doReq(r, http.MethodGet, "/tasks", admin)
+	code, body := doReq(r, http.MethodGet, "/v2/tasks", admin)
 	if code != http.StatusOK || !strings.Contains(body, ownerTaskID) || !strings.Contains(body, foreignTaskID) {
 		t.Errorf("admin list tasks: code=%d body=%s; want both tasks", code, body)
 	}
-	code, body = doReq(r, http.MethodGet, "/tasks/"+foreignTaskID, admin)
+	code, body = doReq(r, http.MethodGet, "/v2/tasks/"+foreignTaskID, admin)
 	if code != http.StatusOK || !strings.Contains(body, "foreign-private-input") {
 		t.Errorf("admin get foreign task: code=%d body=%s; want 200", code, body)
 	}

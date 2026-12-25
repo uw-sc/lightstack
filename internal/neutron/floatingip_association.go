@@ -26,18 +26,27 @@ type floatingPort struct {
 	id, networkID, subnetID, fixedIP string
 }
 
-// portFixedIP locks a port of the caller's project, of any project for an administrator (SPEC-033
-// FR-058), and reads the fixed IP a floating IP reaches on it (withFixedIP).
-func portFixedIP(ctx context.Context, q subnetQuerier, caller callerScope, portID, requested string) (floatingPort, error) {
-	query := "SELECT network_id::text, fixed_ips FROM ports WHERE id::text = $1 AND " + common.OwnerOrAdmin("project_id", "$2", "$3") + " FOR UPDATE"
+// portFixedIP locks the port a floating IP of project reaches, looked up as its show reads it — its
+// project's, its network owner's, any project's for an administrator or a service (caller.global) — and
+// reads the fixed IP the floating IP reaches on it (withFixedIP). A port of another project than the
+// floating IP's is 400 unless the caller is an administrator (SPEC-033 FR-058): upstream's
+// _internal_fip_assoc_data reads the port in the caller's context, then checks context.is_admin alone.
+func portFixedIP(ctx context.Context, q subnetQuerier, caller callerScope, project, portID, requested string) (floatingPort, error) {
+	query := "SELECT network_id::text, fixed_ips, COALESCE(project_id::text, '') FROM ports p WHERE id::text = $1 AND " +
+		scopeOrAdmin(portOnReadableNetwork("$2"), "$3") + " FOR UPDATE"
 	p := floatingPort{id: portID}
 	var fixed common.FixedIPs
-	err := q.QueryRow(ctx, query, portID, caller.project, caller.admin).Scan(&p.networkID, &fixed)
+	var owner string
+	err := q.QueryRow(ctx, query, portID, caller.project, caller.global).Scan(&p.networkID, &fixed, &owner)
 	if errors.Is(err, database.ErrNoRows) {
 		return p, common.NewNotFoundError("port")
 	}
 	if err != nil {
 		return p, fmt.Errorf("read port %s: %w", portID, err)
+	}
+	if !caller.admin && !common.SameProjectID(owner, project) {
+		return p, badRequest("floatingip", fmt.Sprintf(
+			"Cannot process floating IP association with Port %s, since that port is owned by a different project", portID))
 	}
 	return p.withFixedIP(fixed, requested)
 }

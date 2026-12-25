@@ -1,12 +1,14 @@
 package neutron
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -34,11 +36,247 @@ type CreatePortRequest struct {
 		TenantID  *string `json:"tenant_id"`
 		// The addresses asked for: absent takes one of the network's first subnet, a list exactly
 		// those, each naming a subnet, an address or both (FR-032, FR-053).
-		FixedIPs *[]struct {
-			SubnetID  string `json:"subnet_id"`
-			IPAddress string `json:"ip_address"`
-		} `json:"fixed_ips"`
+		FixedIPs *[]fixedIPEntry `json:"fixed_ips"`
+		// The port's MAC: absent generates one.
+		MACAddress *string `json:"mac_address"`
+		// The node the port is bound to: an administrator's or a service's to set.
+		HostID *string `json:"binding:host_id"`
+		// Not an attribute Lightstack serves: refused (unrecognizedAttributes).
+		AllowedAddressPairs json.RawMessage `json:"allowed_address_pairs"`
 	} `json:"port"`
+}
+
+// fixedIPEntry is an entry of a port's fixed_ips, with the keys of the attribute's sub-rules it gives
+// in the request's order: the order of its sub-attribute rules (contracts/network-policy.md §1.4).
+type fixedIPEntry struct {
+	SubnetID  string `json:"subnet_id"`
+	IPAddress string `json:"ip_address"`
+	keys      []string
+}
+
+func (e *fixedIPEntry) UnmarshalJSON(b []byte) error {
+	type plain fixedIPEntry
+	if err := json.Unmarshal(b, (*plain)(e)); err != nil {
+		return err
+	}
+	dec := json.NewDecoder(bytes.NewReader(b))
+	if _, err := dec.Token(); err != nil { // the object's opening brace
+		return err
+	}
+	for dec.More() {
+		key, err := dec.Token()
+		if err != nil {
+			return err
+		}
+		if key == "subnet_id" || key == "ip_address" {
+			e.keys = append(e.keys, key.(string))
+		}
+		var value json.RawMessage
+		if err := dec.Decode(&value); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// unrecognizedAttributes refuses allowed_address_pairs, which a body may carry only with the
+// allowed-address-pairs extension Lightstack does not serve: upstream's 400 for an attribute of no
+// loaded extension, before any policy (neutron_lib/api/attributes.py verify_attributes).
+func unrecognizedAttributes(pairs json.RawMessage) *common.OpenStackError {
+	if len(pairs) == 0 {
+		return nil
+	}
+	return common.NewNeutronError(http.StatusBadRequest, "HTTPBadRequest", "Unrecognized attribute(s) 'allowed_address_pairs'")
+}
+
+// parseMAC reads a mac_address as upstream's attribute does: converted to xx:xx:xx:xx:xx:xx, it must
+// be a 48-bit MAC in one of netaddr's forms that is neither all zeros nor broadcast, else 400
+// (neutron_lib validate_mac_address, convert_to_sanitized_mac_address, INVALID_MAC_ADDRESSES). The
+// refusal quotes the value as converted: neutron_lib converts before it validates.
+func parseMAC(value string) (string, *common.OpenStackError) {
+	if mac, ok := sanitizedMAC(value); ok && !slices.Contains([]string{"00:00:00:00:00:00", "ff:ff:ff:ff:ff:ff"}, mac) {
+		return mac, nil
+	}
+	return "", invalidAttribute("mac_address", fmt.Sprintf("'%s' is not a valid MAC address", convertedMAC(value)))
+}
+
+// convertedMAC is upstream's convert_to_sanitized_mac_address: value as xx:xx:xx:xx:xx:xx when it is one
+// of netaddr's forms, else value as given.
+func convertedMAC(value string) string {
+	if mac, ok := sanitizedMAC(value); ok {
+		return mac
+	}
+	return value
+}
+
+// macFormats are the EUI-48 string forms netaddr parses (netaddr 1.3.0, strategy/eui48.py
+// RE_MAC_FORMATS): six words of 1-2 hex digits by colon or dash, three of 1-4 by colon, dash or dot, two
+// of 5-6 by dash or colon, or 11-12 digits bare.
+var macFormats = []*regexp.Regexp{
+	macFormat(`[0-9a-f]{1,2}`, ":", 6), macFormat(`[0-9a-f]{1,2}`, "-", 6),
+	macFormat(`[0-9a-f]{1,4}`, ":", 3), macFormat(`[0-9a-f]{1,4}`, "-", 3), macFormat(`[0-9a-f]{1,4}`, `\.`, 3),
+	macFormat(`[0-9a-f]{5,6}`, "-", 2), macFormat(`[0-9a-f]{5,6}`, ":", 2),
+	macFormat(`[0-9a-f]{11,12}`, "", 1),
+}
+
+// macFormat matches n words by sep, case-insensitively, each a group.
+func macFormat(word, sep string, n int) *regexp.Regexp {
+	return regexp.MustCompile("(?i)^(" + word + ")" + strings.Repeat(sep+"("+word+")", n-1) + "$")
+}
+
+// sanitizedMAC is value in netaddr's mac_unix_expanded dialect, when it is one of macFormats: each word
+// left-padded with zeros to the width its count gives, as netaddr's str_to_int pads it.
+func sanitizedMAC(value string) (string, bool) {
+	for _, format := range macFormats {
+		words := format.FindStringSubmatch(value)
+		if words == nil {
+			continue
+		}
+		width := 12 / (len(words) - 1)
+		var digits strings.Builder
+		for _, w := range words[1:] {
+			digits.WriteString(strings.Repeat("0", width-len(w)) + strings.ToLower(w))
+		}
+		hex := digits.String()
+		pairs := make([]string, 6)
+		for i := range pairs {
+			pairs[i] = hex[2*i : 2*i+2]
+		}
+		return strings.Join(pairs, ":"), true
+	}
+	return "", false
+}
+
+// parsedMAC is parseMAC of a body's mac_address when it gives one.
+func parsedMAC(value *string) (*string, *common.OpenStackError) {
+	if value == nil {
+		return nil, nil
+	}
+	mac, refusal := parseMAC(*value)
+	return &mac, refusal
+}
+
+// requireMACFree takes the network's MAC lock in the caller's transaction and answers upstream's 409
+// when another port of the network has mac: the lock serialises every request that sets a MAC, which
+// ports has no unique index to do.
+func requireMACFree(ctx context.Context, tx database.Tx, networkID, portID, mac string) error {
+	if err := database.AdvisoryLock(ctx, tx, "lightstack:port-mac:"+networkID); err != nil {
+		return err
+	}
+	var used bool
+	if err := tx.QueryRow(ctx,
+		"SELECT EXISTS (SELECT 1 FROM ports WHERE network_id::text = $1 AND mac_address = $2 AND id::text <> $3)",
+		networkID, mac, portID).Scan(&used); err != nil {
+		return fmt.Errorf("read whether MAC %s is in use: %w", mac, err)
+	}
+	if used {
+		return common.NewNeutronError(http.StatusConflict, "MacAddressInUse",
+			fmt.Sprintf("Unable to complete operation for network %s. The mac address %s is in use.", networkID, mac))
+	}
+	return nil
+}
+
+// fixedIPKeys are the keys of each fixed_ips entry, for its sub-attribute rules; nil when fixed_ips
+// was not given.
+func fixedIPKeys(entries *[]fixedIPEntry) [][]string {
+	if entries == nil {
+		return nil
+	}
+	keys := [][]string{}
+	for _, e := range *entries {
+		keys = append(keys, e.keys)
+	}
+	return keys
+}
+
+// portCreate is a port create's body as it is checked before anything is looked up (research R12): its
+// MAC, nil to generate one; its groups when given; its requested addresses, nil when fixed_ips is absent.
+type portCreate struct {
+	mac         *string
+	groups      []string
+	groupsGiven bool
+	requested   []requestedFixedIP
+}
+
+// parseCreatePort checks a port create's body as upstream does before any lookup: no attribute Lightstack
+// does not serve, a usable MAC, well-formed groups, and fixed_ips entries that each name a subnet or an
+// address, no address twice.
+func parseCreatePort(req CreatePortRequest) (portCreate, *common.OpenStackError) {
+	var body portCreate
+	if refusal := unrecognizedAttributes(req.Port.AllowedAddressPairs); refusal != nil {
+		return body, refusal
+	}
+	var refusal *common.OpenStackError
+	if body.mac, refusal = parsedMAC(req.Port.MACAddress); refusal != nil {
+		return body, refusal
+	}
+	if body.groups, body.groupsGiven, refusal = parseSecurityGroupsField(req.Port.SecurityGroups); refusal != nil {
+		return body, refusal
+	}
+	if req.Port.FixedIPs == nil {
+		return body, nil
+	}
+	body.requested = []requestedFixedIP{}
+	for _, f := range *req.Port.FixedIPs {
+		if f.SubnetID == "" && f.IPAddress == "" {
+			return body, invalidInput("each of fixed_ips names a subnet_id, an ip_address or both")
+		}
+		body.requested = append(body.requested, requestedFixedIP{subnetID: f.SubnetID, ipAddress: f.IPAddress})
+	}
+	return body, duplicateAddress("fixed_ips", body.requested)
+}
+
+// portNetwork looks up the network a port create names — the caller's project's, a shared one, or for an
+// administrator any project's, by id (SPEC-033 FR-058) — and returns what the port's network-bound
+// attribute rules bind to: its project, and whether it is shared. A network it does not find is 404,
+// answered here.
+func (svc *Service) portNetwork(c *gin.Context, networkID string) (common.Target, bool) {
+	var owner string
+	var shared bool
+	err := svc.pool.QueryRow(c.Request.Context(),
+		"SELECT COALESCE(project_id::text, ''), shared FROM networks WHERE id = $1 AND "+scopeOrAdmin("(project_id = $2 OR shared = true)", "$3"),
+		networkID, c.GetString("project_id"), globalScope(c),
+	).Scan(&owner, &shared)
+	// Any error other than no row answers 404 too (second review, AGY-1): a network_id that is not a UUID
+	// fails the cast rather than matching no row, and going unchecked it once fell through with the network
+	// empty, all the way to networking.BridgeNameForNetwork, which panicked on anything shorter than 8
+	// characters. AllocatePortForInstance, which runs the very same lookup for the instance-boot path, checks
+	// both too.
+	if err != nil {
+		if !errors.Is(err, database.ErrNoRows) {
+			log.Warn().Err(err).Str("network_id", networkID).Msg("port create: unusable network_id")
+		}
+		common.SendError(c, common.NewNotFoundError("network"))
+		return common.Target{}, false
+	}
+	return sharedTarget(shared, owner), true
+}
+
+// createPortGroups is the groups a new port of projectID gets: those given, each the project's, or the
+// project's default when the field is absent; null and [] give none (SPEC-033 FR-017). A trusted port has
+// none, whatever is given, as upstream (FR-072). Resolved before anything is created, so a refused group
+// leaves nothing behind. A refusal or failure is answered here.
+func (svc *Service) createPortGroups(c *gin.Context, deviceOwner string, body portCreate, projectID string) ([]string, bool) {
+	ctx := c.Request.Context()
+	switch {
+	case trustedOwner(deviceOwner):
+		return []string{}, true
+	case body.groupsGiven:
+		if err := requireGroupsOfProject(ctx, svc.pool, body.groups, projectID, isAdmin(c)); err != nil {
+			sendPortChangeError(c, err, "create")
+			return nil, false
+		}
+		return body.groups, true
+	}
+	// OpenStack guarantees every project has a default group (Neutron creates it lazily); ensure it rather
+	// than silently creating a port with none.
+	defaultSGID, err := EnsureDefaultSecurityGroup(ctx, svc.pool, projectID)
+	if err != nil {
+		log.Error().Err(err).Str("project_id", projectID).Msg("failed to ensure default security group")
+		common.SendError(c, common.NewInternalServerError("failed to ensure default security group"))
+		return nil, false
+	}
+	return []string{defaultSGID}, true
 }
 
 // CreatePort creates a new port
@@ -48,73 +286,47 @@ func (svc *Service) CreatePort(c *gin.Context) {
 		common.SendError(c, common.NewBadRequestError("invalid request body"))
 		return
 	}
-
-	// The body's groups are checked before anything is looked up, as upstream does (research R12).
-	securityGroups, groupsGiven, groupsErr := parseSecurityGroupsField(req.Port.SecurityGroups)
-	if groupsErr != nil {
-		common.SendError(c, groupsErr)
+	body, refusal := parseCreatePort(req)
+	if refusal != nil {
+		common.SendError(c, refusal)
 		return
 	}
-	var requested []requestedFixedIP
-	if req.Port.FixedIPs != nil {
-		requested = []requestedFixedIP{}
-		for _, f := range *req.Port.FixedIPs {
-			if f.SubnetID == "" && f.IPAddress == "" {
-				common.SendError(c, invalidInput("each of fixed_ips names a subnet_id, an ip_address or both"))
-				return
-			}
-			requested = append(requested, requestedFixedIP{subnetID: f.SubnetID, ipAddress: f.IPAddress})
-		}
-		if refusal := duplicateAddress("fixed_ips", requested); refusal != nil {
-			common.SendError(c, refusal)
-			return
-		}
-	}
+	requestedMAC, requested := body.mac, body.requested
 
 	projectID, ok := svc.ownerOf(c, req.Port.ProjectID, req.Port.TenantID)
 	if !ok {
 		return
 	}
 	portID := uuid.New().String()
-	macAddress := generateMAC()
+	macAddress := derefOr(requestedMAC, generateMAC())
+	host := derefOr(req.Port.HostID, "")
 
 	adminStateUp := true
 	if req.Port.AdminStateUp != nil {
 		adminStateUp = *req.Port.AdminStateUp
 	}
 
-	// Get network and subnet info to allocate IP
-	var networkID, networkProject string
-	// The port's project's network, a shared one, or for an administrator any project's, by id
-	// (SPEC-033 FR-058).
-	err := svc.pool.QueryRow(c.Request.Context(),
-		"SELECT id, COALESCE(project_id::text, '') FROM networks WHERE id = $1 AND "+scopeOrAdmin("(project_id = $2 OR shared = true)", "$3"),
-		req.Port.NetworkID, c.GetString("project_id"), isAdmin(c),
-	).Scan(&networkID, &networkProject)
-
-	if errors.Is(err, database.ErrNoRows) {
-		common.SendError(c, common.NewNotFoundError("network"))
+	network, ok := svc.portNetwork(c, req.Port.NetworkID)
+	if !ok {
 		return
 	}
-	// Any OTHER error had to be handled too (second review, AGY-1). A network_id that is not a UUID
-	// fails the cast rather than matching no row, so it is not ErrNoRows — and going unchecked it
-	// fell through with networkID empty, all the way to networking.BridgeNameForNetwork, which
-	// panicked on anything shorter than 8 characters. AllocatePortForInstance, which runs the very
-	// same lookup for the instance-boot path, has always checked both; the two disagreeing is the
-	// asymmetry #546 noted between these paths.
-	if err != nil {
-		log.Warn().Err(err).Str("network_id", req.Port.NetworkID).Msg("port create: unusable network_id")
-		common.SendError(c, common.NewNotFoundError("network"))
-		return
+	// create_port binds to the port's project; the attributes the body sets enter its match rule (§3.1).
+	given := portAttributes{
+		mac:      requestedMAC != nil,
+		fixedIPs: fixedIPKeys(req.Port.FixedIPs),
+		deviceID: req.Port.DeviceID != "",
+		host:     req.Port.HostID != nil,
 	}
-	if refusal := networkDeviceOwnerRefusal("create_port", req.Port.DeviceOwner, networkProject, c.GetString("project_id"), isAdmin(c)); refusal != nil {
-		common.SendError(c, refusal)
+	if req.Port.DeviceOwner != "" {
+		given.deviceOwner = &req.Port.DeviceOwner
+	}
+	if !svc.authorize(c, targetOf(projectID), portRules(c, "create_port", given, network)...) {
 		return
 	}
 
 	// Get subnet to allocate IP
 	var subnetID string
-	err = svc.pool.QueryRow(c.Request.Context(),
+	err := svc.pool.QueryRow(c.Request.Context(),
 		"SELECT id FROM subnets WHERE network_id = $1 LIMIT 1",
 		req.Port.NetworkID,
 	).Scan(&subnetID)
@@ -126,27 +338,9 @@ func (svc *Service) CreatePort(c *gin.Context) {
 	}
 	fixedIPs := common.FixedIPs{}
 
-	// The port's groups: those given, each the project's, or the project's default when the field
-	// is absent. null and [] give none (SPEC-033 FR-017). A trusted port has none, whatever is given,
-	// as upstream (FR-072). Resolved before anything is created, so a refused group leaves nothing
-	// behind.
-	if trustedOwner(req.Port.DeviceOwner) {
-		securityGroups = []string{}
-	} else if groupsGiven {
-		if err := requireGroupsOfProject(c.Request.Context(), svc.pool, securityGroups, projectID, isAdmin(c)); err != nil {
-			sendPortChangeError(c, err, "create")
-			return
-		}
-	} else {
-		// OpenStack guarantees every project has a default group (Neutron creates it lazily);
-		// ensure it rather than silently creating a port with none.
-		defaultSGID, err := EnsureDefaultSecurityGroup(c.Request.Context(), svc.pool, projectID)
-		if err != nil {
-			log.Error().Err(err).Str("port_id", portID).Msg("failed to ensure default security group")
-			common.SendError(c, common.NewInternalServerError("failed to ensure default security group"))
-			return
-		}
-		securityGroups = []string{defaultSGID}
+	securityGroups, ok := svc.createPortGroups(c, req.Port.DeviceOwner, body, projectID)
+	if !ok {
+		return
 	}
 
 	// No device is made here: libvirt makes the guest's TAP, named for the port, and the node the port
@@ -183,12 +377,18 @@ func (svc *Service) CreatePort(c *gin.Context) {
 			}
 			fixedIPs = common.FixedIPs{{SubnetID: subnetID, IPAddress: ip}}
 		}
+		if requestedMAC != nil {
+			if err := requireMACFree(c.Request.Context(), tx, req.Port.NetworkID, portID, macAddress); err != nil {
+				return err
+			}
+		}
 		fixedIPsJSON, _ := json.Marshal(fixedIPs)
 		_, err := tx.Exec(c.Request.Context(), `
-		INSERT INTO ports (id, name, network_id, project_id, device_id, device_owner, mac_address, admin_state_up, status, fixed_ips, created_at, updated_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+		INSERT INTO ports (id, name, network_id, project_id, device_id, device_owner, mac_address, admin_state_up, status, fixed_ips, binding_host_id, created_at, updated_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
 	`, portID, req.Port.Name, req.Port.NetworkID, projectID, sql.NullString{String: req.Port.DeviceID, Valid: req.Port.DeviceID != ""},
-			sql.NullString{String: req.Port.DeviceOwner, Valid: req.Port.DeviceOwner != ""}, macAddress, adminStateUp, portStatus, fixedIPsJSON, now, now)
+			sql.NullString{String: req.Port.DeviceOwner, Valid: req.Port.DeviceOwner != ""}, macAddress, adminStateUp, portStatus, fixedIPsJSON,
+			common.NullIfEmpty(host), now, now)
 		if err != nil {
 			return err
 		}
@@ -215,15 +415,21 @@ func (svc *Service) CreatePort(c *gin.Context) {
 	// FR-008, R29, R32). A create they cannot apply is undone compare-and-set and answers 500.
 	ctx := c.Request.Context()
 	dhcp := servesDHCP(ctx, svc.pool, fixedIPs)
-	if err := svc.applyPortCreate(ctx, req.Port.NetworkID, dhcp, securityGroups); err != nil {
+	if err := svc.applyPortCreate(ctx, portID, req.Port.NetworkID, dhcp, securityGroups); err != nil {
 		log.Error().Err(err).Str("port_id", portID).Msg("create a port: it could not be applied; the create was not applied")
 		svc.undoPortCreate(ctx, portID, created)
-		svc.reapplyPortCreate(ctx, req.Port.NetworkID, dhcp, securityGroups)
+		svc.reapplyPortCreate(ctx, portID, req.Port.NetworkID, host, dhcp, securityGroups)
 		common.SendError(c, common.NewInternalServerError("failed to create port"))
 		return
 	}
 
-	svc.answerPort(c, http.StatusCreated, portID)
+	svc.answerPort(c, http.StatusCreated, portID, false)
+}
+
+// portOnReadableNetwork is portReadScope for a statement that reads the port alone (aliased p), so that
+// FOR UPDATE locks the port and not its network.
+func portOnReadableNetwork(caller string) string {
+	return "EXISTS (SELECT 1 FROM networks n WHERE n.id = p.network_id AND " + portReadScope(caller) + ")"
 }
 
 // portReadScope is the predicate under which a caller may READ a port (aliased p, its network n): its
@@ -258,7 +464,7 @@ func (svc *Service) ListPorts(c *gin.Context) {
 	pf := &common.SQLFilter{}
 	// The caller's scope, every project's for an administrator, narrowed by project_id/tenant_id
 	// (SPEC-033 FR-057).
-	projectScope(c, pf, "p.project_id", portReadScope)
+	projectScope(c, pf, "p.project_id", ruleGetPort, portReadScope)
 
 	// Marker paging over a TOTAL order. p.created_at alone is not unique, so the order was undefined
 	// among ties AND `p.created_at < $n` excluded every port sharing the marker's timestamp rather
@@ -286,7 +492,7 @@ func (svc *Service) ListPorts(c *gin.Context) {
 		{"p.device_id", c.Query("device_id"), true},
 		{"p.network_id", c.Query("network_id"), true},
 		{"p.device_owner", c.Query("device_owner"), false},
-		{"p.mac_address", c.Query("mac_address"), false},
+		{"p.mac_address", convertedMAC(c.Query("mac_address")), false}, // the attribute's convert_to (get_filters)
 		{"p.id", c.Query("id"), true},
 	} {
 		if filter.isUUID && filter.val != "" {
@@ -302,11 +508,23 @@ func (svc *Service) ListPorts(c *gin.Context) {
 		}
 	}
 
+	ctx := c.Request.Context()
+	nodes, err := svc.nodeNames(ctx, svc.pool)
+	if err != nil {
+		sendChangeError(c, err, "list", "ports")
+		return
+	}
+	columns := portColumns(pf.Arg(nodes))
+	// ?status= compares the status a port reports, so a port whose binding failed is DOWN here as in
+	// its view, and paging stays exact.
+	if status := c.Query("status"); status != "" {
+		pf.Cond(reportedStatus(pf.Arg(nodes)) + " = " + pf.Arg(status))
+	}
+
 	where := pf.Where()
 	limitOffset := fmt.Sprintf(" LIMIT %s OFFSET %s", pf.Arg(limit), pf.Arg(offset))
-	ctx := c.Request.Context()
 	rows, err := svc.pool.Query(ctx, `
-		SELECT `+portColumns+`
+		SELECT `+columns+`
 		FROM ports p
 		JOIN networks n ON p.network_id = n.id`+where+`
 		ORDER BY p.created_at DESC, p.id DESC`+limitOffset, pf.Args()...)
@@ -359,25 +577,25 @@ func (svc *Service) GetPort(c *gin.Context) {
 		common.SendError(c, common.NewNotFoundError("port"))
 		return
 	}
-	svc.answerPort(c, http.StatusOK, portID)
+	svc.answerPort(c, http.StatusOK, portID, true)
 }
 
 // answerPort answers with a port as its show reads and renders it: GetPort's answer, and a create's and
-// an update's, which answer the port as it was stored (SPEC-033 T217).
-func (svc *Service) answerPort(c *gin.Context, status int, portID string) {
-	projectID := c.GetString("project_id")
+// an update's, which answer the port as it was stored (SPEC-033 T217). show checks get_port on what was
+// read — the port's project or its network's (network_owner) — for GetPort; a create's and an update's
+// answer follows their own rule.
+func (svc *Service) answerPort(c *gin.Context, status int, portID string, show bool) {
 	ctx := c.Request.Context()
-	p, err := scanPort(svc.pool.QueryRow(ctx, `
-		SELECT `+portColumns+`
-		FROM ports p
-		JOIN networks n ON p.network_id = n.id
-		WHERE p.id::text = $1 AND `+scopeOrAdmin(portReadScope("$2"), "$3"), portID, projectID, isAdmin(c)))
+	p, networkOwner, err := svc.readPortView(ctx, portID, scopeOf(c))
 	if errors.Is(err, database.ErrNoRows) {
 		common.SendError(c, common.NewNotFoundError("port"))
 		return
 	}
 	if err != nil {
 		sendChangeError(c, err, "get", "port")
+		return
+	}
+	if show && !svc.authorize(c, targetOf(p.owner, networkOwner)) {
 		return
 	}
 	groups, err := PortSecurityGroupIDs(ctx, svc.pool, p.id)
@@ -388,17 +606,50 @@ func (svc *Service) answerPort(c *gin.Context, status int, portID string) {
 	c.JSON(status, gin.H{"port": p.render(c, groups)})
 }
 
-// portColumns are the columns a port's show and listing read, in scanPort's order. A column no path of
-// Lightstack's leaves NULL is read as empty, so one row it cannot scan never aborts a listing.
-const portColumns = `p.id, COALESCE(p.name, ''), p.network_id, p.device_id, p.device_owner, COALESCE(p.mac_address, ''),
-		       COALESCE(p.admin_state_up, true), COALESCE(p.status, ''), p.fixed_ips, p.created_at, p.updated_at,
-		       COALESCE(p.project_id::text, ''), COALESCE(p.binding_host_id, '')`
+// readPortView reads the port portID as its show does — one the caller reads (portReadScope), any
+// project's for a global caller — and its network's project; database.ErrNoRows when there is none.
+func (svc *Service) readPortView(ctx context.Context, portID string, caller callerScope) (portRecord, string, error) {
+	nodes, err := svc.nodeNames(ctx, svc.pool)
+	if err != nil {
+		return portRecord{}, "", err
+	}
+	var networkOwner string
+	p, err := scanPort(withColumns{svc.pool.QueryRow(ctx, `
+		SELECT `+portColumns("$4")+`, COALESCE(n.project_id::text, '')
+		FROM ports p
+		JOIN networks n ON p.network_id = n.id
+		WHERE p.id::text = $1 AND `+scopeOrAdmin(portReadScope("$2"), "$3"), portID, caller.project, caller.global, nodes), []any{&networkOwner}})
+	return p, networkOwner, err
+}
+
+// bindingFailed is, in SQL, whether the port whose binding_host_id is column is bound to a host that is
+// none of the deployment's nodes, given the placeholder of nodeNames' list: upstream's failed binding,
+// which ML2 records when no mechanism driver binds the port on its host. The one statement of the rule:
+// the views read it, the status filter compares what it decides, and a MAC change consults it.
+func bindingFailed(column, nodes string) string {
+	return "(COALESCE(" + column + ", '') <> '' AND NOT (" + column + " = ANY(" + nodes + ")))"
+}
+
+// reportedStatus is, in SQL, the status a port reports: DOWN when its binding failed — ML2 never sets
+// such a port ACTIVE — its stored status otherwise.
+func reportedStatus(nodes string) string {
+	return "(CASE WHEN " + bindingFailed("p.binding_host_id", nodes) + " THEN 'DOWN' ELSE COALESCE(p.status, '') END)"
+}
+
+// portColumns are the columns a port's show and listing read, in scanPort's order, given the
+// placeholder of the deployment's nodes. A column no path of Lightstack's leaves NULL is read as empty,
+// so one row it cannot scan never aborts a listing.
+func portColumns(nodes string) string {
+	return `p.id, COALESCE(p.name, ''), p.network_id, p.device_id, p.device_owner, COALESCE(p.mac_address, ''),
+		       COALESCE(p.admin_state_up, true), ` + reportedStatus(nodes) + `, p.fixed_ips, p.created_at, p.updated_at,
+		       COALESCE(p.project_id::text, ''), COALESCE(p.binding_host_id, ''), ` + bindingFailed("p.binding_host_id", nodes)
+}
 
 // portRecord is a port as its show and listing read it.
 type portRecord struct {
 	id, name, networkID, mac, status, owner, host string
 	deviceID, deviceOwner                         sql.NullString
-	adminStateUp                                  bool
+	adminStateUp, failed                          bool
 	fixedIPs                                      []byte
 	created, updated                              time.Time
 }
@@ -407,7 +658,7 @@ type portRecord struct {
 func scanPort(row interface{ Scan(...any) error }) (portRecord, error) {
 	var p portRecord
 	err := row.Scan(&p.id, &p.name, &p.networkID, &p.deviceID, &p.deviceOwner, &p.mac, &p.adminStateUp, &p.status,
-		&p.fixedIPs, &p.created, &p.updated, &p.owner, &p.host)
+		&p.fixedIPs, &p.created, &p.updated, &p.owner, &p.host, &p.failed)
 	return p, err
 }
 
@@ -435,24 +686,50 @@ func (p portRecord) render(c *gin.Context, groups []string) gin.H {
 		"created_at":      p.created.Format(time.RFC3339),
 		"updated_at":      p.updated.Format(time.RFC3339),
 	}
-	showBinding(c, body, p.host)
+	showBinding(c, body, p.host, portVIFType(p.host, p.failed))
 	return body
 }
 
-// showBinding reports the node a port is bound to, "" for none, as binding:host_id, to an
-// administrator only, as upstream's policy has it (SPEC-033 FR-056).
-func showBinding(c *gin.Context, port gin.H, host string) {
-	if isAdmin(c) {
-		port["binding:host_id"] = host
+// The VIF types a port reports (neutron_lib portbindings.VIF_TYPE_*).
+const (
+	vifUnbound       = "unbound"
+	vifBindingFailed = "binding_failed"
+	// vifBridge is the type of a port bound as Lightstack binds every port: a guest's TAP on its
+	// network's Linux bridge.
+	vifBridge = "bridge"
+)
+
+// portVIFType is the VIF type of a port bound to host, "" for none, whose binding failed or not
+// (bindingFailed): unbound, binding_failed, or bridge on one of the deployment's nodes.
+func portVIFType(host string, failed bool) string {
+	switch {
+	case host == "":
+		return vifUnbound
+	case failed:
+		return vifBindingFailed
+	default:
+		return vifBridge
 	}
 }
 
-// DeletePort deletes a port: resolved first, as the caller's (404), never a router's (409); withdrawn from
+// showBinding reports the node a port is bound to, "" for none, as binding:host_id, and its VIF type as
+// binding:vif_type, to an administrator or a service only, as upstream's get_port:binding:host_id and
+// get_port:binding:vif_type have them (SPEC-033 FR-056).
+func showBinding(c *gin.Context, port gin.H, host, vifType string) {
+	if shows(c, ruleGetPortHost) {
+		port["binding:host_id"] = host
+	}
+	if shows(c, ruleGetPortVIFType) {
+		port["binding:vif_type"] = vifType
+	}
+}
+
+// DeletePort deletes a port: resolved first, as the caller reads it (404, else 403), never a router's (409); withdrawn from
 // its units before its record goes (SPEC-033 FR-040, R34); then one transaction releases and deletes it.
 // When the withdrawal or the delete fails, the port stays and its units are converged from the records again.
 func (svc *Service) DeletePort(c *gin.Context) {
 	ctx := c.Request.Context()
-	portID, err := resolveDeletablePort(ctx, svc.pool, c.Param("id"), scopeOf(c))
+	portID, err := svc.resolveDeletablePort(c, c.Param("id"))
 	if err != nil {
 		sendChangeError(c, err, "delete", "port")
 		return
@@ -466,7 +743,7 @@ func (svc *Service) DeletePort(c *gin.Context) {
 	var floatingIPs []FloatingIPAssociation
 	err = database.WithTx(ctx, svc.pool, func(tx database.Tx) error {
 		var err error
-		floatingIPs, err = deletePortRecord(ctx, tx, portID, scopeOf(c))
+		floatingIPs, err = deletePortRecord(ctx, tx, portID)
 		return err
 	})
 	if err != nil {
@@ -478,39 +755,55 @@ func (svc *Service) DeletePort(c *gin.Context) {
 	c.Status(http.StatusNoContent)
 }
 
-// resolveDeletablePort resolves a port a delete names: the caller's, any project's for an administrator, by
-// id compared as text, so a malformed id matches nothing (404). A router's interface and gateway ports go
+// resolveDeletablePort resolves a port a delete names as GetPort reads it (portReadScope), by id compared as
+// text, so a malformed id matches nothing (404); then delete_port, on the port's project and its network's
+// (network_owner), as upstream's policy hook checks it after the plugin's lookup: the network's owner may
+// delete another project's port on it (2026.1's rule). A router's interface and gateway ports go
 // with the router's own requests, never through the port API: 409 ServicePortInUse, administrators
 // included, as upstream's prevent_l3_port_deletion (FR-065). They are the router's by its records, which
 // nothing adds to an existing port, so this check before the withdrawal holds through the delete.
-func resolveDeletablePort(ctx context.Context, q subnetQuerier, portID string, caller callerScope) (string, error) {
-	var resolved string
-	err := q.QueryRow(ctx, "SELECT id::text FROM ports WHERE id::text = $1 AND "+common.OwnerOrAdmin("project_id", "$2", "$3"),
-		portID, caller.project, caller.admin).Scan(&resolved)
+func (svc *Service) resolveDeletablePort(c *gin.Context, portID string) (string, error) {
+	ctx, q := c.Request.Context(), svc.pool
+	var resolved, owner, networkOwner string
+	err := q.QueryRow(ctx, `SELECT p.id::text, COALESCE(p.project_id::text, ''), COALESCE(n.project_id::text, '')
+		FROM ports p JOIN networks n ON n.id = p.network_id
+		WHERE p.id::text = $1 AND `+scopeOrAdmin(portReadScope("$2"), "$3"),
+		portID, c.GetString("project_id"), globalScope(c)).Scan(&resolved, &owner, &networkOwner)
 	if errors.Is(err, database.ErrNoRows) {
 		return "", common.NewNotFoundError("port")
 	}
 	if err != nil {
 		return "", fmt.Errorf("resolve port %s: %w", portID, err)
 	}
-	owner, err := routerPortOwner(ctx, q, resolved)
-	if err != nil {
+	if err := svc.authorized(c, targetOf(owner, networkOwner)); err != nil {
 		return "", err
 	}
-	if owner != "" {
-		return "", common.NewNeutronError(http.StatusConflict, "ServicePortInUse",
-			fmt.Sprintf("Port %s cannot be deleted directly via the port API: has device owner %s.", resolved, owner))
+	if err := requireNotRouterPort(ctx, q, resolved); err != nil {
+		return "", err
 	}
 	return resolved, nil
 }
 
-// deletePortRecord deletes a port in the caller's transaction: its lock first, then what references it
-// let go (ReleaseDeletedPorts), then the port (SPEC-033 FR-008d, research R25). An association committed
-// while the lock was awaited is read after it, so none escapes with a stale fixed IP.
-func deletePortRecord(ctx context.Context, tx database.Tx, portID string, caller callerScope) ([]FloatingIPAssociation, error) {
+// requireNotRouterPort refuses a router's interface or gateway port: 409 ServicePortInUse (FR-065).
+func requireNotRouterPort(ctx context.Context, q subnetQuerier, portID string) error {
+	router, err := routerPortOwner(ctx, q, portID)
+	if err != nil {
+		return err
+	}
+	if router != "" {
+		return common.NewNeutronError(http.StatusConflict, "ServicePortInUse",
+			fmt.Sprintf("Port %s cannot be deleted directly via the port API: has device owner %s.", portID, router))
+	}
+	return nil
+}
+
+// deletePortRecord deletes a port the caller resolved and was allowed to delete, in the caller's
+// transaction: its lock first, then what references it let go (ReleaseDeletedPorts), then the port (SPEC-033
+// FR-008d, research R25). An association committed while the lock was awaited is read after it, so none
+// escapes with a stale fixed IP.
+func deletePortRecord(ctx context.Context, tx database.Tx, portID string) ([]FloatingIPAssociation, error) {
 	var locked string
-	err := tx.QueryRow(ctx, "SELECT id::text FROM ports WHERE id = $1 AND "+common.OwnerOrAdmin("project_id", "$2", "$3")+" FOR UPDATE",
-		portID, caller.project, caller.admin).Scan(&locked)
+	err := tx.QueryRow(ctx, "SELECT id::text FROM ports WHERE id = $1 FOR UPDATE", portID).Scan(&locked)
 	if errors.Is(err, database.ErrNoRows) {
 		return nil, common.NewNotFoundError("port")
 	}
@@ -613,11 +906,12 @@ func disassociatePortFloatingIPs(ctx context.Context, tx database.Tx, portIDs []
 }
 
 // UpdatePort updates a port. security_groups replaces the port's groups: null and [] leave none, and
-// absent leaves them as they are (SPEC-033 FR-017, FR-018). A change to the port's groups, or to its
-// device_owner into or out of network:* — such a port has no chains, its leg trusted by name — reaches the
-// firewall of the port's node, and of every port whose rules expand a group it left or joined, before the
-// answer; when it cannot, the whole update goes back, compare-and-set, and the request answers 500
-// (FR-008, R12, T263, T264).
+// absent leaves them as they are (SPEC-033 FR-017, FR-018). A change that reaches a node — the port's
+// groups, its device_owner into or out of network:* (such a port has no chains, its leg trusted by name),
+// its binding, or its MAC, which its network's DHCP serves — is applied on the nodes holding that state
+// before the answer: the firewall of the port's node and of every port whose rules expand a group it left
+// or joined, the nodes the binding moves between, the network node. When it cannot be, the whole update
+// goes back, compare-and-set, and the request answers 500 (FR-008, R12, T263, T264).
 func (svc *Service) UpdatePort(c *gin.Context) {
 	portID := c.Param("id")
 
@@ -638,25 +932,33 @@ func (svc *Service) UpdatePort(c *gin.Context) {
 		common.SendError(c, refusal)
 		return
 	}
+	written.id = portID
 	ctx := c.Request.Context()
 	var before portState
 	err := database.WithTx(ctx, svc.pool, func(tx database.Tx) error {
 		var err error
-		before, err = storePortUpdate(ctx, tx, portID, written, scopeOf(c))
+		before, err = svc.storePortUpdate(ctx, tx, written, scopeOf(c), func(port string, network common.Target) error {
+			// update_port binds to the port's project, get_port also to its network's (network_owner), so the
+			// network's owner is refused 403 (§1.3). The attributes the body sets enter the match rule, those
+			// bound to the port's network decided on it (§3.1).
+			readers := targetOf(append([]string{port}, network.Projects...)...)
+			t := common.Target{Projects: []string{port}, ShowOn: &readers}
+			return svc.authorized(c, t, portRules(c, "update_port", written.attributes(), network)...)
+		})
 		return err
 	})
 	if err != nil {
 		sendPortChangeError(c, err, "update")
 		return
 	}
-	if written.reachesFirewall(before) {
+	if effect := svc.portUpdateEffect(ctx, written, before); effect.reachesNodes() {
 		// Stored. From here the change is applied or undone, whether or not the client is still there.
-		if err := svc.applyPortUpdate(context.WithoutCancel(ctx), before.id, written, before); err != nil {
-			common.SendError(c, common.NewInternalServerError("failed to apply the security group change"))
+		if err := svc.applyPortUpdate(context.WithoutCancel(ctx), written, before, effect); err != nil {
+			common.SendError(c, common.NewInternalServerError("failed to apply the port update"))
 			return
 		}
 	}
-	svc.answerPort(c, http.StatusOK, before.id)
+	svc.answerPort(c, http.StatusOK, before.id, false)
 }
 
 // updatePortRequest is a port update's body.
@@ -667,13 +969,25 @@ type updatePortRequest struct {
 		DeviceID       *string         `json:"device_id"`
 		DeviceOwner    *string         `json:"device_owner"`
 		SecurityGroups json.RawMessage `json:"security_groups"`
+		MACAddress     *string         `json:"mac_address"`
+		HostID         *string         `json:"binding:host_id"`
+		// Not an attribute Lightstack serves: refused (unrecognizedAttributes).
+		AllowedAddressPairs json.RawMessage `json:"allowed_address_pairs"`
 	} `json:"port"`
 }
 
 // parsed is the update as it is written: the columns it sets and, when given, the groups. An update that
 // sets nothing is 400.
 func (r updatePortRequest) parsed() (portState, *common.OpenStackError) {
-	w := portState{name: r.Port.Name, adminStateUp: r.Port.AdminStateUp, deviceID: r.Port.DeviceID, deviceOwner: r.Port.DeviceOwner}
+	if refusal := unrecognizedAttributes(r.Port.AllowedAddressPairs); refusal != nil {
+		return portState{}, refusal
+	}
+	mac, refusal := parsedMAC(r.Port.MACAddress)
+	if refusal != nil {
+		return portState{}, refusal
+	}
+	w := portState{name: r.Port.Name, adminStateUp: r.Port.AdminStateUp, deviceID: r.Port.DeviceID, deviceOwner: r.Port.DeviceOwner,
+		mac: mac, host: r.Port.HostID}
 	groups, given, refusal := parseSecurityGroupsField(r.Port.SecurityGroups)
 	if refusal != nil {
 		return w, refusal
@@ -685,14 +999,21 @@ func (r updatePortRequest) parsed() (portState, *common.OpenStackError) {
 	return w, nil
 }
 
-// portState is what a port update sets — the columns, nil for those it leaves, and the groups when
-// groupsGiven — or, for the port before it, every one of them.
+// portState is what a port update sets — the port's id, the columns, nil for those it leaves, and the
+// groups when groupsGiven — or, for the port before it, every one of them, with its project, its network,
+// its addresses and whether its binding failed (bindingFailed).
 type portState struct {
-	id, project                 string
-	name, deviceID, deviceOwner *string
-	adminStateUp                *bool
-	groups                      []string
-	groupsGiven                 bool
+	id, project, network                   string
+	name, deviceID, deviceOwner, mac, host *string
+	adminStateUp                           *bool
+	groups                                 []string
+	groupsGiven, failed                    bool
+	fixed                                  common.FixedIPs
+}
+
+// attributes are the attributes with rules the update sets (§3.1).
+func (w portState) attributes() portAttributes {
+	return portAttributes{mac: w.mac != nil, deviceID: w.deviceID != nil, deviceOwner: w.deviceOwner, host: w.host != nil}
 }
 
 // fields is the UPDATE of the columns s sets.
@@ -701,10 +1022,13 @@ func (s portState) fields() *common.SQLUpdate {
 	for _, c := range []struct {
 		column string
 		value  *string
-	}{{"name", s.name}, {"device_id", s.deviceID}, {"device_owner", s.deviceOwner}} {
+	}{{"name", s.name}, {"device_id", s.deviceID}, {"device_owner", s.deviceOwner}, {"mac_address", s.mac}} {
 		if c.value != nil {
 			u.Set(c.column, *c.value)
 		}
+	}
+	if s.host != nil {
+		u.Set("binding_host_id", common.NullIfEmpty(*s.host))
 	}
 	if s.adminStateUp != nil {
 		u.Set("admin_state_up", *s.adminStateUp)
@@ -715,7 +1039,8 @@ func (s portState) fields() *common.SQLUpdate {
 // over is the port after an update w wrote over s.
 func (w portState) over(s portState) portState {
 	after := s
-	for _, f := range []struct{ to, from **string }{{&after.name, &w.name}, {&after.deviceID, &w.deviceID}, {&after.deviceOwner, &w.deviceOwner}} {
+	for _, f := range []struct{ to, from **string }{{&after.name, &w.name}, {&after.deviceID, &w.deviceID},
+		{&after.deviceOwner, &w.deviceOwner}, {&after.mac, &w.mac}, {&after.host, &w.host}} {
 		if *f.from != nil {
 			*f.to = *f.from
 		}
@@ -729,47 +1054,159 @@ func (w portState) over(s portState) portState {
 	return after
 }
 
-// reachesFirewall reports whether an update w of the port before changes a firewall: its groups, or its
-// device_owner into or out of network:*.
-func (w portState) reachesFirewall(before portState) bool {
-	return w.groupsGiven || (w.deviceOwner != nil && trustedOwner(*w.deviceOwner) != trustedOwner(derefOr(before.deviceOwner, "")))
+// portEffect is what a stored port update changes on the nodes: the firewall of the port and of the ports
+// whose rules expand a group it left or joined (groups), the nodes its binding moves from and to, and the
+// network whose DHCP serves its changed MAC ("" for none).
+type portEffect struct {
+	firewall bool
+	groups   []string
+	from, to string
+	dhcp     string
 }
 
-// storePortUpdate writes a port update in the caller's transaction and returns the port as it was. Check 3:
-// the port is the caller's, its lock the check, which serialises the update with every other change to the
-// port's groups. A network:* device_owner is the network owner's or an administrator's (FR-062). Check 4,
-// after the lock: each group is one the caller can see — the port's project's for a member, any project's
-// for an administrator, as upstream (FR-018, R52).
-func storePortUpdate(ctx context.Context, tx database.Tx, portID string, w portState, caller callerScope) (portState, error) {
+// reachesNodes reports whether the update changes anything a node holds.
+func (e portEffect) reachesNodes() bool { return e.firewall || e.from != e.to || e.dhcp != "" }
+
+// reversed is the effect of putting the update back.
+func (e portEffect) reversed() portEffect {
+	e.from, e.to = e.to, e.from
+	return e
+}
+
+// portUpdateEffect is what an update w of the port before changes on the nodes: its groups, or its
+// device_owner into or out of network:*, its firewall; its binding, the nodes it moves between; its MAC,
+// when its network's DHCP serves its addresses, the DHCP.
+func (svc *Service) portUpdateEffect(ctx context.Context, w, before portState) portEffect {
+	host := derefOr(before.host, "")
+	e := portEffect{
+		firewall: w.groupsGiven || (w.deviceOwner != nil && trustedOwner(*w.deviceOwner) != trustedOwner(derefOr(before.deviceOwner, ""))),
+		groups:   append(slices.Clone(before.groups), w.groups...),
+		from:     host,
+		to:       derefOr(w.host, host),
+	}
+	if w.mac != nil && *w.mac != derefOr(before.mac, "") && servesDHCP(ctx, svc.pool, before.fixed) {
+		e.dhcp = before.network
+	}
+	return e
+}
+
+// storePortUpdate writes the port update w in the caller's transaction and returns the port as it was.
+// Check 3: the port is one the caller reads (portReadScope), its lock the check, which serialises the
+// update with every other change to the port's groups; then authorize, given the port's project and its
+// network — a network:* device_owner is the network owner's or an administrator's (FR-062), and so is a
+// MAC. A MAC change is then checked as upstream checks it (changeMAC). Check 4, after the lock: each group
+// is one the caller can see — the port's project's for a member, any project's for an administrator, as
+// upstream (FR-018, R52).
+func (svc *Service) storePortUpdate(ctx context.Context, tx database.Tx, w portState, caller callerScope,
+	authorize func(portProject string, network common.Target) error) (portState, error) {
+	before, err := svc.lockPortForUpdate(ctx, tx, w.id, caller)
+	if err != nil {
+		return before, err
+	}
+	network, err := portNetworkTarget(ctx, tx, before.network)
+	if err != nil {
+		return before, err
+	}
+	if err := authorize(before.project, network); err != nil {
+		return before, err
+	}
+	if w.mac != nil && *w.mac != derefOr(before.mac, "") {
+		if err := svc.changeMAC(ctx, tx, before, w); err != nil {
+			return before, err
+		}
+	}
+	if w.groupsGiven {
+		if before.groups, err = replacePortGroups(ctx, tx, before, w.groups, caller.admin); err != nil {
+			return before, err
+		}
+	}
+	return before, writePortColumns(ctx, tx, before.id, w.fields())
+}
+
+// lockPortForUpdate locks the port id when the caller reads it (portReadScope, any project's for a
+// global caller) and returns it as it is; 404 otherwise.
+func (svc *Service) lockPortForUpdate(ctx context.Context, tx database.Tx, id string, caller callerScope) (portState, error) {
 	var before portState
 	var project *string
-	err := tx.QueryRow(ctx, "SELECT id::text, project_id::text, name, device_id::text, device_owner, admin_state_up FROM ports WHERE id::text = $1 AND "+
-		common.OwnerOrAdmin("project_id", "$2", "$3")+" FOR UPDATE", portID, caller.project, caller.admin,
-	).Scan(&before.id, &project, &before.name, &before.deviceID, &before.deviceOwner, &before.adminStateUp)
+	nodes, err := svc.nodeNames(ctx, tx)
+	if err != nil {
+		return before, err
+	}
+	err = tx.QueryRow(ctx, `SELECT id::text, project_id::text, network_id::text, name, device_id::text, device_owner,
+		       mac_address, binding_host_id, `+bindingFailed("binding_host_id", "$4")+`, admin_state_up, fixed_ips
+		  FROM ports p WHERE id::text = $1 AND `+scopeOrAdmin(portOnReadableNetwork("$2"), "$3")+" FOR UPDATE", id, caller.project, caller.global, nodes,
+	).Scan(&before.id, &project, &before.network, &before.name, &before.deviceID, &before.deviceOwner,
+		&before.mac, &before.host, &before.failed, &before.adminStateUp, &before.fixed)
 	if errors.Is(err, database.ErrNoRows) {
 		return before, common.NewNotFoundError("port")
 	}
 	if err != nil {
 		return before, fmt.Errorf("lock port: %w", err)
 	}
-	before.project = derefOr(project, caller.project)
-	if w.deviceOwner != nil && trustedOwner(*w.deviceOwner) {
-		if err := requireNetworkDeviceOwner(ctx, tx, before.id, *w.deviceOwner, caller); err != nil {
-			return before, err
-		}
+	before.project = derefOr(project, "") // a router's gateway port has none
+	return before, nil
+}
+
+// portNetworkTarget is what a port's attribute rules bind to on its network: the network's project and
+// whether it is shared.
+func portNetworkTarget(ctx context.Context, tx database.Tx, network string) (common.Target, error) {
+	var project string
+	var shared bool
+	if err := tx.QueryRow(ctx,
+		"SELECT COALESCE(project_id::text, ''), shared FROM networks WHERE id::text = $1", network,
+	).Scan(&project, &shared); err != nil {
+		return common.Target{}, fmt.Errorf("read the port's network: %w", err)
 	}
-	if w.groupsGiven {
-		if err := requireGroupsOfProject(ctx, tx, w.groups, before.project, caller.admin); err != nil {
-			return before, err
-		}
-		if before.groups, err = PortSecurityGroupIDs(ctx, tx, before.id); err != nil {
-			return before, fmt.Errorf("read the port's groups: %w", err)
-		}
-		if err := SetPortSecurityGroups(ctx, tx, before.id, w.groups); err != nil {
-			return before, err
-		}
+	return sharedTarget(shared, project), nil
+}
+
+// replacePortGroups sets the port's groups to groups, each one the caller can see (requireGroupsOfProject),
+// and returns the groups it had.
+func replacePortGroups(ctx context.Context, tx database.Tx, port portState, groups []string, admin bool) ([]string, error) {
+	if err := requireGroupsOfProject(ctx, tx, groups, port.project, admin); err != nil {
+		return nil, err
 	}
-	return before, writePortColumns(ctx, tx, before.id, w.fields())
+	old, err := PortSecurityGroupIDs(ctx, tx, port.id)
+	if err != nil {
+		return nil, fmt.Errorf("read the port's groups: %w", err)
+	}
+	return old, SetPortSecurityGroups(ctx, tx, port.id, groups)
+}
+
+// changeMAC checks the MAC update w of the port before as upstream does, in its order — refused on a port
+// bound to a node (PortBound; unbound and failed bindings are not), on a network:* port
+// (UnsupportedPortDeviceOwner), and when another port of the network has the MAC (MacAddressInUse) — and
+// moves the port's VXLAN forwarding row to it, in the caller's transaction.
+func (svc *Service) changeMAC(ctx context.Context, tx database.Tx, before, w portState) error {
+	mac, old := *w.mac, derefOr(before.mac, "")
+	if vifType := portVIFType(derefOr(before.host, ""), before.failed); vifType == vifBridge {
+		return common.NewNeutronError(http.StatusConflict, "PortBound", fmt.Sprintf(
+			"Unable to complete operation on port %s, port is already bound, port type: %s, old_mac %s, new_mac %s.",
+			before.id, vifType, old, mac))
+	}
+	owner := derefOr(w.deviceOwner, "")
+	if owner == "" {
+		owner = derefOr(before.deviceOwner, "")
+	}
+	if trustedOwner(owner) {
+		return common.NewNeutronError(http.StatusConflict, "UnsupportedPortDeviceOwner", fmt.Sprintf(
+			"Operation mac address update is not supported for device_owner %s on port %s.", owner, before.id))
+	}
+	if err := requireMACFree(ctx, tx, before.network, before.id, mac); err != nil {
+		return err
+	}
+	return svc.moveFDB(ctx, tx, before.network, before.id, mac)
+}
+
+// moveFDB points a port's VXLAN forwarding row at mac in the caller's transaction, when VXLAN is on.
+func (svc *Service) moveFDB(ctx context.Context, tx database.Tx, networkID, portID, mac string) error {
+	if svc.fdb == nil {
+		return nil
+	}
+	if _, err := tx.Exec(ctx, "DELETE FROM vxlan_fdb_entries WHERE port_id::text = $1", portID); err != nil {
+		return fmt.Errorf("remove the forwarding row of port %s: %w", portID, err)
+	}
+	return svc.fdb.RecordFDB(ctx, tx, networkID, portID, mac)
 }
 
 // writePortColumns writes the columns an update sets, with its time.
@@ -787,43 +1224,45 @@ func writePortColumns(ctx context.Context, tx database.Tx, portID string, u *com
 // trusted by name (FR-041).
 func trustedOwner(deviceOwner string) bool { return strings.HasPrefix(deviceOwner, "network:") }
 
-// requireNetworkDeviceOwner refuses a network:* device_owner on a port of a network the caller does not own,
-// administrators excepted (FR-062).
-func requireNetworkDeviceOwner(ctx context.Context, tx database.Tx, portID, owner string, caller callerScope) error {
-	var networkProject string
-	if err := tx.QueryRow(ctx, `
-		SELECT COALESCE(n.project_id::text, '') FROM ports p JOIN networks n ON n.id = p.network_id
-		 WHERE p.id::text = $1`, portID).Scan(&networkProject); err != nil {
-		return fmt.Errorf("read the port's network: %w", err)
-	}
-	if refusal := networkDeviceOwnerRefusal("update_port", owner, networkProject, caller.project, caller.admin); refusal != nil {
-		return refusal
-	}
-	return nil
-}
-
-// applyPortUpdate converges what a stored port update changes: the port's chains on its node, and those of
-// every port whose rules expand a group it left or joined (SPEC-033 R32). When that fails, the update goes
-// back, compare-and-set, and the firewalls are converged again.
-func (svc *Service) applyPortUpdate(ctx context.Context, portID string, written, before portState) error {
-	changed := append(slices.Clone(before.groups), written.groups...)
-	err := svc.RefreshPortFilters(ctx, []string{portID}, changed)
+// applyPortUpdate converges what a stored port update changes (SPEC-033 R32). When that fails, the update
+// goes back, compare-and-set, and what it changed is converged again.
+func (svc *Service) applyPortUpdate(ctx context.Context, written, before portState, effect portEffect) error {
+	err := svc.convergePortEffect(ctx, before.id, effect)
 	if err == nil {
 		return nil
 	}
 	if uerr := svc.restorePort(ctx, written.over(before), before); uerr != nil {
-		log.Error().Err(uerr).Str("port_id", portID).Msg("put a port back; the reconciliation pass applies what the port holds")
+		log.Error().Err(uerr).Str("port_id", before.id).Msg("put a port back; the reconciliation pass applies what the port holds")
 	}
-	if rerr := svc.RefreshPortFilters(ctx, []string{portID}, changed); rerr != nil {
-		log.Error().Err(rerr).Str("port_id", portID).Msg("rebuild the filters after an undo; the reconciliation pass converges them")
+	if rerr := svc.convergePortEffect(ctx, before.id, effect.reversed()); rerr != nil {
+		log.Error().Err(rerr).Str("port_id", before.id).Msg("converge the port's nodes after an undo; the reconciliation pass converges them")
 	}
-	log.Error().Err(err).Str("port_id", portID).Msg("this node could not apply the port's update; it was not applied")
+	log.Error().Err(err).Str("port_id", before.id).Msg("the port's update could not be applied; it was not applied")
 	return err
+}
+
+// convergePortEffect converges a port update's effect: the firewall its groups or device_owner changed,
+// the nodes its binding moved between (convergeBinding, as Nova's binding), and its network's DHCP.
+func (svc *Service) convergePortEffect(ctx context.Context, portID string, e portEffect) error {
+	if e.firewall {
+		if err := svc.RefreshPortFilters(ctx, []string{portID}, e.groups); err != nil {
+			return err
+		}
+	}
+	if e.from != e.to {
+		if err := svc.convergeBinding(ctx, portID, e.from, e.to); err != nil {
+			return err
+		}
+	}
+	if e.dhcp != "" {
+		return svc.convergeDHCPUnit(ctx, e.dhcp)
+	}
+	return nil
 }
 
 // restorePort puts a port back as it was before an update the node could not apply, but only what still
 // holds that update: groups another request has written since stay (research R5), and so do columns another
-// request has written since.
+// request has written since. A MAC put back takes the port's forwarding row with it.
 func (svc *Service) restorePort(ctx context.Context, after, before portState) error {
 	return database.WithTx(ctx, svc.pool, func(tx database.Tx) error {
 		var locked string
@@ -839,13 +1278,18 @@ func (svc *Service) restorePort(ctx context.Context, after, before portState) er
 				return err
 			}
 		}
-		_, err = tx.Exec(ctx, `
-			UPDATE ports SET name = $2, device_id = $3, device_owner = $4, admin_state_up = $5
-			 WHERE id::text = $1 AND COALESCE(name, '') = $6 AND COALESCE(device_id::text, '') = $7
-			   AND COALESCE(device_owner, '') = $8 AND admin_state_up = $9`,
-			before.id, before.name, before.deviceID, before.deviceOwner, before.adminStateUp,
-			derefOr(after.name, ""), derefOr(after.deviceID, ""), derefOr(after.deviceOwner, ""), after.adminStateUp)
-		return err
+		tag, err := tx.Exec(ctx, `
+			UPDATE ports SET name = $2, device_id = $3, device_owner = $4, admin_state_up = $5, mac_address = $6, binding_host_id = $7
+			 WHERE id::text = $1 AND COALESCE(name, '') = $8 AND COALESCE(device_id::text, '') = $9
+			   AND COALESCE(device_owner, '') = $10 AND admin_state_up = $11
+			   AND COALESCE(mac_address, '') = $12 AND COALESCE(binding_host_id, '') = $13`,
+			before.id, before.name, before.deviceID, before.deviceOwner, before.adminStateUp, before.mac, before.host,
+			derefOr(after.name, ""), derefOr(after.deviceID, ""), derefOr(after.deviceOwner, ""), after.adminStateUp,
+			derefOr(after.mac, ""), derefOr(after.host, ""))
+		if err != nil || tag.RowsAffected() == 0 || derefOr(after.mac, "") == derefOr(before.mac, "") {
+			return err
+		}
+		return svc.moveFDB(ctx, tx, before.network, before.id, derefOr(before.mac, ""))
 	})
 }
 
@@ -927,18 +1371,6 @@ func requireGroupsOfProject(ctx context.Context, q subnetQuerier, ids []string, 
 		}
 	}
 	return nil
-}
-
-// networkDeviceOwnerRefusal is upstream's create_port:device_owner and update_port:device_owner: a
-// device_owner starting "network:" gives a port a role its network plays — its DHCP port, a router's
-// port — so only an administrator or a member of the network's own project may set one (SPEC-033
-// FR-062). It is nil for any other owner, and for a caller who may.
-func networkDeviceOwnerRefusal(action, deviceOwner, networkProject, caller string, admin bool) *common.OpenStackError {
-	if !trustedOwner(deviceOwner) || admin || networkProject == caller {
-		return nil
-	}
-	return common.NewNeutronError(http.StatusForbidden, "PolicyNotAuthorized",
-		fmt.Sprintf("(rule:%s:device_owner) is disallowed by policy", action))
 }
 
 // sendPortChangeError answers a failed port create or update: no address left as 409, a group deleted
@@ -1165,7 +1597,7 @@ func (svc *Service) CreateSecurityGroup(c *gin.Context) {
 	}
 
 	projectID, ok := svc.ownerOf(c, req.SecurityGroup.ProjectID, req.SecurityGroup.TenantID)
-	if !ok {
+	if !ok || !svc.authorize(c, targetOf(projectID)) {
 		return
 	}
 	if err := svc.ensureDefaultOf(c.Request.Context(), projectID); err != nil {
@@ -1311,7 +1743,7 @@ func (svc *Service) ListSecurityGroups(c *gin.Context) {
 		common.SendError(c, refusal)
 		return
 	}
-	if err := svc.ensureDefaultOf(c.Request.Context(), listedProject(c)); err != nil {
+	if err := svc.ensureListedDefault(c); err != nil {
 		sendChangeError(c, err, "list", "security groups")
 		return
 	}
@@ -1381,7 +1813,7 @@ func (svc *Service) GetSecurityGroup(c *gin.Context) {
 	sgID := c.Param("id")
 	projectID := c.GetString("project_id")
 
-	g, err := lookupSecurityGroup(c.Request.Context(), svc.pool, sgID, projectID, isAdmin(c))
+	g, err := lookupSecurityGroup(c.Request.Context(), svc.pool, sgID, projectID, globalScope(c))
 	if errors.Is(err, database.ErrNoRows) {
 		common.SendError(c, common.NewNotFoundError("security group"))
 		return
@@ -1389,6 +1821,9 @@ func (svc *Service) GetSecurityGroup(c *gin.Context) {
 	if err != nil {
 		log.Error().Err(err).Str("operation", "get_security_group").Str("sg_id", sgID).Msg("database error")
 		common.SendError(c, common.NewInternalServerError("failed to get security group"))
+		return
+	}
+	if !svc.authorize(c, targetOf(g.projectID)) {
 		return
 	}
 
@@ -1437,8 +1872,11 @@ func (svc *Service) DeleteSecurityGroup(c *gin.Context) {
 	}
 
 	err := database.WithTx(ctx, svc.pool, func(tx database.Tx) error {
-		g, err := lockSecurityGroup(ctx, tx, sgID, projectID, isAdmin(c))
+		g, err := lockSecurityGroup(ctx, tx, sgID, projectID, globalScope(c))
 		if err != nil {
+			return err
+		}
+		if err := svc.authorized(c, targetOf(g.projectID)); err != nil {
 			return err
 		}
 		sgID = g.id
@@ -1449,7 +1887,7 @@ func (svc *Service) DeleteSecurityGroup(c *gin.Context) {
 		if inUse {
 			return errSecurityGroupInUse(g.id)
 		}
-		if g.name == "default" && !common.HasRole(c, common.RoleAdmin) {
+		if g.name == "default" && !isAdmin(c) {
 			return errCannotRemoveDefault()
 		}
 		if constrained && ifMatch != g.revision {
@@ -1461,7 +1899,10 @@ func (svc *Service) DeleteSecurityGroup(c *gin.Context) {
 		return err
 	})
 	var osErr *common.OpenStackError
-	if errors.As(err, &osErr) {
+	switch {
+	case errors.Is(err, errRefused):
+		return
+	case errors.As(err, &osErr):
 		common.SendError(c, osErr)
 		return
 	}
@@ -1509,7 +1950,10 @@ func (svc *Service) UpdateSecurityGroup(c *gin.Context) {
 	var g securityGroupRow
 	err := database.WithTx(ctx, svc.pool, func(tx database.Tx) error {
 		var err error
-		if g, err = lockSecurityGroup(ctx, tx, sgID, projectID, isAdmin(c)); err != nil {
+		if g, err = lockSecurityGroup(ctx, tx, sgID, projectID, globalScope(c)); err != nil {
+			return err
+		}
+		if err := svc.authorized(c, targetOf(g.projectID)); err != nil {
 			return err
 		}
 		if update.Stateful != nil && *update.Stateful != g.stateful {
@@ -1549,7 +1993,10 @@ func (svc *Service) UpdateSecurityGroup(c *gin.Context) {
 			g.name, g.description, g.stateful, g.updatedAt, g.id).Scan(&g.revision)
 	})
 	var osErr *common.OpenStackError
-	if errors.As(err, &osErr) {
+	switch {
+	case errors.Is(err, errRefused):
+		return
+	case errors.As(err, &osErr):
 		common.SendError(c, osErr)
 		return
 	}
@@ -1573,22 +2020,26 @@ type CreateSecurityGroupRuleRequest struct {
 	SecurityGroupRule securityGroupRule `json:"security_group_rule"`
 }
 
-// securityGroupOwnedByCaller reports whether a security group belongs to the caller's
-// project — or, for an administrator, exists in any project (SPEC-033 FR-058). It is the ownership gate for the rule handlers, which address a rule (or its
-// group) by id supplied in the request and would otherwise operate on any tenant's
-// firewall state.
+// securityGroupOfCaller returns the project of a security group that belongs to the caller's project
+// — or, for an administrator, of any project (SPEC-033 FR-058) — and "" for any other. It is the
+// ownership gate for the rule handlers, which address a rule (or its group) by id supplied in the
+// request and would otherwise operate on any tenant's firewall state; the project is what the rule's
+// policy binds to (sg_owner).
 //
 // A group in another project is reported as absent, not forbidden: 403 would confirm the
 // id exists, which is itself the cross-tenant disclosure we are closing. Both ids are
 // compared as text so a malformed id simply fails to match instead of raising
 // "invalid input syntax for type uuid" as a 500 — that includes the empty project id an
 // unscoped token carries.
-func securityGroupOwnedByCaller(ctx context.Context, pool subnetQuerier, sgID, projectID string, admin bool) (bool, error) {
-	var owned bool
+func securityGroupOfCaller(ctx context.Context, pool subnetQuerier, sgID, projectID string, admin bool) (string, error) {
+	var project string
 	err := pool.QueryRow(ctx,
-		"SELECT EXISTS(SELECT 1 FROM security_groups WHERE id::text = $1 AND "+common.OwnerOrAdmin("project_id::text", "$2", "$3")+")",
-		sgID, projectID, admin).Scan(&owned)
-	return owned, err
+		"SELECT COALESCE(project_id::text, '') FROM security_groups WHERE id::text = $1 AND "+common.OwnerOrAdmin("project_id::text", "$2", "$3"),
+		sgID, projectID, admin).Scan(&project)
+	if errors.Is(err, database.ErrNoRows) {
+		return "", nil
+	}
+	return project, err
 }
 
 // CreateSecurityGroupRule creates a new security group rule
@@ -1648,14 +2099,22 @@ func (svc *Service) CreateSecurityGroupRule(c *gin.Context) {
 		if remoteGroup != nil {
 			groups = append(groups, *remoteGroup)
 		}
-		for _, g := range groups {
-			owned, err := securityGroupOwnedByCaller(c.Request.Context(), tx, g, c.GetString("project_id"), isAdmin(c))
+		var groupProject string
+		for i, g := range groups {
+			project, err := securityGroupOfCaller(c.Request.Context(), tx, g, c.GetString("project_id"), globalScope(c))
 			if err != nil {
 				return err
 			}
-			if !owned {
+			if project == "" {
 				return common.NewNotFoundError("security group")
 			}
+			if i == 0 {
+				groupProject = project
+			}
+		}
+		// create_security_group_rule binds to the group's project (sg_owner).
+		if err := svc.authorized(c, targetOf(groupProject)); err != nil {
+			return err
 		}
 		_, err := tx.Exec(c.Request.Context(), `
 			INSERT INTO security_group_rules (id, security_group_id, direction, ethertype, protocol, port_range_min, port_range_max, remote_ip_prefix, remote_group_id, created_at)
@@ -1717,7 +2176,7 @@ func (svc *Service) CreateSecurityGroupRule(c *gin.Context) {
 
 // ListSecurityGroupRules lists all security group rules
 func (svc *Service) ListSecurityGroupRules(c *gin.Context) {
-	if err := svc.ensureDefaultOf(c.Request.Context(), listedProject(c)); err != nil {
+	if err := svc.ensureListedDefault(c); err != nil {
 		sendChangeError(c, err, "list", "security group rules")
 		return
 	}
@@ -1725,7 +2184,7 @@ func (svc *Service) ListSecurityGroupRules(c *gin.Context) {
 	// administrator, and project_id/tenant_id narrow it (SPEC-033 FR-057); upstream's attribute filters
 	// narrow it further (SPEC-033 T194).
 	f := &common.SQLFilter{}
-	projectScope(c, f, "sg.project_id", ownedBy("sg.project_id"))
+	projectScope(c, f, "sg.project_id", ruleGetSecurityGroupRule, ownedBy("sg.project_id"))
 	if refusal := filterByColumns(c, f, securityGroupRuleFilters...); refusal != nil {
 		common.SendError(c, refusal)
 		return
@@ -1792,7 +2251,7 @@ func (svc *Service) ListSecurityGroupRules(c *gin.Context) {
 func (svc *Service) GetSecurityGroupRule(c *gin.Context) {
 	ruleID := c.Param("id")
 
-	var id, sgID, direction, ethertype string
+	var id, sgID, direction, ethertype, groupProject string
 	var protocol, remoteIPPrefix, remoteGroupID *string
 	var portRangeMin, portRangeMax *int
 	var createdAt time.Time
@@ -1803,12 +2262,13 @@ func (svc *Service) GetSecurityGroupRule(c *gin.Context) {
 	// caller's project is indistinguishable from one that does not exist (ErrNoRows → 404).
 	err := svc.pool.QueryRow(c.Request.Context(), `
 		SELECT sgr.id, sgr.security_group_id, sgr.direction, sgr.ethertype, sgr.protocol,
-		       sgr.port_range_min, sgr.port_range_max, sgr.remote_ip_prefix, sgr.remote_group_id, sgr.created_at
+		       sgr.port_range_min, sgr.port_range_max, sgr.remote_ip_prefix, sgr.remote_group_id, sgr.created_at,
+		       COALESCE(sg.project_id::text, '')
 		FROM security_group_rules sgr
 		JOIN security_groups sg ON sg.id = sgr.security_group_id
 		WHERE sgr.id::text = $1 AND `+common.OwnerOrAdmin("sg.project_id::text", "$2", "$3")+`
-	`, ruleID, c.GetString("project_id"), isAdmin(c)).Scan(&id, &sgID, &direction, &ethertype, &protocol, &portRangeMin, &portRangeMax,
-		&remoteIPPrefix, &remoteGroupID, &createdAt)
+	`, ruleID, c.GetString("project_id"), globalScope(c)).Scan(&id, &sgID, &direction, &ethertype, &protocol, &portRangeMin, &portRangeMax,
+		&remoteIPPrefix, &remoteGroupID, &createdAt, &groupProject)
 
 	if errors.Is(err, database.ErrNoRows) {
 		common.SendError(c, common.NewNotFoundError("security group rule"))
@@ -1817,6 +2277,9 @@ func (svc *Service) GetSecurityGroupRule(c *gin.Context) {
 	if err != nil {
 		log.Error().Err(err).Str("operation", "get_sg_rule").Str("rule_id", ruleID).Msg("database error")
 		common.SendError(c, common.NewInternalServerError("failed to get security group rule"))
+		return
+	}
+	if !svc.authorize(c, targetOf(groupProject)) {
 		return
 	}
 
@@ -1838,7 +2301,6 @@ func (svc *Service) GetSecurityGroupRule(c *gin.Context) {
 // DeleteSecurityGroupRule deletes a security group rule
 func (svc *Service) DeleteSecurityGroupRule(c *gin.Context) {
 	ruleID := c.Param("id")
-	projectID := c.GetString("project_id")
 
 	// One transaction reads the whole row, locked and scoped to the caller's project — a rule outside it
 	// reads as absent, since one request must never open or close another tenant's firewall — and
@@ -1848,7 +2310,9 @@ func (svc *Service) DeleteSecurityGroupRule(c *gin.Context) {
 	var revision int
 	err := database.WithTx(c.Request.Context(), svc.pool, func(tx database.Tx) error {
 		var err error
-		row, revision, err = deleteRuleRecord(c.Request.Context(), tx, ruleID, projectID, isAdmin(c))
+		row, revision, err = deleteRuleRecord(c.Request.Context(), tx, ruleID, scopeOf(c), func(group string) error {
+			return svc.authorized(c, targetOf(group)) // delete_security_group_rule binds to the group's project
+		})
 		return err
 	})
 	if err != nil {
@@ -1874,22 +2338,27 @@ func (svc *Service) DeleteSecurityGroupRule(c *gin.Context) {
 	c.Status(http.StatusNoContent)
 }
 
-// deleteRuleRecord deletes a rule in the caller's transaction and returns its row, for the undo, and its
-// group's revision after the delete revised it (FR-050). The group's lock comes first, by that revision,
+// deleteRuleRecord deletes a rule in the caller's transaction, once authorize passes on its group's project,
+// and returns its row, for the undo, and its group's revision after the delete revised it (FR-050). The group's lock comes first, by that revision,
 // then the rule's: the order a group's delete takes them in, the group and then its rules through the
 // cascade, so the two cannot deadlock (SPEC-033 T250). A rule or group deleted meanwhile is 404.
-func deleteRuleRecord(ctx context.Context, tx database.Tx, ruleID, projectID string, admin bool) (ruleRecord, int, error) {
+func deleteRuleRecord(ctx context.Context, tx database.Tx, ruleID string, caller callerScope,
+	authorize func(groupProject string) error) (ruleRecord, int, error) {
 	var row ruleRecord
+	var groupProject string
 	notFound := common.NewNotFoundError("security group rule")
 	err := tx.QueryRow(ctx, `
-		SELECT security_group_id::text FROM security_group_rules
-		 WHERE id::text = $1
-		   AND security_group_id IN (SELECT id FROM security_groups WHERE `+common.OwnerOrAdmin("project_id::text", "$2", "$3")+`)`,
-		ruleID, projectID, admin).Scan(&row.group)
+		SELECT sgr.security_group_id::text, COALESCE(sg.project_id::text, '') FROM security_group_rules sgr
+		  JOIN security_groups sg ON sg.id = sgr.security_group_id
+		 WHERE sgr.id::text = $1 AND `+common.OwnerOrAdmin("sg.project_id::text", "$2", "$3"),
+		ruleID, caller.project, caller.global).Scan(&row.group, &groupProject)
 	if errors.Is(err, database.ErrNoRows) {
 		return row, 0, notFound
 	}
 	if err != nil {
+		return row, 0, err
+	}
+	if err := authorize(groupProject); err != nil {
 		return row, 0, err
 	}
 	revision, err := bumpRevision(ctx, tx, row.group)
@@ -2006,12 +2475,13 @@ func (e *tenantVisibleError) TenantMessage() string { return e.msg }
 var errNoSuchNetwork error = &tenantVisibleError{msg: "no such network"}
 
 // guestMayAttach is GuestMayAttach on this service's pool.
-func (svc *Service) guestMayAttach(ctx context.Context, networkID, projectID string, admin bool) error {
-	return GuestMayAttach(ctx, svc.pool, networkID, projectID, admin)
+func (svc *Service) guestMayAttach(ctx context.Context, networkID, projectID string, mayAttachExternal bool) error {
+	return GuestMayAttach(ctx, svc.pool, networkID, projectID, mayAttachExternal)
 }
 
-// GuestMayAttach decides whether a guest of projectID may have an interface on networkID; admin is
-// whether the caller holds the administrator role. It is the one rule every path that plugs a guest
+// GuestMayAttach decides whether a guest of projectID may have an interface on networkID;
+// mayAttachExternal is whether Compute's policy network:attach_external_network allows the caller,
+// which Compute decides (nova/policies/servers.py). It is the one rule every path that plugs a guest
 // into a network applies: the boot pre-flight (NetworkUsableBy), the allocation it vouches for
 // (AllocatePortForInstance), and compute's interface attach — so none of them can disagree
 // (SPEC-025 FR-016a). They did while the pre-flight borrowed the read scope, and while the
@@ -2022,10 +2492,11 @@ func (svc *Service) guestMayAttach(ctx context.Context, networkID, projectID str
 // network:attach_external_network, admin by default:
 //
 //   - a shared network takes anyone's guest, a shared external network included;
-//   - an unshared external network takes only an administrator's, whoever owns it;
+//   - an unshared external network takes only the guest of a caller that policy allows, whoever
+//     owns the network;
 //   - any other network takes only its owner's. Upstream would also let an administrator onto
 //     another project's private network; Lightstack does not.
-func GuestMayAttach(ctx context.Context, pool database.DB, networkID, projectID string, admin bool) error {
+func GuestMayAttach(ctx context.Context, pool database.DB, networkID, projectID string, mayAttachExternal bool) error {
 	var owned, shared, external bool
 	err := pool.QueryRow(ctx,
 		`SELECT COALESCE(project_id = $2, false), COALESCE(shared, false), external
@@ -2042,7 +2513,7 @@ func GuestMayAttach(ctx context.Context, pool database.DB, networkID, projectID 
 	case shared:
 		return nil
 	case external:
-		if admin {
+		if mayAttachExternal {
 			return nil
 		}
 		return &ExternalNetworkAttachForbiddenError{NetworkID: networkID}
@@ -2054,13 +2525,14 @@ func GuestMayAttach(ctx context.Context, pool database.DB, networkID, projectID 
 }
 
 // NetworkUsableBy reports whether a project may attach a guest to a network, naming the reason
-// when it may not (SPEC-025 FR-017); admin is whether the caller holds the administrator role.
+// when it may not (SPEC-025 FR-017); mayAttachExternal is whether network:attach_external_network
+// allows the caller.
 //
 // Compute calls this before creating anything, so a wrong or unusable network id is a synchronous
 // refusal rather than a boot that fails in the background. The rule is guestMayAttach, which the
 // allocation applies again.
-func (svc *Service) NetworkUsableBy(ctx context.Context, networkID, projectID string, admin bool) error {
-	return svc.guestMayAttach(ctx, networkID, projectID, admin)
+func (svc *Service) NetworkUsableBy(ctx context.Context, networkID, projectID string, mayAttachExternal bool) error {
+	return svc.guestMayAttach(ctx, networkID, projectID, mayAttachExternal)
 }
 
 // InstancePort is a boot's request for one of its server's ports: the network, the server's project and
@@ -2068,12 +2540,12 @@ func (svc *Service) NetworkUsableBy(ctx context.Context, networkID, projectID st
 // "none requested", which gets the project default; or, CopyGroupsFrom, the boot's first port, whose
 // current groups this port then carries instead, so a change accepted between the two allocations
 // reaches it (SPEC-033 FR-011, research R11) — a first port without a group gives none, not the default;
-// and whether the caller is an administrator.
+// and whether network:attach_external_network allows the caller (GuestMayAttach).
 type InstancePort struct {
 	NetworkID, ProjectID, InstanceID string
 	SecurityGroupIDs                 []string
 	CopyGroupsFrom                   string
-	Admin                            bool
+	MayAttachExternal                bool
 }
 
 // AllocatePortForInstance creates a port for a VM instance (called from Nova).
@@ -2084,7 +2556,7 @@ func (svc *Service) AllocatePortForInstance(ctx context.Context, req InstancePor
 
 	// The rule the boot pre-flight already applied, applied again because this is the attach
 	// itself; upstream re-checks on every allocation for the same reason.
-	if err := svc.guestMayAttach(ctx, networkID, projectID, req.Admin); err != nil {
+	if err := svc.guestMayAttach(ctx, networkID, projectID, req.MayAttachExternal); err != nil {
 		if errors.Is(err, errNoSuchNetwork) {
 			return nil, &tenantVisibleError{msg: fmt.Sprintf("network %s not found", networkID)}
 		}
@@ -2200,9 +2672,9 @@ func (svc *Service) AllocatePortForInstance(ctx context.Context, req InstancePor
 	// Neutron gave its port, and the firewall of the ports whose rules expand its groups (SPEC-033
 	// FR-008, R29, R32). An allocation they cannot apply is undone compare-and-set and fails the boot.
 	dhcp := servesDHCP(ctx, svc.pool, common.FixedIPs{{SubnetID: subnetID}})
-	if err := svc.applyPortCreate(ctx, networkID, dhcp, portSGs); err != nil {
+	if err := svc.applyPortCreate(ctx, portID, networkID, dhcp, portSGs); err != nil {
 		svc.undoPortCreate(ctx, portID, created)
-		svc.reapplyPortCreate(ctx, networkID, dhcp, portSGs)
+		svc.reapplyPortCreate(ctx, portID, networkID, "", dhcp, portSGs)
 		return nil, fmt.Errorf("apply port %s: %w", portID, err)
 	}
 

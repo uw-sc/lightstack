@@ -94,16 +94,8 @@ func TestTransferAcceptChargesTheSnapshotsToTheRecipient(t *testing.T) {
 	vol := seedSizedVolume(t, quotaOtherProject, 1)
 	snaps := []string{seedVolumeSnapshot(t, vol, quotaOtherProject, "available", 1), seedVolumeSnapshot(t, vol, quotaOtherProject, "available", 1)}
 
-	transferID, authKey := uuid.NewString(), "secret-key"
-	if _, err := testPool.Exec(context.Background(),
-		`INSERT INTO volume_transfers (id, volume_id, name, auth_key, source_project_id, accepted, created_at)
-		 VALUES ($1, $2, 'xfer', $3, $4, false, NOW())`, transferID, vol, authKey, quotaOtherProject); err != nil {
-		t.Fatalf("seeding transfer: %v", err)
-	}
-	markAwaitingTransfer(t, vol)
-	t.Cleanup(func() {
-		_, _ = testPool.Exec(context.Background(), "DELETE FROM volume_transfers WHERE id = $1", transferID)
-	})
+	authKey := "secret-key"
+	transferID := seedTransfer(t, vol, quotaOtherProject, authKey)
 
 	code, resp := quotaReq(quotaRouter(t), http.MethodPost, "/v3/"+quotaProject+"/os-volume-transfer/"+transferID+"/accept",
 		fmt.Sprintf(`{"accept":{"auth_key":%q}}`, authKey), quotaProject)

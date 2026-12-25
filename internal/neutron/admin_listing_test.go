@@ -64,8 +64,8 @@ func seedProjectResources(t *testing.T, project, external string) projectResourc
 		{`INSERT INTO port_forwardings (id, project_id, floatingip_id, internal_port_id, internal_ip_address, external_port, internal_port, protocol)
 		  VALUES ($1, $2, $3, $4, $5, $6, 22, 'tcp')`, []any{r.portForwarding, project, r.floatingIP, r.port, address, 2000 + rand.IntN(60000)}},
 		{`INSERT INTO qos_policies (id, project_id, name) VALUES ($1, $2, 'spec033-admin-qos')`, []any{r.qosPolicy, project}},
-		{`INSERT INTO rbac_policies (id, project_id, object_type, object_id, target_tenant, action) VALUES ($1, $2, 'network', $3, $2, 'access_as_shared')`,
-			[]any{r.rbac, project, r.network}},
+		{`INSERT INTO rbac_policies (id, project_id, object_type, object_id, target_tenant, action) VALUES ($1, $2, 'network', $3, $4, 'access_as_shared')`,
+			[]any{r.rbac, project, r.network, project}},
 		{`INSERT INTO trunks (id, name, description, project_id, port_id) VALUES ($1, 'spec033-admin-trunk', '', $2, $3)`, []any{r.trunk, project, r.port}},
 		{`INSERT INTO address_scopes (id, project_id, name, ip_version) VALUES ($1, $2, 'spec033-admin-scope', 4)`, []any{r.addressScope, project}},
 		{`INSERT INTO subnet_pools (id, project_id, name, prefixes) VALUES ($1, $2, 'spec033-admin-pool', $3)`,
@@ -108,6 +108,9 @@ type listing struct {
 	show  func(r projectResources) string // "" when the collection has no show
 	id    func(r projectResources) string
 	idKey string // the field holding the id in a listed item; "id" unless said
+	// adminOnly: the collection's get_* rule is the administrator's, so a member lists none of it, their
+	// own project's included (SPEC-039, contracts/network-policy.md §2.11).
+	adminOnly bool
 }
 
 func adminListings() []listing {
@@ -142,7 +145,7 @@ func adminListings() []listing {
 			show: func(r projectResources) string { return "/v2.0/subnetpools/" + r.subnetPool }, id: func(r projectResources) string { return r.subnetPool }},
 		{name: "network IP availabilities", list: func(projectResources) string { return "/v2.0/network-ip-availabilities" }, key: "network_ip_availabilities",
 			show: func(r projectResources) string { return "/v2.0/network-ip-availabilities/" + r.network },
-			id:   func(r projectResources) string { return r.network }, idKey: "network_id"},
+			id:   func(r projectResources) string { return r.network }, idKey: "network_id", adminOnly: true},
 		{name: "metering labels", list: func(projectResources) string { return "/v2.0/metering/metering-labels" }, key: "metering_labels",
 			show: func(r projectResources) string { return "/v2.0/metering/metering-labels/" + r.label }, id: func(r projectResources) string { return r.label }},
 		{name: "metering label rules", list: func(projectResources) string { return "/v2.0/metering/metering-label-rules" }, key: "metering_label_rules",
@@ -222,8 +225,9 @@ func TestAdministratorListsEveryProject(t *testing.T) {
 				}
 			}
 			ids, code = listedIDs(t, r, member, l.list(own), l.key, l.idKey)
-			if code != http.StatusOK || containsID(ids, l.id(theirs)) || !containsID(ids, l.id(own)) {
-				t.Errorf("member, unfiltered: code=%d; want the own %s listed and not the other project's (lock)", code, l.id(own))
+			if code != http.StatusOK || containsID(ids, l.id(theirs)) || containsID(ids, l.id(own)) == l.adminOnly {
+				t.Errorf("member, unfiltered: code=%d; want the own %s listed (unless administrator-only: %v) and not the other project's (lock)",
+					code, l.id(own), l.adminOnly)
 			}
 		})
 	}

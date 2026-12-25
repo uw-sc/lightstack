@@ -12,6 +12,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"slices"
 	"strconv"
 	"time"
 
@@ -66,6 +67,21 @@ func (svc *Service) networkNodeName() string { return svc.nodes.NetworkNode }
 
 // isNetworkNode reports whether this node holds the routers and DHCP.
 func (svc *Service) isNetworkNode() bool { return svc.nodes.NetworkNode == svc.nodes.Name }
+
+// nodeNames are the deployment's nodes, active or not: this node, and with a registry every node that
+// registered (a compute_nodes row). On a single node it is this node alone. A port can be bound to a host
+// that is none of them — binding:host_id is an administrator's or a service's to write — and is then
+// bound to no node: none holds its chains, and it reports upstream's failed binding (bindingFailed).
+func (svc *Service) nodeNames(ctx context.Context, q subnetQuerier) ([]string, error) {
+	if svc.nodes.Registry == nil {
+		return []string{svc.nodes.Name}, nil
+	}
+	hosts, err := queryStrings(ctx, q, "SELECT hostname FROM compute_nodes")
+	if err != nil {
+		return nil, fmt.Errorf("read the registered nodes: %w", err)
+	}
+	return append(hosts, svc.nodes.Name), nil
+}
 
 // nodeAddress is where a node is reached: its registered tunnel address, on the Neutron port. A node
 // the registry does not hold as active — never registered, stopped, or silent for two heartbeats —
@@ -212,6 +228,18 @@ func (h *httpNodeCaller) converge(ctx context.Context, node string, req unitRequ
 	// One second end to end: finding the node, the call and the answer.
 	ctx, cancel := context.WithTimeout(ctx, nodeCallTimeout)
 	defer cancel()
+	if req.Unit == unitPorts {
+		// Ports bound to a host that is no node: no node holds their chains, so there is nothing to
+		// converge, as upstream's failed binding has no agent to wire it. A registered node that is
+		// down is a node, and the call to it fails below.
+		names, err := h.svc.nodeNames(ctx, h.svc.pool)
+		if err != nil {
+			return err
+		}
+		if !slices.Contains(names, node) {
+			return nil
+		}
+	}
 	address, err := h.svc.nodeAddress(ctx, node)
 	if err != nil {
 		return err

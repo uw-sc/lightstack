@@ -6,12 +6,15 @@ package keystone
 import (
 	"context"
 	"encoding/json"
+	"github.com/cobaltcore-dev/lightstack/internal/common"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/cobaltcore-dev/lightstack/internal/common/policytest"
 	"github.com/cobaltcore-dev/lightstack/internal/database/dbtest"
 	"github.com/gin-gonic/gin"
 	"github.com/golang-jwt/jwt/v5"
@@ -42,14 +45,12 @@ func newIdentityConformanceRouter() (*gin.Engine, *AuthService) {
 	r := gin.New()
 	authSvc := NewAuthService(testPool, rgwCompatTestSecret, time.Hour)
 	NewService(testPool, testRelease, authSvc).RegisterRoutes(&r.RouterGroup, func(c *gin.Context) {
-		if roles := c.GetHeader("X-Test-Roles"); roles != "" {
-			c.Set("roles", strings.Split(roles, ","))
-		}
+		c.Set("roles", policytest.HeaderRoles(c))
 		if uid := c.GetHeader("X-Test-User"); uid != "" {
 			c.Set("user_id", uid)
 		}
 		c.Next()
-	})
+	}, passBody)
 	return r, authSvc
 }
 
@@ -346,6 +347,69 @@ func TestApplicationCredentialConformance(t *testing.T) {
 	}
 }
 
+// TestApplicationCredentialExplicitRolesCarryImpliedRoles: a credential created with explicit roles
+// carries the roles they imply as well, as upstream's _get_roles (keystone/api/users.py:713-721),
+// and nothing above them. Without roles it already carries the token's, implied ones included.
+func TestApplicationCredentialExplicitRolesCarryImpliedRoles(t *testing.T) {
+	requireDB(t)
+	r, _ := newIdentityConformanceRouter()
+	ctx := context.Background()
+
+	userID := uuid.NewString()
+	if _, err := testPool.Exec(ctx,
+		`INSERT INTO users (id, name, password_hash, domain_id) VALUES ($1,$2,'x',$3)`,
+		userID, "spec039-ac-user-"+userID[:8], defaultDomainID); err != nil {
+		t.Fatalf("seed user: %v", err)
+	}
+	t.Cleanup(func() {
+		testPool.Exec(ctx, "DELETE FROM application_credentials WHERE user_id=$1", userID)
+		testPool.Exec(ctx, "DELETE FROM users WHERE id=$1", userID)
+	})
+	creator := map[string]string{"X-Test-Roles": common.RoleAdmin, "X-Test-User": userID}
+	roleNames := func(body string) []string {
+		t.Helper()
+		var resp struct {
+			ApplicationCredential struct {
+				Roles []struct {
+					Name string `json:"name"`
+				} `json:"roles"`
+			} `json:"application_credential"`
+		}
+		if err := json.Unmarshal([]byte(body), &resp); err != nil {
+			t.Fatalf("unmarshal: %v (body=%s)", err, body)
+		}
+		var names []string
+		for _, role := range resp.ApplicationCredential.Roles {
+			names = append(names, role.Name)
+		}
+		slices.Sort(names)
+		return names
+	}
+	want := []string{common.RoleMember, common.RoleReader}
+
+	code, body := doReqBody(r, http.MethodPost, "/v3/users/"+userID+"/application_credentials",
+		`{"application_credential":{"name":"spec039-ac-member","roles":[{"name":"member"}]}}`, creator)
+	if code != http.StatusCreated {
+		t.Fatalf("create: code=%d body=%s; want 201", code, body)
+	}
+	if got := roleNames(body); !slices.Equal(got, want) {
+		t.Errorf("create roles = %v; want %v", got, want)
+	}
+	var credID string
+	if err := testPool.QueryRow(ctx,
+		"SELECT id::text FROM application_credentials WHERE user_id=$1 AND name='spec039-ac-member'", userID).
+		Scan(&credID); err != nil {
+		t.Fatalf("resolve credential: %v", err)
+	}
+	code, body = doReq(r, http.MethodGet, "/v3/users/"+userID+"/application_credentials/"+credID, creator)
+	if code != http.StatusOK {
+		t.Fatalf("show: code=%d body=%s", code, body)
+	}
+	if got := roleNames(body); !slices.Equal(got, want) {
+		t.Errorf("show roles = %v; want %v (the implied role must be stored)", got, want)
+	}
+}
+
 // TestTokenRevokeUnknownToken — DELETE /v3/auth/tokens answered 204
 // unconditionally; upstream validates the subject token and answers 404 when
 // it names nothing revocable, so typos and expired ids were invisible to
@@ -355,14 +419,16 @@ func TestTokenRevokeUnknownToken(t *testing.T) {
 	r, authSvc := newIdentityConformanceRouter()
 
 	// Garbage subject token: 404, not 204.
+	// As an administrator: identity:revoke_token binds to the subject token's user (SPEC-039).
+	admin := map[string]string{"X-Test-Roles": common.RoleAdmin}
 	code, body := doReq(r, http.MethodDelete, "/v3/auth/tokens",
-		map[string]string{"X-Subject-Token": "not-a-token"})
+		map[string]string{"X-Subject-Token": "not-a-token", "X-Test-Roles": common.RoleAdmin})
 	if code != http.StatusNotFound {
 		t.Errorf("revoke garbage token: code=%d body=%s; want 404", code, body)
 	}
 
 	// Missing subject token: 400.
-	code, _ = doReq(r, http.MethodDelete, "/v3/auth/tokens", map[string]string{})
+	code, _ = doReq(r, http.MethodDelete, "/v3/auth/tokens", admin)
 	if code != http.StatusBadRequest {
 		t.Errorf("revoke without subject token: code=%d; want 400", code)
 	}
@@ -378,7 +444,7 @@ func TestTokenRevokeUnknownToken(t *testing.T) {
 		t.Fatalf("minted token must validate: %v", err)
 	}
 	code, body = doReq(r, http.MethodDelete, "/v3/auth/tokens",
-		map[string]string{"X-Subject-Token": tok})
+		map[string]string{"X-Subject-Token": tok, "X-Test-Roles": common.RoleAdmin})
 	if code != http.StatusNoContent {
 		t.Errorf("revoke valid token: code=%d body=%s; want 204", code, body)
 	}

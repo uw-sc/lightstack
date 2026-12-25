@@ -31,9 +31,11 @@ func TestNetworkDeviceOwnersAreTheNetworksOwners(t *testing.T) {
 		return doJSONReq(r, http.MethodPost, "/v2.0/ports",
 			`{"port":{"network_id":"`+shared+`","device_owner":"`+deviceOwner+`","device_id":"`+shared+`"}}`, hdr)
 	}
-	refused := func(t *testing.T, code int, body, rule string) {
+	refused := func(t *testing.T, code int, body, match string) {
 		t.Helper()
-		want := "(rule:" + rule + ":device_owner) is disallowed by policy"
+		// Upstream's whole match rule: the action's rule, then the attributes' the body sets (SPEC-039,
+		// §1.4).
+		want := match + " is disallowed by policy"
 		if code != http.StatusForbidden {
 			t.Fatalf("code=%d body=%s; want 403", code, body)
 		}
@@ -44,7 +46,7 @@ func TestNetworkDeviceOwnersAreTheNetworksOwners(t *testing.T) {
 
 	t.Run("a member may not give a port on another project's network a network owner", func(t *testing.T) {
 		code, body := create(member, "network:dhcp")
-		refused(t, code, body, "create_port")
+		refused(t, code, body, "((rule:create_port and rule:create_port:device_id) and rule:create_port:device_owner)")
 		var n int
 		if err := testPool.QueryRow(context.Background(),
 			"SELECT count(*) FROM ports WHERE network_id = $1 AND device_owner = 'network:dhcp'", shared).Scan(&n); err != nil || n != 0 {
@@ -59,7 +61,7 @@ func TestNetworkDeviceOwnersAreTheNetworksOwners(t *testing.T) {
 		}
 		id := createdID(t, body, "port")
 		code, body = doJSONReq(r, http.MethodPut, "/v2.0/ports/"+id, `{"port":{"device_owner":"network:router_interface"}}`, member)
-		refused(t, code, body, "update_port")
+		refused(t, code, body, "(rule:update_port and rule:update_port:device_owner)")
 		var deviceOwner string
 		if err := testPool.QueryRow(context.Background(), "SELECT device_owner FROM ports WHERE id = $1", id).Scan(&deviceOwner); err != nil || deviceOwner != "compute:nova" {
 			t.Errorf("device_owner after the refusal = %q (%v); want compute:nova", deviceOwner, err)

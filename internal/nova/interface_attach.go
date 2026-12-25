@@ -17,18 +17,29 @@ import (
 	"github.com/rs/zerolog/log"
 )
 
-// AttachInterfaceRequest represents a network interface attachment request
+// AttachInterfaceRequest represents a network interface attachment request, as upstream's schema has
+// it (attach_interfaces.py create): fixed_ips holds at most one requested address.
 type AttachInterfaceRequest struct {
 	InterfaceAttachment struct {
-		NetID   string `json:"net_id"`   // Network ID to attach to
-		PortID  string `json:"port_id"`  // Existing port ID (optional)
-		FixedIP string `json:"fixed_ip"` // Specific IP address (optional)
+		NetID    string `json:"net_id"`  // Network ID to attach to
+		PortID   string `json:"port_id"` // Existing port ID (optional)
+		FixedIPs []struct {
+			IPAddress string `json:"ip_address"`
+		} `json:"fixed_ips"` // The specific IP address (optional)
 	} `json:"interfaceAttachment"`
+}
+
+// FixedIP is the address the request asks for, "" for none.
+func (r *AttachInterfaceRequest) FixedIP() string {
+	if len(r.InterfaceAttachment.FixedIPs) == 0 {
+		return ""
+	}
+	return r.InterfaceAttachment.FixedIPs[0].IPAddress
 }
 
 // AttachInterface attaches a network interface to an instance
 func (svc *Service) AttachInterface(c *gin.Context) {
-	instanceID, projectID, authorized := resolveServerOr404(c, svc.pool, c.Param("id"))
+	instanceID, projectID, authorized := svc.resolveServer(c, c.Param("id"))
 	if !authorized {
 		return
 	}
@@ -118,7 +129,7 @@ func (svc *Service) AttachInterface(c *gin.Context) {
 		// the server's own networks alone. Answered as upstream's os-interface answers: 404 for a
 		// network the caller may not use, 403 for an external one, 500 for a check that failed.
 		if err := neutron.GuestMayAttach(c.Request.Context(), svc.pool, networkID, projectID,
-			common.HasRole(c, common.RoleAdmin)); err != nil {
+			svc.enforcer.Allowed(c, ruleAttachExternalNetwork, common.CallerTarget(c))); err != nil {
 			var forbidden *neutron.ExternalNetworkAttachForbiddenError
 			var visible tenantMessager
 			switch {
@@ -173,8 +184,8 @@ func (svc *Service) AttachInterface(c *gin.Context) {
 		subnetID := subnets[0].id
 
 		// Use provided fixed_ip or allocate one
-		if req.InterfaceAttachment.FixedIP != "" {
-			fixedIP = req.InterfaceAttachment.FixedIP
+		if req.FixedIP() != "" {
+			fixedIP = req.FixedIP()
 			// A caller-specified address is validated, not trusted (round 3
 			// of this review): it must parse and lie in the subnet (400), and
 			// no other port may hold it (409, upstream's "IP address already
@@ -254,7 +265,7 @@ func (svc *Service) AttachInterface(c *gin.Context) {
 			}
 			if errors.Is(err, neutron.ErrNoAvailableIP) {
 				message := "no IP address available in the network's subnet"
-				if req.InterfaceAttachment.FixedIP != "" {
+				if req.FixedIP() != "" {
 					message = "IP address already allocated in the subnet"
 				}
 				common.SendError(c, common.NewConflictError(message))
@@ -344,7 +355,7 @@ func (svc *Service) AttachInterface(c *gin.Context) {
 
 // DetachInterface detaches a network interface from an instance
 func (svc *Service) DetachInterface(c *gin.Context) {
-	instanceID, ownerProject, authorized := resolveServerOr404(c, svc.pool, c.Param("id"))
+	instanceID, ownerProject, authorized := svc.resolveServer(c, c.Param("id"))
 	if !authorized {
 		return
 	}
@@ -418,7 +429,7 @@ func (svc *Service) DetachInterface(c *gin.Context) {
 
 // ListInterfaceAttachments lists all network interfaces attached to an instance
 func (svc *Service) ListInterfaceAttachments(c *gin.Context) {
-	instanceID, _, authorized := resolveServerOr404(c, svc.pool, c.Param("id"))
+	instanceID, _, authorized := svc.resolveServer(c, c.Param("id"))
 	if !authorized {
 		return
 	}

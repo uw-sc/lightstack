@@ -67,7 +67,9 @@ func AuthMiddleware(authService *keystone.AuthService) gin.HandlerFunc {
 		// Set here because this middleware is the authority on who the caller is, and
 		// because the logging middleware runs before it: at the time logging's
 		// pre-handler code executes, no identity exists yet.
-		c.Set(CallerProjectKey, claims.ProjectID)
+		c.Set(common.CallerProjectKey, claims.ProjectID)
+		// The caller's project's domain, for Identity's domain-bound rules (SPEC-039 R3).
+		c.Set(common.CallerDomainKey, claims.ProjectDomainID)
 
 		c.Next()
 	}

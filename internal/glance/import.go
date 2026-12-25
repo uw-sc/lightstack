@@ -1,7 +1,6 @@
 package glance
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -10,37 +9,22 @@ import (
 	"time"
 
 	"github.com/cobaltcore-dev/lightstack/internal/common"
-	"github.com/cobaltcore-dev/lightstack/internal/database"
 
 	"github.com/gin-gonic/gin"
 	"github.com/rs/zerolog/log"
 )
 
-// StageImageData stages image data before import
+// StageImageData stages image data before import: the visibility lookup, then modify_image on the
+// image's owner (staging has no rule of its own, image_data.py:340-358).
 func (svc *Service) StageImageData(c *gin.Context) {
 	imageID := c.Param("id")
-	projectID := c.GetString("project_id")
-
-	// Verify image exists and is owned by project
-	var status string
-	err := svc.pool.QueryRow(c.Request.Context(),
-		"SELECT status FROM images WHERE id = $1 AND project_id = $2",
-		imageID, projectID,
-	).Scan(&status)
-
-	if errors.Is(err, database.ErrNoRows) {
-		c.JSON(http.StatusNotFound, gin.H{"message": "Image not found"})
-		return
-	}
-
-	if err != nil {
-		log.Error().Err(err).Str("image_id", imageID).Msg("image staging database error")
-		c.JSON(http.StatusInternalServerError, gin.H{"message": "Failed to stage image data"})
+	img, ok := svc.authorizeImage(c, imageID, noImageFound(imageID))
+	if !ok {
 		return
 	}
 
 	// Can only stage to queued images
-	if status != "queued" {
+	if img.status != "queued" {
 		c.JSON(http.StatusConflict, gin.H{"message": "Image is not in queued state"})
 		return
 	}
@@ -70,7 +54,7 @@ func (svc *Service) StageImageData(c *gin.Context) {
 		UPDATE images
 		SET status = $1, size_bytes = $2, updated_at = $3
 		WHERE id = $4 AND status = 'queued'
-	`, "uploading", stagedSize, time.Now(), imageID)
+	`, "uploading", stagedSize, time.Now(), img.id)
 
 	if err != nil {
 		log.Error().Err(err).Str("image_id", imageID).Msg("image staging database error")
@@ -81,7 +65,7 @@ func (svc *Service) StageImageData(c *gin.Context) {
 		c.JSON(http.StatusConflict, gin.H{"message": "Image is not in queued state"})
 		return
 	}
-	svc.evictImage(c.Request.Context(), imageID)
+	svc.evictImage(c.Request.Context(), img.id)
 
 	c.Status(http.StatusNoContent)
 }
@@ -126,7 +110,8 @@ func (r importRequest) method() (importMethod, *common.OpenStackError) {
 }
 
 // ImportImage handles POST /v2/images/{id}/import: the body, then the image, in upstream's order,
-// the same in both releases; then the method runs (SPEC-038 FR-023).
+// the same in both releases — the visibility lookup, its status and formats, then modify_image on
+// its owner (images.py:335-388) — then the method runs (SPEC-038 FR-023).
 func (svc *Service) ImportImage(c *gin.Context) {
 	imageID := c.Param("id")
 	var req importRequest
@@ -135,54 +120,56 @@ func (svc *Service) ImportImage(c *gin.Context) {
 		return
 	}
 	method, refusal := req.method()
-	if refusal == nil {
-		refusal = svc.importRefusal(c.Request.Context(), imageID, c.GetString("project_id"), method, req.Method.URI)
-	}
 	if refusal != nil {
 		common.SendError(c, refusal)
 		return
 	}
-	if method == webDownload {
-		svc.importFromWeb(c, imageID, req.Method.URI)
+	img, ok := svc.authorizeImport(c, imageID, method)
+	switch {
+	case !ok:
+	case method == webDownload:
+		svc.importWeb(c, img.id, req.Method.URI)
+	default:
+		svc.importStaged(c, img.id)
+	}
+}
+
+// authorizeImport is an import's checks of the image: the visibility lookup, its status and formats
+// for method (importImageRefusal), then modify_image on its owner. ok is false once the answer is
+// written.
+func (svc *Service) authorizeImport(c *gin.Context, imageID string, method importMethod) (imageRef, bool) {
+	img, ok := svc.lookupImage(c, imageID, noImageFound(imageID))
+	if !ok {
+		return img, false
+	}
+	if refusal := importImageRefusal(img, method); refusal != nil {
+		common.SendError(c, refusal)
+		return img, false
+	}
+	return img, svc.authorize(c, img.ownerTarget())
+}
+
+// importWeb runs an authorized web-download import of uri, once uri passes the import filter.
+func (svc *Service) importWeb(c *gin.Context, imageID, uri string) {
+	if err := svc.importFilter.check(c.Request.Context(), uri); err != nil {
+		log.Info().Err(redactedError(err)).Str("source", redactedSource(uri)).Msg("web-download refused by the import filter")
+		common.SendError(c, common.NewBadRequestError("URI for web-download does not pass filtering: "+uri))
 		return
 	}
-	svc.importStaged(c, imageID)
+	svc.importFromWeb(c, imageID, uri)
 }
 
-// importRefusal checks an import before anything changes: the image (importImageRefusal), then, for
-// web-download, the URI against the import filter.
-func (svc *Service) importRefusal(ctx context.Context, imageID, projectID string, method importMethod, uri string) *common.OpenStackError {
-	if refusal := svc.importImageRefusal(ctx, imageID, projectID, method); refusal != nil || method != webDownload {
-		return refusal
-	}
-	if err := svc.importFilter.check(ctx, uri); err != nil {
-		log.Info().Err(redactedError(err)).Str("source", redactedSource(uri)).Msg("web-download refused by the import filter")
-		return common.NewBadRequestError("URI for web-download does not pass filtering: " + uri)
-	}
-	return nil
-}
-
-// importImageRefusal checks the image in upstream's order: the caller's, not active, in the status
-// the method needs, then both formats set.
-func (svc *Service) importImageRefusal(ctx context.Context, imageID, projectID string, method importMethod) *common.OpenStackError {
-	var status string
-	var diskFormat, containerFormat *string
-	err := svc.pool.QueryRow(ctx,
-		`SELECT status, disk_format, container_format FROM images WHERE id = $1 AND project_id = $2`,
-		imageID, projectID).Scan(&status, &diskFormat, &containerFormat)
+// importImageRefusal checks the image in upstream's order: not active, in the status the method
+// needs, then both formats set.
+func importImageRefusal(img imageRef, method importMethod) *common.OpenStackError {
 	switch {
-	case errors.Is(err, database.ErrNoRows):
-		return common.NewNotFoundError("image")
-	case err != nil:
-		log.Error().Err(err).Str("image_id", imageID).Msg("import: failed to look up the image")
-		return common.NewInternalServerError("failed to start the import")
-	case status == "active":
+	case img.status == "active":
 		return common.NewConflictError("Image with status active cannot be target for import")
-	case status != method.needs:
+	case img.status != method.needs:
 		return common.NewConflictError(method.refusal)
-	case containerFormat == nil || *containerFormat == "":
+	case img.containerFormat == "":
 		return common.NewConflictError("'container_format' needs to be set before import")
-	case diskFormat == nil || *diskFormat == "":
+	case img.diskFormat == "":
 		return common.NewConflictError("'disk_format' needs to be set before import")
 	}
 	return nil

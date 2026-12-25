@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -462,10 +463,14 @@ func TestServerListUnfilteredUnchanged(t *testing.T) {
 // sets. A name in both refusedListFilters and honouredListFilters would be refused while
 // being advertised as supported, in the same message.
 func TestFilterSetsAreDisjoint(t *testing.T) {
+	var attribute []string
+	for _, f := range attributeListFilters {
+		attribute = append(attribute, f.name)
+	}
 	sets := map[string][]string{
-		"refused":  refusedListFilters,
-		"honoured": honouredListFilters,
-		"admin":    adminListFilters,
+		"refused":   refusedListFilters,
+		"honoured":  honouredListFilters,
+		"attribute": attribute,
 	}
 	for aName, a := range sets {
 		for bName, b := range sets {
@@ -530,9 +535,11 @@ func TestRefusedFiltersAreRefusedAndHonouredOnesAreNot(t *testing.T) {
 // would pass on a message that never mentioned it. Parsing the advertised list and
 // comparing sets is what makes the check able to fail.
 //
-// The administrator-only filters are named to an administrator and NOT to anyone else:
-// applyAdminFilters ignores rather than refuses them for other callers, precisely so their
-// existence is not advertised, and a message listing them to every tenant would undo that.
+// The attribute filters are named to a caller who may use them and NOT to anyone else: an
+// administrator every one, a non-administrator those upstream allows at the negotiated
+// microversion (locked from 2.73, user_id, key_name, task_state and power_state from 2.83,
+// project_id and tenant_id never). applyAttributeFilters ignores rather than refuses the others,
+// precisely so their existence is not advertised.
 func TestRefusalNamesWhatTheCallerCanActuallyUse(t *testing.T) {
 	requireDB(t)
 	r := newNovaTestRouter()
@@ -561,16 +568,20 @@ func TestRefusalNamesWhatTheCallerCanActuallyUse(t *testing.T) {
 		return names
 	}
 
+	honoured := func(more ...string) []string { return append(slices.Clone(honouredListFilters), more...) }
 	for _, tc := range []struct {
-		role string
-		want []string
+		role, version string
+		want          []string
 	}{
-		{"member", honouredListFilters},
-		{"admin", append(append([]string{}, honouredListFilters...), adminListFilters...)},
+		{"member", "2.72", honoured()},
+		{"member", "2.73", honoured("locked")},
+		{"member", "2.83", honoured("user_id", "key_name", "task_state", "locked", "power_state")},
+		{"admin", "2.1", honoured("project_id", "tenant_id", "user_id", "key_name", "task_state", "locked", "power_state")},
 	} {
-		t.Run(tc.role, func(t *testing.T) {
+		t.Run(tc.role+" at "+tc.version, func(t *testing.T) {
 			hdr := map[string]string{
 				"X-Test-Project": seededProjectID, "X-Test-User": seededUserID, "X-Test-Roles": tc.role,
+				"X-OpenStack-Nova-API-Version": tc.version,
 			}
 			code, body := doReq(r, http.MethodGet, "/v2.1/servers?tags=x", "", hdr)
 			if code != http.StatusBadRequest {
@@ -596,8 +607,8 @@ func TestRefusalNamesWhatTheCallerCanActuallyUse(t *testing.T) {
 			for n := range gotSet {
 				if !wantSet[n] {
 					if tc.role == "member" {
-						t.Errorf("a non-administrator's refusal advertises %q; the gated filters are ignored "+
-							"rather than refused so their existence is not advertised. Advertised %v", n, got)
+						t.Errorf("a non-administrator's refusal at %s advertises %q; a filter it may not use is ignored "+
+							"rather than refused so its existence is not advertised. Advertised %v", tc.version, n, got)
 					} else {
 						t.Errorf("the %s refusal advertises %q, which is in no filter set; advertised %v",
 							tc.role, n, got)

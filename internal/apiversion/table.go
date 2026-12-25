@@ -45,7 +45,7 @@ var blockStorage = Version{
 	Status:  "CURRENT",
 	Min:     Microversion{Major: 3, Minor: 0},
 	Max:     Microversion{Major: 3, Minor: 71},
-	Updated: "2021-04-07T00:00:00Z",
+	Updated: "2023-08-31T00:00:00Z", // upstream's, both releases (cinder/api/versions.py)
 }
 
 // Image's version list is upstream's for the image cache on and multiple stores on
@@ -78,7 +78,7 @@ var actual = Release{
 	Identity:     Identity{Version: identity, CascadeRevocation: true, UserTokens: true},
 	Compute:      compute,
 	Network:      network,
-	BlockStorage: blockStorage,
+	BlockStorage: BlockStorage{Version: blockStorage, EnforceNewDefaults: true},
 	Image: Image{
 		// Hibiscus adds v2.18 at the top of the cache block.
 		Versions: slices.Concat([]Version{{ID: "v2.18", Status: "CURRENT"}, {ID: "v2.17", Status: "SUPPORTED"}},
@@ -96,7 +96,7 @@ var previous = Release{
 	Identity:     Identity{Version: identity},
 	Compute:      compute,
 	Network:      network,
-	BlockStorage: blockStorage,
+	BlockStorage: BlockStorage{Version: blockStorage},
 	Image: Image{
 		// Gazpacho appends v2.17 after the multi-store block, for either cache setting.
 		Versions: slices.Concat(imageCache, imageMultiStore, []Version{{ID: "v2.17", Status: "CURRENT"}}, imageBase),

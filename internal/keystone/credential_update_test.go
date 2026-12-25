@@ -98,7 +98,12 @@ func TestUpdateCredentialUnreadableBody(t *testing.T) {
 
 func TestUpdateCredentialRefusesAllButBlob(t *testing.T) {
 	requireIdentityDB(t)
-	const prefix = "Invalid input for field 'credential': "
+	// keystone.api.validation's message (api/validation/validators.py validate): "Invalid input for
+	// field/attribute <the path's last key>. Value: <the value there>. <jsonschema message>", the value
+	// a string bare, anything else as the client sent it.
+	field := func(leaf, value, message string) string {
+		return "Invalid input for field/attribute " + leaf + ". Value: " + value + ". " + message
+	}
 	cases := []struct {
 		label, msg string
 		body       *string
@@ -112,33 +117,30 @@ func TestUpdateCredentialRefusesAllButBlob(t *testing.T) {
 		{"an empty object", "'credential' is a required property", ptr(`{}`)},
 		{"no body at all", "'credential' is a required property", nil},
 		// a mistyped value is quoted as the client sent it, in JSON (research.md R8)
-		{"credential a string", prefix + `"x" is not of type 'object'`, ptr(`{"credential":"x"}`)},
-		{"credential a list, spacing kept", prefix + "[1, 2] is not of type 'object'", ptr(`{"credential": [1, 2]}`)},
-		{"credential null", prefix + "null is not of type 'object'", ptr(`{"credential":null}`)},
-		{"blob a number", "Invalid input for field 'credential/blob': 1 is not of type 'string'",
-			ptr(`{"credential":{"blob":1}}`)},
-		{"blob a number as written", "Invalid input for field 'credential/blob': 1e6 is not of type 'string'",
-			ptr(`{"credential":{"blob":1e6}}`)},
-		{"blob true", "Invalid input for field 'credential/blob': true is not of type 'string'",
-			ptr(`{"credential":{"blob":true}}`)},
-		{"blob null", "Invalid input for field 'credential/blob': null is not of type 'string'",
-			ptr(`{"credential":{"blob":null}}`)},
-		{"blob an object, body order kept", `Invalid input for field 'credential/blob': {"b":1,"a":[2,"x"]} is not of type 'string'`,
+		{"credential a string", field("credential", "x", `"x" is not of type 'object'`), ptr(`{"credential":"x"}`)},
+		{"credential a list, spacing kept", field("credential", "[1, 2]", "[1, 2] is not of type 'object'"), ptr(`{"credential": [1, 2]}`)},
+		{"credential null", field("credential", "null", "null is not of type 'object'"), ptr(`{"credential":null}`)},
+		{"blob a number", field("blob", "1", "1 is not of type 'string'"), ptr(`{"credential":{"blob":1}}`)},
+		{"blob a number as written", field("blob", "1e6", "1e6 is not of type 'string'"), ptr(`{"credential":{"blob":1e6}}`)},
+		{"blob true", field("blob", "true", "true is not of type 'string'"), ptr(`{"credential":{"blob":true}}`)},
+		{"blob null", field("blob", "null", "null is not of type 'string'"), ptr(`{"credential":{"blob":null}}`)},
+		{"blob an object, body order kept, Python's separators",
+			field("blob", `{"b": 1, "a": [2, "x"]}`, `{"b": 1, "a": [2, "x"]} is not of type 'string'`),
 			ptr(`{"credential":{"blob":{"b":1,"a":[2,"x"]}}}`)},
-		{"blob a number beside another key: the type error wins",
-			"Invalid input for field 'credential/blob': 1 is not of type 'string'",
+		{"blob a number beside another key: the type error wins", field("blob", "1", "1 is not of type 'string'"),
 			ptr(`{"credential":{"type":"t","blob":1,"project_id":"p"}}`)},
-		{"project_id", prefix + "Additional properties are not allowed ('project_id' was unexpected)",
+		{"project_id", field("credential", `{"blob": "x", "project_id": "p"}`, "Additional properties are not allowed ('project_id' was unexpected)"),
 			ptr(`{"credential":{"blob":"x","project_id":"p"}}`)},
 		{"several keys, all named, sorted",
-			prefix + "Additional properties are not allowed ('id', 'type', 'user_id' were unexpected)",
+			field("credential", `{"user_id": "u", "blob": "x", "type": "ec2", "id": "i"}`,
+				"Additional properties are not allowed ('id', 'type', 'user_id' were unexpected)"),
 			ptr(`{"credential":{"user_id":"u","blob":"x","type":"ec2","id":"i"}}`)},
-		{"an unknown key", prefix + "Additional properties are not allowed ('zzz' was unexpected)",
+		{"an unknown key", field("credential", `{"blob": "x", "zzz": 1}`, "Additional properties are not allowed ('zzz' was unexpected)"),
 			ptr(`{"credential":{"blob":"x","zzz":1}}`)},
 		{"another key and no blob: the key wins",
-			prefix + "Additional properties are not allowed ('type' was unexpected)",
+			field("credential", `{"type": "t"}`, "Additional properties are not allowed ('type' was unexpected)"),
 			ptr(`{"credential":{"type":"t"}}`)},
-		{"no blob", prefix + "'blob' is a required property", ptr(`{"credential":{}}`)},
+		{"no blob", field("credential", "{}", "'blob' is a required property"), ptr(`{"credential":{}}`)},
 	}
 	for name, rel := range bothReleases(t) {
 		t.Run(name, func(t *testing.T) {

@@ -108,7 +108,7 @@ func TestUpdateQoSPolicyAssignsEachFieldToItsOwnColumn(t *testing.T) {
 
 	code, body := doReqBody(r, http.MethodPut, "/v2.0/qos/policies/"+id,
 		`{"policy":{"name":"after-name","description":"after-description","shared":true}}`,
-		neutronAuthHdr(seededProjectID, false))
+		managerHdr) // update_policy is the manager's (SPEC-039)
 	if code != http.StatusOK {
 		t.Fatalf("PUT qos policy: code=%d body=%s; want 200", code, body)
 	}
@@ -149,7 +149,7 @@ func TestUpdateBandwidthLimitRuleAssignsEachFieldToItsOwnColumn(t *testing.T) {
 	code, body := doReqBody(r, http.MethodPut,
 		"/v2.0/qos/policies/"+policyID+"/bandwidth_limit_rules/"+ruleID,
 		`{"bandwidth_limit_rule":{"max_kbps":31111,"max_burst_kbps":42222,"direction":"ingress"}}`,
-		neutronAuthHdr(seededProjectID, false))
+		managerHdr) // update_policy_bandwidth_limit_rule is the manager's (SPEC-039)
 	if code != http.StatusOK {
 		t.Fatalf("PUT bandwidth limit rule: code=%d body=%s; want 200", code, body)
 	}

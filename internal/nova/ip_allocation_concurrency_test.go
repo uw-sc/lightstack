@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cobaltcore-dev/lightstack/internal/common"
 	"github.com/cobaltcore-dev/lightstack/internal/neutron"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
@@ -47,7 +48,7 @@ func TestConcurrentPortWritersReserveOneAddress(t *testing.T) {
 	portRouter := gin.New()
 	portRouter.Use(func(c *gin.Context) {
 		c.Set("project_id", seededProjectID)
-		c.Set("roles", []string{"member"})
+		c.Set("roles", common.ImpliedRoles([]string{"member"}))
 	})
 	networkSvc.RegisterRoutes(&portRouter.RouterGroup)
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
@@ -63,7 +64,7 @@ func TestConcurrentPortWritersReserveOneAddress(t *testing.T) {
 		go func() {
 			<-start
 			if i%3 == 0 {
-				_, err := networkSvc.AllocatePortForInstance(ctx, neutron.InstancePort{NetworkID: networkID, ProjectID: seededProjectID, InstanceID: serverID, SecurityGroupIDs: nil, CopyGroupsFrom: "", Admin: false})
+				_, err := networkSvc.AllocatePortForInstance(ctx, neutron.InstancePort{NetworkID: networkID, ProjectID: seededProjectID, InstanceID: serverID, SecurityGroupIDs: nil, CopyGroupsFrom: "", MayAttachExternal: false})
 				if err == nil {
 					results <- result{http.StatusCreated, ""}
 					return
@@ -78,7 +79,7 @@ func TestConcurrentPortWritersReserveOneAddress(t *testing.T) {
 			router, path, body := portRouter, "/v2.0/ports", fmt.Sprintf(`{"port":{"network_id":%q}}`, networkID)
 			if i%3 == 1 {
 				router, path = novaRouter, "/v2.1/servers/"+serverID+"/os-interface"
-				body = fmt.Sprintf(`{"interfaceAttachment":{"net_id":%q,"fixed_ip":"192.0.2.5"}}`, networkID)
+				body = fmt.Sprintf(`{"interfaceAttachment":{"net_id":%q,"fixed_ips":[{"ip_address":"192.0.2.5"}]}}`, networkID)
 			}
 			req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body)).WithContext(ctx)
 			req.Header.Set("Content-Type", "application/json")

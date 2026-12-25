@@ -86,7 +86,7 @@ func TestWebDownload(t *testing.T) {
 			svc := newGlanceTestServiceFor(t, rel, "stub")
 			r := newGlanceTestRouterForService(t, svc)
 			post := func(id, body string) (int, string) {
-				return doReqBody(r, http.MethodPost, "/images/"+id+"/import", body, memberHdr())
+				return doReqBody(r, http.MethodPost, "/v2/images/"+id+"/import", body, memberHdr())
 			}
 
 			t.Run("success", func(t *testing.T) {
@@ -240,7 +240,7 @@ func TestWebDownload(t *testing.T) {
 					}
 				}
 				other := importImage(t, "queued", "raw", "bare")
-				if code, _ := doReqBody(r, http.MethodPost, "/images/"+other+"/import",
+				if code, _ := doReqBody(r, http.MethodPost, "/v2/images/"+other+"/import",
 					importBody("web-download", "http://203.0.113.9/x"), hdr(otherCacheProject, "member")); code != http.StatusNotFound {
 					t.Errorf("another project's image = %d; want 404", code)
 				}
@@ -269,7 +269,7 @@ func TestWebDownloadOutlastsTheWriteDeadline(t *testing.T) {
 	defer api.Close()
 
 	id := importImage(t, "queued", "raw", "bare")
-	req, _ := http.NewRequest(http.MethodPost, api.URL+"/images/"+id+"/import", strings.NewReader(importBody("web-download", src.URL)))
+	req, _ := http.NewRequest(http.MethodPost, api.URL+"/v2/images/"+id+"/import", strings.NewReader(importBody("web-download", src.URL)))
 	req.Header.Set("Content-Type", "application/json")
 	for k, v := range memberHdr() {
 		req.Header.Set(k, v)
@@ -304,7 +304,7 @@ func TestWebDownloadOutlastsTheClient(t *testing.T) {
 
 	id := importImage(t, "queued", "raw", "bare")
 	ctx, cancel := context.WithCancel(context.Background())
-	req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/images/"+id+"/import",
+	req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/v2/images/"+id+"/import",
 		strings.NewReader(importBody("web-download", src.URL)))
 	req.Header.Set("Content-Type", "application/json")
 	for k, v := range memberHdr() {
@@ -346,7 +346,7 @@ func TestWebDownloadStalledSource(t *testing.T) {
 	id := importImage(t, "queued", "raw", "bare")
 	answered := make(chan int, 1)
 	go func() {
-		code, _ := doReqBody(r, http.MethodPost, "/images/"+id+"/import", importBody("web-download", src.URL), memberHdr())
+		code, _ := doReqBody(r, http.MethodPost, "/v2/images/"+id+"/import", importBody("web-download", src.URL), memberHdr())
 		answered <- code
 	}()
 	select {
@@ -385,7 +385,7 @@ func TestWebDownloadLosesTheClaim(t *testing.T) {
 	id := importImage(t, "saving", "raw", "bare") // an upload claimed it after the checks passed
 	w := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(w)
-	c.Request = httptest.NewRequest(http.MethodPost, "/images/"+id+"/import", nil)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v2/images/"+id+"/import", nil)
 	svc.importFromWeb(c, id, "http://203.0.113.9/x")
 	if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "Image needs to be in 'queued' state to use 'web-download' method") {
 		t.Errorf("a lost claim = %d %s; want 409 with upstream's message", w.Code, w.Body.String())
@@ -428,7 +428,7 @@ func TestWebDownloadClosesTheSourceConnection(t *testing.T) {
 	r := newGlanceTestRouterForService(t, svc)
 
 	id := importImage(t, "queued", "raw", "bare")
-	if code, body := doReqBody(r, http.MethodPost, "/images/"+id+"/import", importBody("web-download", src.URL), memberHdr()); code != http.StatusAccepted {
+	if code, body := doReqBody(r, http.MethodPost, "/v2/images/"+id+"/import", importBody("web-download", src.URL), memberHdr()); code != http.StatusAccepted {
 		t.Fatalf("import = %d %s; want 202", code, body)
 	}
 	for deadline := time.Now().Add(time.Second); open.Load() > 0 && time.Now().Before(deadline); {
@@ -472,7 +472,7 @@ func TestWebDownloadLogsNoSourceCredentials(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			id := importImage(t, "queued", "raw", "bare")
-			if code, body := doReqBody(r, http.MethodPost, "/images/"+id+"/import", importBody("web-download", tc.uri), memberHdr()); code != tc.want {
+			if code, body := doReqBody(r, http.MethodPost, "/v2/images/"+id+"/import", importBody("web-download", tc.uri), memberHdr()); code != tc.want {
 				t.Fatalf("import = %d %s; want %d", code, body, tc.want)
 			}
 		})

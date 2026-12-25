@@ -87,6 +87,17 @@ func waitForActiveOrSkip(t *testing.T, client *gophercloud.ServiceClient, id str
 // request is not what any of these tests are about.
 func postServerAction(t *testing.T, client *gophercloud.ServiceClient, path string, payload map[string]any) (int, []byte) {
 	t.Helper()
+	return postServerActionAt(t, client, path, payload, "")
+}
+
+// legacyConsoles is the newest microversion serving the four os-get*Console actions: upstream bounds
+// them to 2.1–2.5, and 2.6 replaced them with remote-consoles (SPEC-039). A request naming no
+// microversion gets Lightstack's newest, where they are gone.
+const legacyConsoles = "2.5"
+
+// postServerActionAt is postServerAction at a compute microversion; "" names none.
+func postServerActionAt(t *testing.T, client *gophercloud.ServiceClient, path string, payload map[string]any, microversion string) (int, []byte) {
+	t.Helper()
 	body, err := json.Marshal(payload)
 	require.NoError(t, err)
 
@@ -94,6 +105,9 @@ func postServerAction(t *testing.T, client *gophercloud.ServiceClient, path stri
 	require.NoError(t, err)
 	req.Header.Set("X-Auth-Token", client.TokenID)
 	req.Header.Set("Content-Type", "application/json")
+	if microversion != "" {
+		req.Header.Set("OpenStack-API-Version", "compute "+microversion)
+	}
 
 	resp, err := http.DefaultClient.Do(req)
 	require.NoError(t, err)
@@ -156,8 +170,8 @@ func TestNovaGetVNCConsole_Contract(t *testing.T) {
 		waitForActiveOrSkip(t, client, server.ID)
 	}
 
-	code, body := postServerAction(t, client, client.ServiceURL("servers", server.ID, "action"),
-		map[string]any{"os-getVNCConsole": map[string]any{"type": "novnc"}})
+	code, body := postServerActionAt(t, client, client.ServiceURL("servers", server.ID, "action"),
+		map[string]any{"os-getVNCConsole": map[string]any{"type": "novnc"}}, legacyConsoles)
 
 	if lightstackMode() == "stub" {
 		// No hypervisor means no guest. Saying so beats a link that fails in the
@@ -255,12 +269,20 @@ func TestNovaUnsupportedConsoleTypesRefused_Contract(t *testing.T) {
 		{"os-getRDPConsole", map[string]any{"os-getRDPConsole": map[string]any{"type": "rdp-html5"}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			code, body := postServerAction(t, client, action, tc.payload)
+			code, body := postServerActionAt(t, client, action, tc.payload, legacyConsoles)
 			assert.Equal(t, http.StatusBadRequest, code, "%s must be refused: %s", tc.name, body)
 			assert.Contains(t, string(body), "badRequest")
 			assertRefusalCarriesNoURL(t, body)
 		})
 	}
+
+	// From 2.6 the legacy actions are gone, as upstream's: the resource is not found.
+	t.Run("os-getVNCConsole at 2.6", func(t *testing.T) {
+		code, body := postServerActionAt(t, client, action,
+			map[string]any{"os-getVNCConsole": map[string]any{"type": "novnc"}}, "2.6")
+		assert.Equal(t, http.StatusNotFound, code, "os-getVNCConsole at 2.6: %s", body)
+		assertRefusalCarriesNoURL(t, body)
+	})
 
 	// The modern endpoint refuses unsupported types too, not just the legacy actions.
 	t.Run("remote-consoles xvpvnc", func(t *testing.T) {

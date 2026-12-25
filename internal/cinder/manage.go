@@ -1,7 +1,6 @@
 package cinder
 
 import (
-	"errors"
 	"fmt"
 	"net/http"
 	"time"
@@ -15,15 +14,6 @@ import (
 
 // ManageVolume handles POST /v3/os-volume-manage
 func (svc *Service) ManageVolume(c *gin.Context) {
-	// Admin-only: volume types, QoS specs and the
-	// manage/unmanage surface shape storage for every tenant and address
-	// host-level backends (upstream: volume_extension:* and
-	// volume_extension:volume_admin_actions:*, all admin_api). Checked before
-	// the body is bound so a non-admin gets 403, not a 400.
-	if !common.RequireAdmin(c, "cinder:ManageVolume") {
-		return
-	}
-
 	projectID := c.GetString("project_id")
 
 	var req struct {
@@ -75,7 +65,7 @@ func (svc *Service) ManageVolume(c *gin.Context) {
 		"volume_type":       req.Volume.VolumeType,
 		"host":              req.Volume.Host,
 		"availability_zone": "nova",
-		"created_at":        time.Now().Format(time.RFC3339),
+		"created_at":        apiTime(time.Now()),
 	}
 
 	c.JSON(http.StatusAccepted, gin.H{"volume": volume})
@@ -83,15 +73,6 @@ func (svc *Service) ManageVolume(c *gin.Context) {
 
 // ListManageableVolumes handles GET /v3/manageable_volumes
 func (svc *Service) ListManageableVolumes(c *gin.Context) {
-	// Admin-only: volume types, QoS specs and the
-	// manage/unmanage surface shape storage for every tenant and address
-	// host-level backends (upstream: volume_extension:* and
-	// volume_extension:volume_admin_actions:*, all admin_api). Checked before
-	// the body is bound so a non-admin gets 403, not a 400.
-	if !common.RequireAdmin(c, "cinder:ListManageableVolumes") {
-		return
-	}
-
 	host := c.Query("host")
 
 	if host == "" {
@@ -106,34 +87,9 @@ func (svc *Service) ListManageableVolumes(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"manageable-volumes": manageableVolumes})
 }
 
-// UnmanageVolume handles volume action: os-unmanage
-func (svc *Service) UnmanageVolume(c *gin.Context, volumeID string) {
-	// Admin-only: volume types, QoS specs and the
-	// manage/unmanage surface shape storage for every tenant and address
-	// host-level backends (upstream: volume_extension:* and
-	// volume_extension:volume_admin_actions:*, all admin_api). Checked before
-	// the body is bound so a non-admin gets 403, not a 400.
-	if !common.RequireAdmin(c, "cinder:UnmanageVolume") {
-		return
-	}
-
-	projectID := c.GetString("project_id")
-
-	// Verify volume exists and belongs to project
-	var id uuid.UUID
-	var status string
-
-	err := svc.pool.QueryRow(c.Request.Context(), `
-		SELECT id, status
-		FROM volumes
-		WHERE id = $1 AND project_id = $2
-	`, volumeID, projectID).Scan(&id, &status)
-
-	if err != nil {
-		common.SendError(c, common.NewNotFoundError("volume"))
-		return
-	}
-
+// UnmanageVolume handles volume action: os-unmanage, on volumeID in status, the volume
+// authorizeVolumeAction looked up.
+func (svc *Service) UnmanageVolume(c *gin.Context, volumeID, status string) {
 	// Cannot unmanage attached volumes
 	if status == "in-use" {
 		common.SendError(c, common.NewBadRequestError("cannot unmanage volume in use"))
@@ -147,12 +103,7 @@ func (svc *Service) UnmanageVolume(c *gin.Context, volumeID string) {
 	}
 
 	// Remove from database (in real implementation, would leave on backend)
-	_, err = svc.pool.Exec(c.Request.Context(),
-		"DELETE FROM volumes WHERE id = $1 AND project_id = $2",
-		volumeID, projectID,
-	)
-
-	if err != nil {
+	if _, err := svc.pool.Exec(c.Request.Context(), "DELETE FROM volumes WHERE id = $1", volumeID); err != nil {
 		log.Error().Err(err).Str("operation", "unmanage_volume").Msg("failed to delete volume")
 		common.SendError(c, common.NewInternalServerError("failed to unmanage volume"))
 		return
@@ -163,14 +114,6 @@ func (svc *Service) UnmanageVolume(c *gin.Context, volumeID string) {
 
 // ManageSnapshot handles POST /v3/os-snapshot-manage
 func (svc *Service) ManageSnapshot(c *gin.Context) {
-	// Admin-only: like os-volume-manage, this imports
-	// an operator's existing backing into the API — upstream gates it
-	// volume_admin_actions:snapshot_manage. Checked before the body is bound
-	// so a non-admin gets 403, not a 400.
-	if !common.RequireAdmin(c, "cinder:ManageSnapshot") {
-		return
-	}
-
 	projectID := c.GetString("project_id")
 
 	var req struct {
@@ -187,24 +130,13 @@ func (svc *Service) ManageSnapshot(c *gin.Context) {
 		return
 	}
 
-	// A malformed volume id is a volume that does not exist — 404, as upstream and the SQLite
-	// backend (TEXT ids) answer — not the PostgreSQL 22P02 the raw lookup would surface as a 500.
-	if _, err := uuid.Parse(req.Snapshot.VolumeID); err != nil {
-		common.SendError(c, common.NewNotFoundError("volume"))
-		return
-	}
-	// Verify the volume exists and read its status.
+	// The volume the caller reaches, any project's for an administrator (volume/api.py
+	// manage_existing_snapshot); the snapshot is the caller's project's, as upstream's.
+	ref := req.Snapshot.VolumeID
 	var volumeStatus string
-	err := svc.pool.QueryRow(c.Request.Context(),
-		`SELECT status FROM volumes WHERE id = $1 AND project_id = $2`,
-		req.Snapshot.VolumeID, projectID).Scan(&volumeStatus)
-	if errors.Is(err, database.ErrNoRows) {
-		common.SendError(c, common.NewNotFoundError("volume"))
-		return
-	}
-	if err != nil {
-		log.Error().Err(err).Str("operation", "manage_snapshot").Msg("failed to look up the volume")
-		common.SendError(c, common.NewInternalServerError("failed to manage snapshot"))
+	if !svc.scanReachable(c, "SELECT status FROM volumes WHERE id = $1 AND "+ownerOrAdmin,
+		ref, volumeNotFound(ref), &volumeStatus,
+	) || !svc.authorizeVolume(c, ref, ruleVolumeGet) {
 		return
 	}
 	// A snapshot cannot be imported for a volume whose own backing is still being created
@@ -229,7 +161,7 @@ func (svc *Service) ManageSnapshot(c *gin.Context) {
 	// re-derived four, and T074's re-grep of the finished code found this ninth
 	// quota-consuming site. It is the reason FR-019 requires the list be re-derived rather
 	// than trusted: every enumeration of these sites so far has been short by one.
-	err = withCinderQuota(c.Request.Context(), svc.pool, projectID,
+	err := withCinderQuota(c.Request.Context(), svc.pool, projectID,
 		[]quotaWant{{"snapshots", 1}, {"gigabytes", sizeGB}},
 		func(tx database.Tx) error {
 			_, ierr := tx.Exec(c.Request.Context(), `
@@ -254,7 +186,7 @@ func (svc *Service) ManageSnapshot(c *gin.Context) {
 		"volume_id":  req.Snapshot.VolumeID,
 		"size":       sizeGB,
 		"status":     "available",
-		"created_at": time.Now().Format(time.RFC3339),
+		"created_at": apiTime(time.Now()),
 	}
 
 	c.JSON(http.StatusAccepted, gin.H{"snapshot": snapshot})

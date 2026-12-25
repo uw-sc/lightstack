@@ -12,8 +12,9 @@ import (
 // Storage's root maximum raised to the 3.71 its /v3 document already showed (FR-011). Both entries
 // start here; each service ticket of epic #672 changes its own values. identity carries the
 // per-release Identity behaviour (SPEC-037), image the per-release Image list and behaviour
-// (SPEC-038).
-func today(name string, identity apiversion.Identity, image apiversion.Image) apiversion.Release {
+// (SPEC-038), newDefaults Block Storage's enforce_new_defaults (SPEC-039 FR-002). Block Storage's
+// updated is upstream's 2023-08-31T00:00:00Z in both releases (SPEC-039 FR-001).
+func today(name string, identity apiversion.Identity, image apiversion.Image, newDefaults bool) apiversion.Release {
 	return apiversion.Release{
 		Name:     name,
 		Identity: identity,
@@ -24,9 +25,11 @@ func today(name string, identity apiversion.Identity, image apiversion.Image) ap
 			Extensions: []string{"security-group", "stateful-security-group", "router", "port-security",
 				"binding", "provider", "quotas", "dhcp_agent_scheduler", "quota_details"},
 		},
-		BlockStorage: apiversion.Version{ID: "v3.0", Status: "CURRENT",
-			Min: apiversion.Microversion{Major: 3, Minor: 0}, Max: apiversion.Microversion{Major: 3, Minor: 71},
-			Updated: "2021-04-07T00:00:00Z"},
+		BlockStorage: apiversion.BlockStorage{
+			Version: apiversion.Version{ID: "v3.0", Status: "CURRENT",
+				Min: apiversion.Microversion{Major: 3, Minor: 0}, Max: apiversion.Microversion{Major: 3, Minor: 71},
+				Updated: "2023-08-31T00:00:00Z"},
+			EnforceNewDefaults: newDefaults},
 		Image: image,
 		Placement: apiversion.Version{ID: "v1.0", Status: "CURRENT",
 			Min: apiversion.Microversion{Major: 1, Minor: 0}, Max: apiversion.Microversion{Major: 1, Minor: 40}},
@@ -40,6 +43,10 @@ var wantIdentity = map[string]apiversion.Identity{
 		CascadeRevocation: true, UserTokens: true},
 	apiversion.Previous: {Version: apiversion.Version{ID: "v3.14", Status: "stable"}},
 }
+
+// wantEnforceNewDefaults is Block Storage's policy switch per entry: Hibiscus enforces the new
+// defaults only, Gazpacho the new or the deprecated one (SPEC-039 FR-002, R6).
+var wantEnforceNewDefaults = map[string]bool{apiversion.Actual: true, apiversion.Previous: false}
 
 // supported lists Image versions, all SUPPORTED.
 func supported(ids ...string) []apiversion.Version {
@@ -118,7 +125,8 @@ func TestSelect(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Select(%q): %v", tc.name, err)
 			}
-			if want := today(tc.release, wantIdentity[tc.entry], wantImage[tc.entry]); !reflect.DeepEqual(got, want) {
+			want := today(tc.release, wantIdentity[tc.entry], wantImage[tc.entry], wantEnforceNewDefaults[tc.entry])
+			if !reflect.DeepEqual(got, want) {
 				t.Errorf("Select(%q) =\n%+v\nwant today's values:\n%+v", tc.name, got, want)
 			}
 		})
@@ -156,7 +164,7 @@ func TestEntryInvariants(t *testing.T) {
 			}
 			versions := map[string]apiversion.Version{
 				"Identity": r.Identity.Version, "Compute": r.Compute, "Network": r.Network.Version,
-				"BlockStorage": r.BlockStorage, "Placement": r.Placement,
+				"BlockStorage": r.BlockStorage.Version, "Placement": r.Placement,
 			}
 			currents := 0
 			for _, v := range r.Image.Versions {
@@ -268,7 +276,7 @@ func TestSelectReturnsACopy(t *testing.T) {
 	r.Compute.Max = apiversion.Microversion{Major: 9, Minor: 9}
 	for _, name := range apiversion.Names() {
 		got, _ := apiversion.Select(name)
-		want := today(got.Name, wantIdentity[name], wantImage[name])
+		want := today(got.Name, wantIdentity[name], wantImage[name], wantEnforceNewDefaults[name])
 		if !reflect.DeepEqual(got, want) {
 			t.Errorf("after changing a selected entry, Select(%q) =\n%+v\nwant today's values:\n%+v", name, got, want)
 		}

@@ -98,14 +98,22 @@ BODY=$(cat "$TMP/body")
 echo "$BODY" | grep -qi "stub" && ok "the refusal names stub mode" || bad "refusal should name stub mode: $BODY"
 echo "$BODY" | grep -q "http://" && bad "stub mode must not return a URL: $BODY" || ok "no URL returned"
 
+legacy_console() {  # $1 = microversion
+    curl -s -o "$TMP/legacy" -w '%{http_code}' \
+        -X POST "$NOVA_URL/v2.1/servers/$INSTANCE_ID/action" \
+        -H "X-Auth-Token: $TOKEN" -H "Content-Type: application/json" \
+        -H "X-OpenStack-Nova-API-Version: $1" \
+        -d '{"os-getVNCConsole":{"type":"novnc"}}'
+}
+
 echo ""
-echo "2. legacy os-getVNCConsole agrees with remote-consoles"
-LEG_CODE=$(curl -s -o "$TMP/legacy" -w '%{http_code}' \
-    -X POST "$NOVA_URL/v2.1/servers/$INSTANCE_ID/action" \
-    -H "X-Auth-Token: $TOKEN" -H "Content-Type: application/json" \
-    -d '{"os-getVNCConsole":{"type":"novnc"}}')
-[ "$LEG_CODE" = "$CODE" ] && ok "both surfaces answer $LEG_CODE" \
-    || bad "remote-consoles said $CODE but the legacy action said $LEG_CODE"
+echo "2. legacy os-getVNCConsole (2.1-2.5) agrees with remote-consoles, and is gone from 2.6"
+LEG_CODE=$(legacy_console 2.5)
+[ "$LEG_CODE" = "$CODE" ] && ok "at 2.5 both surfaces answer $LEG_CODE" \
+    || bad "remote-consoles said $CODE but the legacy action said $LEG_CODE at 2.5"
+LEG_CODE=$(legacy_console 2.6)
+[ "$LEG_CODE" = "404" ] && ok "at 2.6 the legacy action answers 404" \
+    || bad "at 2.6 the legacy action said $LEG_CODE: $(cat "$TMP/legacy"); want 404"
 
 echo ""
 echo "3. unsupported console types are refused, not faked"

@@ -20,8 +20,9 @@ import (
 // re-attaches TAPs. The same checks also answered 409 for a network the caller cannot see, which
 // told them it exists.
 
-// TestDeleteNetworkLeavesForeignHostStateAlone — a caller who does not own the network gets 404 and
-// changes nothing: not the row, not the bridge.
+// TestDeleteNetworkLeavesForeignHostStateAlone — a caller who does not own the network is refused and
+// changes nothing: not the row, not the bridge. A network they can read (shared, external) is
+// delete_network's 403, one they cannot read or a non-UUID id the plugin's 404 (SPEC-039 §1.3).
 func TestDeleteNetworkLeavesForeignHostStateAlone(t *testing.T) {
 	requireDB(t)
 	requireSecondProject(t)
@@ -36,11 +37,13 @@ func TestDeleteNetworkLeavesForeignHostStateAlone(t *testing.T) {
 		shared, external bool
 		inUse            bool // a port, so the in-use check would answer 409 for the real id
 		path             func(id string) string
+		status           int
+		kind             string
 	}{
-		{"shared network by id", true, false, false, byID},
-		{"external network by id", false, true, false, byID},
-		{"shared network in use by a non-UUID id", true, false, true, nonUUID},
-		{"private network in use by id", false, false, true, byID},
+		{"shared network by id", true, false, false, byID, http.StatusForbidden, "PolicyNotAuthorized"},
+		{"external network by id", false, true, false, byID, http.StatusForbidden, "PolicyNotAuthorized"},
+		{"shared network in use by a non-UUID id", true, false, true, nonUUID, http.StatusNotFound, "NetworkNotFound"},
+		{"private network in use by id", false, false, true, byID, http.StatusNotFound, "NetworkNotFound"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -53,10 +56,10 @@ func TestDeleteNetworkLeavesForeignHostStateAlone(t *testing.T) {
 			bridge := plantStubBridge(t, svc, id)
 
 			code, body := doReq(r, http.MethodDelete, "/v2.0/networks/"+tc.path(id), caller)
-			if code != http.StatusNotFound {
-				t.Fatalf("DELETE by a non-owner = %d, want 404 (body %q)", code, body)
+			if code != tc.status {
+				t.Fatalf("DELETE by a non-owner = %d, want %d (body %q)", code, tc.status, body)
 			}
-			assertNeutronShape(t, neutronError(t, body), "NetworkNotFound")
+			assertNeutronShape(t, neutronError(t, body), tc.kind)
 
 			if !hasStubBridge(t, svc, bridge) {
 				t.Errorf("bridge %s was deleted by a caller who does not own the network", bridge)

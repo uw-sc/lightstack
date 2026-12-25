@@ -121,19 +121,19 @@ func TestNovaQuotaWriteTargetMatchesRead(t *testing.T) {
 }
 
 // TestNovaLimitsRejectUnscopedToken: an unscoped token carries no project. GetLimits
-// handed its empty id to the uuid-typed quota query — a 500 — while the quota routes
-// answered the same token 404 through QuotaTargetProject. Both now answer alike.
-// Raised on PR #79.
+// handed its empty id to the uuid-typed quota query — a 500 — and now answers 404.
+// The quota show's rule binds to the project the path names (a reader of it,
+// SPEC-039), which an unscoped caller is not: 403 before any lookup. Raised on PR #79.
 func TestNovaLimitsRejectUnscopedToken(t *testing.T) {
 	requireDB(t)
 	r := newNovaTestRouter()
 	unscoped := map[string]string{"X-Test-User": seededUserID} // no project, no roles
 
-	for _, path := range []string{"/v2.1/limits", "/v2.1/os-quota-sets/" + seededProjectID} {
-		if code, body := doReq(r, http.MethodGet, path, "", unscoped); code != http.StatusNotFound {
-			t.Errorf("GET %s with an unscoped token: code=%d body=%s; want 404", path, code, body)
-		}
+	if code, body := doReq(r, http.MethodGet, "/v2.1/limits", "", unscoped); code != http.StatusNotFound {
+		t.Errorf("GET /v2.1/limits with an unscoped token: code=%d body=%s; want 404", code, body)
 	}
+	code, body := doReq(r, http.MethodGet, "/v2.1/os-quota-sets/"+seededProjectID, "", unscoped)
+	assertNovaForbidden(t, "GET os-quota-sets with an unscoped token", code, body, "os_compute_api:os-quota-sets:show")
 }
 
 // TestNovaQuotaTargetNonAdminForeignIsForbidden: a non-admin naming another project gets

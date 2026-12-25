@@ -6,18 +6,41 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-// RoleManager is a project's manager, upstream's persona between member and administrator. Where
-// upstream's policy gives an attribute to an administrator or the project's manager, Lightstack's
-// does too: a floating IP's chosen address (SPEC-033 T183). The baseline, `001`, does not seed it;
-// an operator who wants project managers creates the role and assigns it on the project.
-const RoleManager = "manager"
+// The fixed role chain, upstream Keystone's bootstrap: admin implies manager, manager implies member,
+// member implies reader. A token carries its assigned roles and every role they imply (ImpliedRoles),
+// so each persona check is one role test (SPEC-039 R1). The baseline, `001`, seeds admin, member and
+// reader; the fragment 677-seed-manager-role seeds manager. Roles are not a closed set: operators
+// may define their own, and an operator-defined role implies nothing.
+const (
+	// RoleAdmin is the administrative role.
+	RoleAdmin = "admin"
+	// RoleManager is a project's manager, upstream's persona between member and administrator.
+	RoleManager = "manager"
+	// RoleMember is a project's member: it may change the project's resources.
+	RoleMember = "member"
+	// RoleReader is a project's reader: it may read the project's resources and change nothing.
+	RoleReader = "reader"
+)
 
-// RoleAdmin is the administrative role. It and RoleManager are the roles Lightstack gates behavior
-// on, so they get constants while `member` and `reader` (seeded beside admin by the baseline, `001`)
-// do not — nothing checks them. Roles are not a closed set: the roles table is
-// unconstrained and operators may define their own, so each is a name for a
-// role the code depends on, not an enumeration of what may exist.
-const RoleAdmin = "admin"
+// roleChain is the chain from the top: each role implies every role after it.
+var roleChain = []string{RoleAdmin, RoleManager, RoleMember, RoleReader}
+
+// ImpliedRoles returns a token's roles for its assigned roles: the assigned roles in their order, then
+// every role a chain role among them implies that is not yet present, in chain order, each role once
+// (SPEC-039 R1, data-model.md *Role chain*).
+func ImpliedRoles(assigned []string) []string {
+	all := slices.Clone(assigned)
+	if top := slices.IndexFunc(roleChain, func(r string) bool { return slices.Contains(assigned, r) }); top >= 0 {
+		all = append(all, roleChain[top+1:]...)
+	}
+	out := make([]string, 0, len(all))
+	for _, r := range all {
+		if !slices.Contains(out, r) {
+			out = append(out, r)
+		}
+	}
+	return out
+}
 
 // RoleService is the role upstream gives other services' users (its `service` persona). Where
 // upstream's policy grants a call to an administrator or a service, Lightstack's does too: the

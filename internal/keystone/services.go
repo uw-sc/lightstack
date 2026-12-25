@@ -2,7 +2,6 @@ package keystone
 
 import (
 	"errors"
-	"fmt"
 	"time"
 
 	"github.com/cobaltcore-dev/lightstack/internal/database"
@@ -15,13 +14,6 @@ import (
 
 // ListServices returns all services in the catalog
 func (svc *Service) ListServices(c *gin.Context) {
-	// Admin-only: the identity management surface
-	// must not honor a plain member — this is the role/assignment/catalog
-	// authority.
-	if !common.RequireAdmin(c, "keystone:identity-management") {
-		return
-	}
-
 	var f listFilter
 	f.eq(c, "type", "type")
 	f.eq(c, "name", "name")
@@ -47,18 +39,7 @@ func (svc *Service) ListServices(c *gin.Context) {
 			continue
 		}
 
-		service := map[string]any{
-			"id":      id,
-			"type":    svcType,
-			"name":    name,
-			"enabled": enabled,
-		}
-
-		if description != nil {
-			service["description"] = *description
-		}
-
-		services = append(services, service)
+		services = append(services, serviceView(c, id, svcType, name, description, enabled))
 	}
 	if err := rows.Err(); err != nil {
 		log.Error().Err(err).Msg("rows iteration error")
@@ -71,17 +52,10 @@ func (svc *Service) ListServices(c *gin.Context) {
 
 // CreateService creates a new service in the catalog
 func (svc *Service) CreateService(c *gin.Context) {
-	// Admin-only: the identity management surface
-	// must not honor a plain member — this is the role/assignment/catalog
-	// authority.
-	if !common.RequireAdmin(c, "keystone:identity-management") {
-		return
-	}
-
 	var req struct {
 		Service struct {
 			Type        string `json:"type" binding:"required"`
-			Name        string `json:"name" binding:"required"`
+			Name        string `json:"name"` // optional, as upstream's service_create (type alone is required)
 			Description string `json:"description"`
 			Enabled     *bool  `json:"enabled"`
 		} `json:"service"`
@@ -89,6 +63,10 @@ func (svc *Service) CreateService(c *gin.Context) {
 
 	if err := c.ShouldBindJSON(&req); err != nil {
 		common.SendError(c, common.NewBadRequestError("invalid request body"))
+		return
+	}
+
+	if !svc.authorize(c, common.Target{}) {
 		return
 	}
 
@@ -111,31 +89,18 @@ func (svc *Service) CreateService(c *gin.Context) {
 		return
 	}
 
-	service := map[string]any{
-		"id":      serviceID.String(),
-		"type":    req.Service.Type,
-		"name":    req.Service.Name,
-		"enabled": enabled,
-	}
-
+	var description *string
 	if req.Service.Description != "" {
-		service["description"] = req.Service.Description
+		description = &req.Service.Description
 	}
-
-	c.JSON(201, gin.H{"service": service})
+	c.JSON(201, gin.H{"service": serviceView(c, serviceID.String(), req.Service.Type, req.Service.Name, description, enabled)})
 }
 
 // GetService returns a specific service by ID
 func (svc *Service) GetService(c *gin.Context) {
 	serviceID := c.Param("id")
 
-	// Admin-only: the identity management surface
-	// must not honor a plain member — this is the role/assignment/catalog
-	// authority.
-	if !common.RequireAdmin(c, "keystone:identity-management") {
-		return
-	}
-	// Authorization passed; validate the ids after it so 403 precedes the 404 (#515).
+	// The route's rule has passed; validate the ids after it so 403 precedes the 404 (#515).
 	if denyIfMalformedID(c, "service", serviceID) {
 		return
 	}
@@ -160,31 +125,14 @@ func (svc *Service) GetService(c *gin.Context) {
 		return
 	}
 
-	service := map[string]any{
-		"id":      id,
-		"type":    svcType,
-		"name":    name,
-		"enabled": enabled,
-	}
-
-	if description != nil {
-		service["description"] = *description
-	}
-
-	c.JSON(200, gin.H{"service": service})
+	c.JSON(200, gin.H{"service": serviceView(c, id, svcType, name, description, enabled)})
 }
 
 // DeleteService deletes a service from the catalog
 func (svc *Service) DeleteService(c *gin.Context) {
 	serviceID := c.Param("id")
 
-	// Admin-only: the identity management surface
-	// must not honor a plain member — this is the role/assignment/catalog
-	// authority.
-	if !common.RequireAdmin(c, "keystone:identity-management") {
-		return
-	}
-	// Authorization passed; validate the ids after it so 403 precedes the 404 (#515).
+	// The route's rule has passed; validate the ids after it so 403 precedes the 404 (#515).
 	if denyIfMalformedID(c, "service", serviceID) {
 		return
 	}
@@ -211,17 +159,6 @@ func (svc *Service) DeleteService(c *gin.Context) {
 func (svc *Service) UpdateService(c *gin.Context) {
 	serviceID := c.Param("id")
 
-	// Admin-only: the identity management surface
-	// must not honor a plain member — this is the role/assignment/catalog
-	// authority.
-	if !common.RequireAdmin(c, "keystone:identity-management") {
-		return
-	}
-	// Authorization passed; validate the ids after it so 403 precedes the 404 (#515).
-	if denyIfMalformedID(c, "service", serviceID) {
-		return
-	}
-
 	// Parse request body
 	var req struct {
 		Service struct {
@@ -233,6 +170,11 @@ func (svc *Service) UpdateService(c *gin.Context) {
 
 	if err := c.ShouldBindJSON(&req); err != nil {
 		common.SendError(c, common.NewBadRequestError("invalid request body"))
+		return
+	}
+
+	// Upstream's order: the body, then the rule, then the service (#515: 403 precedes the 404).
+	if !svc.authorize(c, common.Target{}) || denyIfMalformedID(c, "service", serviceID) {
 		return
 	}
 
@@ -284,33 +226,30 @@ func (svc *Service) UpdateService(c *gin.Context) {
 		return
 	}
 
-	// Build response
-	service := map[string]any{
+	c.JSON(200, gin.H{"service": serviceView(c, id, svcType, name, description, enabled)})
+}
+
+// serviceView renders a service as upstream does: its links always, its name only when it has one
+// (upstream keeps the name in the service's extra attributes, so a service created with its type
+// alone has none), its description when set.
+func serviceView(c *gin.Context, id, svcType, name string, description *string, enabled bool) gin.H {
+	service := gin.H{
 		"id":      id,
 		"type":    svcType,
-		"name":    name,
 		"enabled": enabled,
-		"links": map[string]any{
-			"self": fmt.Sprintf("%s/v3/services/%s", common.BaseURL(c, 35357), id),
-		},
+		"links":   identityLink(c, "services", id),
 	}
-
+	if name != "" {
+		service["name"] = name
+	}
 	if description != nil {
 		service["description"] = *description
 	}
-
-	c.JSON(200, gin.H{"service": service})
+	return service
 }
 
 // ListEndpoints returns all endpoints in the catalog
 func (svc *Service) ListEndpoints(c *gin.Context) {
-	// Admin-only: the identity management surface
-	// must not honor a plain member — this is the role/assignment/catalog
-	// authority.
-	if !common.RequireAdmin(c, "keystone:identity-management") {
-		return
-	}
-
 	var f listFilter
 	f.eq(c, "interface", "e.interface")
 	f.eqID(c, "service_id", "e.service_id")
@@ -363,13 +302,6 @@ func (svc *Service) ListEndpoints(c *gin.Context) {
 
 // CreateEndpoint creates a new endpoint in the catalog
 func (svc *Service) CreateEndpoint(c *gin.Context) {
-	// Admin-only: the identity management surface
-	// must not honor a plain member — this is the role/assignment/catalog
-	// authority.
-	if !common.RequireAdmin(c, "keystone:identity-management") {
-		return
-	}
-
 	var req struct {
 		Endpoint struct {
 			ServiceID string `json:"service_id" binding:"required"`
@@ -382,6 +314,10 @@ func (svc *Service) CreateEndpoint(c *gin.Context) {
 
 	if err := c.ShouldBindJSON(&req); err != nil {
 		common.SendError(c, common.NewBadRequestError("invalid request body"))
+		return
+	}
+
+	if !svc.authorize(c, common.Target{}) {
 		return
 	}
 
@@ -422,13 +358,7 @@ func (svc *Service) CreateEndpoint(c *gin.Context) {
 func (svc *Service) DeleteEndpoint(c *gin.Context) {
 	endpointID := c.Param("id")
 
-	// Admin-only: the identity management surface
-	// must not honor a plain member — this is the role/assignment/catalog
-	// authority.
-	if !common.RequireAdmin(c, "keystone:identity-management") {
-		return
-	}
-	// Authorization passed; validate the ids after it so 403 precedes the 404 (#515).
+	// The route's rule has passed; validate the ids after it so 403 precedes the 404 (#515).
 	if denyIfMalformedID(c, "endpoint", endpointID) {
 		return
 	}

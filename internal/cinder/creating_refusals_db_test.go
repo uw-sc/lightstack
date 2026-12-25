@@ -112,8 +112,8 @@ func TestSnapshotResetStatusFreesAStuckSnapshot(t *testing.T) {
 	if err := testPool.QueryRow(ctx, `SELECT status FROM snapshots WHERE id = $1`, snapshot).Scan(&status); err != nil || status != "error" {
 		t.Fatalf("snapshot status = %q (%v); want error", status, err)
 	}
-	if code, body := doReq(r, http.MethodDelete, "/v3/snapshots/"+snapshot, "", admin); code != http.StatusNoContent {
-		t.Fatalf("delete after reset: code = %d %s; want 204", code, body)
+	if code, body := doReq(r, http.MethodDelete, "/v3/snapshots/"+snapshot, "", admin); code != http.StatusAccepted {
+		t.Fatalf("delete after reset: code = %d %s; want 202", code, body)
 	}
 
 	// A reset of a snapshot that does not exist is 404.

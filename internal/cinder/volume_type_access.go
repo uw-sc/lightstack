@@ -10,15 +10,13 @@ import (
 	"github.com/rs/zerolog/log"
 )
 
-// VolumeTypeAction handles POST /v3/types/:id/action
+// VolumeTypeAction handles POST /v3/types/:id/action: addProjectAccess or removeProjectAccess, the
+// route's two actions (common.Router.POSTActions refused any other body).
 func (svc *Service) VolumeTypeAction(c *gin.Context) {
 	typeID := c.Param("id")
 
-	// Admin-only: project access to a private volume
-	// type is a cross-tenant grant — without the check any member could add
-	// their project to (or strip another project from) any private type.
-	// Checked before the body is bound so a non-admin gets 403, not a 400.
-	if !common.RequireAdmin(c, "cinder:VolumeTypeAction") {
+	// The access rules are checked before the type is looked up (contract *Volume type actions*).
+	if !svc.authorize(c) {
 		return
 	}
 
@@ -27,108 +25,77 @@ func (svc *Service) VolumeTypeAction(c *gin.Context) {
 		common.SendError(c, common.NewBadRequestError("invalid request body"))
 		return
 	}
+	action := common.SoleKey(req)
+	access, ok := req[action].(map[string]any)
+	if !ok {
+		common.SendError(c, common.NewBadRequestError(action+" must be an object"))
+		return
+	}
+	projectID, ok := access["project"].(string)
+	if !ok {
+		common.SendError(c, common.NewBadRequestError(action+".project must be a string"))
+		return
+	}
+	if action == "addProjectAccess" {
+		svc.addVolumeTypeAccess(c, typeID, projectID)
+		return
+	}
+	svc.removeVolumeTypeAccess(c, typeID, projectID)
+}
 
-	// Handle addProjectAccess action
-	if addAccess, ok := req["addProjectAccess"]; ok {
-		addMap, ok := addAccess.(map[string]any)
-		if !ok {
-			common.SendError(c, common.NewBadRequestError("addProjectAccess must be an object"))
-			return
-		}
-		projectID, ok := addMap["project"].(string)
-		if !ok {
-			common.SendError(c, common.NewBadRequestError("addProjectAccess.project must be a string"))
-			return
-		}
-
-		// Verify volume type exists and is private
-		var isPublic bool
-		err := svc.pool.QueryRow(c.Request.Context(),
-			"SELECT is_public FROM volume_types WHERE id = $1",
-			typeID,
-		).Scan(&isPublic)
-
-		if err != nil {
-			common.SendError(c, common.NewNotFoundError("volume type"))
-			return
-		}
-
-		if isPublic {
-			common.SendError(c, common.NewConflictError("cannot add access to public volume type"))
-			return
-		}
-
-		// Add access
-		_, err = svc.pool.Exec(c.Request.Context(), `
-			INSERT INTO volume_type_access (volume_type_id, project_id, created_at)
-			VALUES ($1, $2, $3)
-			ON CONFLICT (volume_type_id, project_id) DO NOTHING
-		`, typeID, projectID, time.Now())
-
-		if err != nil {
-			log.Error().Err(err).Str("operation", "add_volume_type_access").Msg("failed to add project access")
-			common.SendError(c, common.NewInternalServerError("failed to add project access"))
-			return
-		}
-
-		c.Status(http.StatusAccepted)
+// addVolumeTypeAccess grants projectID the private type typeID.
+func (svc *Service) addVolumeTypeAccess(c *gin.Context, typeID, projectID string) {
+	t, ok := svc.lookupVolumeType(c, typeID)
+	if !ok {
+		return
+	}
+	if t.IsPublic {
+		common.SendError(c, common.NewConflictError("cannot add access to public volume type"))
 		return
 	}
 
-	// Handle removeProjectAccess action
-	if removeAccess, ok := req["removeProjectAccess"]; ok {
-		removeMap, ok := removeAccess.(map[string]any)
-		if !ok {
-			common.SendError(c, common.NewBadRequestError("removeProjectAccess must be an object"))
-			return
-		}
-		projectID, ok := removeMap["project"].(string)
-		if !ok {
-			common.SendError(c, common.NewBadRequestError("removeProjectAccess.project must be a string"))
-			return
-		}
-
-		// Remove access
-		result, err := svc.pool.Exec(c.Request.Context(),
-			"DELETE FROM volume_type_access WHERE volume_type_id = $1 AND project_id = $2",
-			typeID, projectID,
-		)
-
-		if err != nil {
-			log.Error().Err(err).Str("operation", "remove_volume_type_access").Msg("failed to remove project access")
-			common.SendError(c, common.NewInternalServerError("failed to remove project access"))
-			return
-		}
-
-		if result.RowsAffected() == 0 {
-			common.SendError(c, common.NewNotFoundError("project access"))
-			return
-		}
-
-		c.Status(http.StatusAccepted)
+	if _, err := svc.pool.Exec(c.Request.Context(), `
+		INSERT INTO volume_type_access (volume_type_id, project_id, created_at)
+		VALUES ($1, $2, $3)
+		ON CONFLICT (volume_type_id, project_id) DO NOTHING
+	`, typeID, projectID, time.Now()); err != nil {
+		log.Error().Err(err).Str("operation", "add_volume_type_access").Msg("failed to add project access")
+		common.SendError(c, common.NewInternalServerError("failed to add project access"))
 		return
 	}
+	c.Status(http.StatusAccepted)
+}
 
-	common.SendError(c, common.NewBadRequestError("unknown action"))
+// removeVolumeTypeAccess withdraws projectID's access to typeID.
+func (svc *Service) removeVolumeTypeAccess(c *gin.Context, typeID, projectID string) {
+	if _, ok := svc.lookupVolumeType(c, typeID); !ok {
+		return
+	}
+	result, err := svc.pool.Exec(c.Request.Context(),
+		"DELETE FROM volume_type_access WHERE volume_type_id = $1 AND project_id = $2",
+		typeID, projectID,
+	)
+	if err != nil {
+		log.Error().Err(err).Str("operation", "remove_volume_type_access").Msg("failed to remove project access")
+		common.SendError(c, common.NewInternalServerError("failed to remove project access"))
+		return
+	}
+	if result.RowsAffected() == 0 {
+		common.SendError(c, common.NewNotFoundError("project access"))
+		return
+	}
+	c.Status(http.StatusAccepted)
 }
 
 // ListVolumeTypeAccess handles GET /v3/types/:id/os-volume-type-access
 func (svc *Service) ListVolumeTypeAccess(c *gin.Context) {
 	typeID := c.Param("id")
 
-	// Verify volume type exists and is private
-	var isPublic bool
-	err := svc.pool.QueryRow(c.Request.Context(),
-		"SELECT is_public FROM volume_types WHERE id = $1",
-		typeID,
-	).Scan(&isPublic)
-
-	if err != nil {
-		common.SendError(c, common.NewNotFoundError("volume type"))
+	t, ok := svc.lookupVolumeType(c, typeID)
+	if !ok {
 		return
 	}
-
-	if isPublic {
+	if t.IsPublic {
 		// Public types don't have access control
 		c.JSON(http.StatusOK, gin.H{"volume_type_access": []any{}})
 		return

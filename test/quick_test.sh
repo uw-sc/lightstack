@@ -25,16 +25,18 @@ test_endpoint() {
     fi
 }
 
-# check NAME CONDITION... : one pass/fail line for a condition already evaluated by the caller.
+# check NAME CONDITION... : one pass/fail line for a condition already evaluated by the caller; returns
+# the condition's result.
 check() {
     local name=$1; shift
     if "$@"; then
         echo -e "${GREEN}✓${NC} $name"
-        ((PASSED++))
-    else
-        echo -e "${RED}✗${NC} $name"
-        ((FAILED++))
+        PASSED=$((PASSED + 1))
+        return 0
     fi
+    echo -e "${RED}✗${NC} $name"
+    FAILED=$((FAILED + 1))
+    return 1
 }
 
 # glance_status METHOD PATH : the HTTP status of an authenticated Glance call.
@@ -243,6 +245,80 @@ test_glance() {
     fi
 }
 
+# identity GET-PATH JQ : a value read from the Identity API with the admin token.
+identity() {
+    curl -s -H "X-Auth-Token: $OS_TOKEN" "http://localhost:35357/v3/$1" | jq -r "$2"
+}
+
+# persona ROLE : a fresh user holding ROLE alone on the default project; sets PERSONA_USER to its id
+# and PERSONA_TOKEN to a token scoped to that project, and adds the user to PERSONA_USERS for
+# deletion. Each setup call is checked; it returns non-zero at the first that fails.
+persona() {
+    local project domain domain_name role code name="quick-$1-$$"
+    project=$(identity "projects?name=default" '.projects[0].id')
+    domain=$(identity "projects/$project" '.project.domain_id')
+    domain_name=$(identity "domains/$domain" '.domain.name')
+    role=$(identity "roles?name=$1" '.roles[0].id')
+    PERSONA_TOKEN=
+    PERSONA_USER=$(curl -s -X POST -H "X-Auth-Token: $OS_TOKEN" -H "Content-Type: application/json" \
+        "http://localhost:35357/v3/users" \
+        -d "{\"user\": {\"name\": \"$name\", \"password\": \"quick-secret\", \"domain_id\": \"$domain\"}}" |
+        jq -r .user.id)
+    check "persona $1: user created" test "${PERSONA_USER:-null}" != null || return 1
+    PERSONA_USERS+=("$PERSONA_USER")
+    code=$(curl -s -o /dev/null -w '%{http_code}' -X PUT -H "X-Auth-Token: $OS_TOKEN" \
+        "http://localhost:35357/v3/projects/$project/users/$PERSONA_USER/roles/$role")
+    check "persona $1: role granted (HTTP $code)" test "$code" = 204 || return 1
+    PERSONA_TOKEN=$(curl -s -i -X POST "http://localhost:35357/v3/auth/tokens" -H "Content-Type: application/json" \
+        -d "{\"auth\": {\"identity\": {\"methods\": [\"password\"], \"password\": {\"user\": {\"name\": \"$name\", \"domain\": {\"name\": \"$domain_name\"}, \"password\": \"quick-secret\"}}}, \"scope\": {\"project\": {\"id\": \"$project\"}}}}" |
+        grep -i "X-Subject-Token:" | awk '{print $2}' | tr -d '\r')
+    check "persona $1: token issued" test -n "$PERSONA_TOKEN"
+}
+
+# Upstream's personas (SPEC-039): a role includes the roles below it, so a member's token lists member
+# and reader; a reader reads Block Storage under both releases, and may create only under previous
+# (Gazpacho also accepts its deprecated owner default).
+test_personas() {
+    echo -e "\nTesting personas..."
+
+    local user
+    PERSONA_USERS=()
+    persona member && test_member_token "$PERSONA_TOKEN"
+    persona reader && test_reader_volumes "$PERSONA_TOKEN"
+    for user in "${PERSONA_USERS[@]}"; do
+        curl -s -o /dev/null -X DELETE -H "X-Auth-Token: $OS_TOKEN" "http://localhost:35357/v3/users/$user"
+    done
+}
+
+# test_member_token TOKEN : a member's token lists member and reader.
+test_member_token() {
+    local roles
+    roles=$(curl -s -H "X-Auth-Token: $OS_TOKEN" -H "X-Subject-Token: $1" http://localhost:35357/v3/auth/tokens |
+        jq -r '[.token.roles[].name] | sort | join(",")')
+    check "A member's token lists member and reader" test "$roles" = "member,reader"
+}
+
+# test_reader_volumes TOKEN : a reader lists volumes, and its volume create answers the release's verdict.
+test_reader_volumes() {
+    local reader=$1 response code message want=403
+    check "A reader lists volumes" test "$(curl -s -o /dev/null -w '%{http_code}' \
+        -H "X-Auth-Token: $reader" http://localhost:8776/v3/volumes)" = 200
+
+    [ "${LIGHTSTACK_API_VERSION:-actual}" = previous ] && want=202
+    response=$(curl -s -w '\n%{http_code}' -X POST -H "X-Auth-Token: $reader" -H "Content-Type: application/json" \
+        http://localhost:8776/v3/volumes -d '{"volume": {"size": 1, "name": "quick-reader-vol"}}')
+    code=$(echo "$response" | tail -1)
+    check "A reader's volume create answers $want" test "$code" = "$want"
+    # Whatever was expected, a created volume is deleted.
+    if [ "$code" = 202 ]; then
+        curl -s -o /dev/null -X DELETE -H "X-Auth-Token: $OS_TOKEN" \
+            "http://localhost:8776/v3/volumes/$(echo "$response" | head -1 | jq -r .volume.id)"
+    elif [ "$want" = 403 ]; then
+        message=$(echo "$response" | head -1 | jq -r .forbidden.message)
+        check "The refusal names volume:create" test "$message" = "Policy doesn't allow volume:create to be performed."
+    fi
+}
+
 # Main
 echo "=========================================="
 echo " Lightstack Quick Integration Test"
@@ -270,6 +346,7 @@ test_nova
 test_neutron
 test_cinder
 test_glance
+test_personas
 check "Glance /v2/info/import lists web-download" sh -c \
     "curl -s -H 'X-Auth-Token: $OS_TOKEN' http://localhost:9292/v2/info/import | jq -e '.\"import-methods\".value | index(\"web-download\")' >/dev/null"
 

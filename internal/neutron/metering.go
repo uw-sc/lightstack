@@ -1,21 +1,23 @@
 package neutron
 
 import (
+	"errors"
 	"net/http"
 	"time"
 
 	"github.com/cobaltcore-dev/lightstack/internal/common"
+	"github.com/cobaltcore-dev/lightstack/internal/database"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	"github.com/rs/zerolog/log"
 )
 
-// ListMeteringLabels handles GET /v2.0/metering/metering-labels: the caller's project's labels and
-// the shared ones, every project's for an administrator, narrowed by project_id/tenant_id (SPEC-033
-// FR-057).
+// ListMeteringLabels handles GET /v2.0/metering/metering-labels: the caller's project's labels, every
+// project's for an administrator, narrowed by project_id/tenant_id (SPEC-033 FR-057). A shared label
+// of another project is not listed: get_metering_label has no shared clause (contracts §5).
 func (svc *Service) ListMeteringLabels(c *gin.Context) {
 	f := &common.SQLFilter{}
-	projectScope(c, f, "project_id", ownedOrShared)
+	projectScope(c, f, "project_id", ruleGetMeteringLabel, ownedBy("project_id"))
 	rows, err := svc.pool.Query(c.Request.Context(), `
 		SELECT id, name, description, project_id, shared, created_at, updated_at
 		FROM metering_labels`+f.Where()+`
@@ -84,7 +86,7 @@ func (svc *Service) CreateMeteringLabel(c *gin.Context) {
 		return
 	}
 	projectID, ok := svc.ownerOf(c, req.MeteringLabel.ProjectID, req.MeteringLabel.TenantID)
-	if !ok {
+	if !ok || !svc.authorize(c, targetOf(projectID)) {
 		return
 	}
 
@@ -120,7 +122,9 @@ func (svc *Service) CreateMeteringLabel(c *gin.Context) {
 	c.JSON(http.StatusCreated, gin.H{"metering_label": label})
 }
 
-// GetMeteringLabel handles GET /v2.0/metering/metering-labels/:id
+// GetMeteringLabel handles GET /v2.0/metering/metering-labels/:id: a label of the caller's project, any
+// project's for an administrator, as upstream's plugin query returns it — a shared label of another
+// project is not found, as it is not listed.
 func (svc *Service) GetMeteringLabel(c *gin.Context) {
 	projectID := c.GetString("project_id")
 	labelID := c.Param("id")
@@ -134,11 +138,19 @@ func (svc *Service) GetMeteringLabel(c *gin.Context) {
 	err := svc.pool.QueryRow(c.Request.Context(), `
 		SELECT id, name, description, project_id, shared, created_at, updated_at
 		FROM metering_labels
-		WHERE id = $1 AND `+scopeOrAdmin(ownedOrShared("$2"), "$3")+`
-	`, labelID, projectID, isAdmin(c)).Scan(&id, &name, &description, &labelProjectID, &shared, &createdAt, &updatedAt)
+		WHERE id::text = $1 AND `+common.OwnerOrAdmin("project_id", "$2", "$3")+`
+	`, labelID, projectID, globalScope(c)).Scan(&id, &name, &description, &labelProjectID, &shared, &createdAt, &updatedAt)
 
-	if err != nil {
+	if errors.Is(err, database.ErrNoRows) {
 		common.SendError(c, common.NewNotFoundError("metering label"))
+		return
+	}
+	if err != nil {
+		log.Error().Err(err).Str("operation", "get_metering_label").Str("label_id", labelID).Msg("database error")
+		common.SendError(c, common.NewInternalServerError("failed to get metering label"))
+		return
+	}
+	if !svc.authorize(c, targetOf(labelProjectID.String())) {
 		return
 	}
 
@@ -159,13 +171,12 @@ func (svc *Service) GetMeteringLabel(c *gin.Context) {
 
 // DeleteMeteringLabel handles DELETE /v2.0/metering/metering-labels/:id
 func (svc *Service) DeleteMeteringLabel(c *gin.Context) {
-	projectID := c.GetString("project_id")
 	labelID := c.Param("id")
 
-	result, err := svc.pool.Exec(c.Request.Context(),
-		"DELETE FROM metering_labels WHERE id = $1 AND "+common.OwnerOrAdmin("project_id", "$2", "$3"),
-		labelID, projectID, isAdmin(c),
-	)
+	if !svc.authorizeResource(c, meteringLabelKind, labelID) {
+		return
+	}
+	result, err := svc.pool.Exec(c.Request.Context(), "DELETE FROM metering_labels WHERE id::text = $1", labelID)
 
 	if err != nil {
 		log.Error().Err(err).Str("operation", "delete_metering_label").Msg("failed to delete metering label")
@@ -181,14 +192,13 @@ func (svc *Service) DeleteMeteringLabel(c *gin.Context) {
 	c.Status(http.StatusNoContent)
 }
 
-// ListMeteringLabelRules handles GET /v2.0/metering/metering-label-rules: the rules of the labels the
-// caller sees, every project's for an administrator, narrowed by project_id/tenant_id on the label's
-// project (SPEC-033 FR-057).
+// ListMeteringLabelRules handles GET /v2.0/metering/metering-label-rules: the rules of the caller's
+// project's labels, every project's for an administrator, narrowed by project_id/tenant_id on the
+// label's project (SPEC-033 FR-057). A shared label of another project lends its rules no reader:
+// get_metering_label_rule has no shared clause, as get_metering_label has none (contracts §5).
 func (svc *Service) ListMeteringLabelRules(c *gin.Context) {
 	f := &common.SQLFilter{}
-	projectScope(c, f, "ml.project_id", func(caller string) string {
-		return "(ml.project_id = " + caller + " OR ml.shared = true)"
-	})
+	projectScope(c, f, "ml.project_id", ruleGetMeteringLabelRule, ownedBy("ml.project_id"))
 	rows, err := svc.pool.Query(c.Request.Context(), `
 		SELECT mlr.id, mlr.metering_label_id, mlr.remote_ip_prefix, mlr.direction, mlr.excluded, mlr.created_at
 		FROM metering_label_rules mlr
@@ -253,11 +263,16 @@ func (svc *Service) CreateMeteringLabelRule(c *gin.Context) {
 		return
 	}
 
+	// create_metering_label_rule on the rule's project, the caller's, before the label is looked up.
+	if !svc.authorize(c, targetOf(projectID)) {
+		return
+	}
+
 	// Verify label belongs to project
 	var labelExists bool
 	err := svc.pool.QueryRow(c.Request.Context(), `
 		SELECT EXISTS(SELECT 1 FROM metering_labels WHERE id = $1 AND `+scopeOrAdmin(ownedOrShared("$2"), "$3")+`)
-	`, req.MeteringLabelRule.MeteringLabelID, projectID, isAdmin(c)).Scan(&labelExists)
+	`, req.MeteringLabelRule.MeteringLabelID, projectID, globalScope(c)).Scan(&labelExists)
 
 	if err != nil || !labelExists {
 		common.SendError(c, common.NewNotFoundError("metering label"))
@@ -299,12 +314,26 @@ func (svc *Service) DeleteMeteringLabelRule(c *gin.Context) {
 	projectID := c.GetString("project_id")
 	ruleID := c.Param("id")
 
-	result, err := svc.pool.Exec(c.Request.Context(), `
-		DELETE FROM metering_label_rules
-		WHERE id = $1 AND metering_label_id IN (
-			SELECT id FROM metering_labels WHERE `+common.OwnerOrAdmin("project_id", "$2", "$3")+`
-		)
-	`, ruleID, projectID, isAdmin(c))
+	// The rule, of a label of the caller's project or any project's for an administrator; its rule binds
+	// to the label's project.
+	var owner string
+	err := svc.pool.QueryRow(c.Request.Context(), `
+		SELECT COALESCE(ml.project_id::text, '') FROM metering_label_rules mlr JOIN metering_labels ml ON ml.id = mlr.metering_label_id
+		 WHERE mlr.id::text = $1 AND `+common.OwnerOrAdmin("ml.project_id", "$2", "$3"), ruleID, projectID, globalScope(c)).Scan(&owner)
+	if errors.Is(err, database.ErrNoRows) {
+		common.SendError(c, common.NewNotFoundError("metering label rule"))
+		return
+	}
+	if err != nil {
+		log.Error().Err(err).Str("operation", "delete_metering_label_rule").Msg("failed to read metering label rule")
+		common.SendError(c, common.NewInternalServerError("failed to delete metering label rule"))
+		return
+	}
+	if !svc.authorize(c, targetOf(owner)) {
+		return
+	}
+
+	result, err := svc.pool.Exec(c.Request.Context(), "DELETE FROM metering_label_rules WHERE id::text = $1", ruleID)
 
 	if err != nil {
 		log.Error().Err(err).Str("operation", "delete_metering_label_rule").Msg("failed to delete metering label rule")

@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	contract "github.com/cobaltcore-dev/lightstack/test/contract"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -144,7 +145,6 @@ func TestNovaDeletedServerHistoryIsMicroversionGated_Contract(t *testing.T) {
 // project's server had existed.
 func TestNovaDeletedServerHistoryHiddenFromOthers_Contract(t *testing.T) {
 	skipIfLightstackNotRunning(t)
-	adminProvider, _ := setupAdminClient(t)
 	token := issueToken(t)
 
 	id := createAndActOn(t, token, "spec025-hist-hidden")
@@ -160,7 +160,7 @@ func TestNovaDeletedServerHistoryHiddenFromOthers_Contract(t *testing.T) {
 
 	// Another project — a member there, not an administrator, who may read any — must get
 	// exactly the answer it gets for a server that never existed, status and body alike.
-	other := memberOfAFreshProject(t, adminProvider)
+	other := contract.CallerClientsOn(t, contract.NewProject(t), "member").Provider.TokenID
 	requireTokenLacksAdmin(t, other)
 	deletedStatus, deletedBody := getActionHistoryRaw(t, other, id, "2.21")
 	neverStatus, neverBody := getActionHistoryRaw(t, other, neverExisted, "2.21")

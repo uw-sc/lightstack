@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/cobaltcore-dev/lightstack/internal/database/dbtest"
@@ -487,12 +488,20 @@ func TestQuotaSetPutRoundTrips(t *testing.T) {
 	}
 }
 
-func TestUpdateQuotaSet_AuthzBeforeBodyBinding(t *testing.T) {
+// TestUpdateQuotaSet_BodyBeforeAuthz: the body is read and checked against upstream's schema before
+// the rule, as upstream's deserializer and @validation.schema run before quota_sets.py update's
+// context.can: a malformed body is 400 for a caller the rule refuses, and a well-formed one meets the
+// rule's 403.
+func TestUpdateQuotaSet_BodyBeforeAuthz(t *testing.T) {
 	r := newNovaTestRouter()
-	code, body := doReq(r, http.MethodPut, "/v2.1/os-quota-sets/"+seededProjectID, "{not json",
-		map[string]string{"X-Test-Project": seededProjectID, "X-Test-User": seededUserID})
+	member := map[string]string{"X-Test-Project": seededProjectID, "X-Test-User": seededUserID, "X-Test-Roles": "member"}
+	code, body := doReq(r, http.MethodPut, "/v2.1/os-quota-sets/"+seededProjectID, "{not json", member)
+	if code != http.StatusBadRequest || !strings.Contains(body, "Malformed request body") {
+		t.Errorf("member PUT with a malformed body: code=%d body=%s; want 400 Malformed request body", code, body)
+	}
+	code, body = doReq(r, http.MethodPut, "/v2.1/os-quota-sets/"+seededProjectID, `{"quota_set": {"cores": 5, "force": "True"}}`, member)
 	if code != http.StatusForbidden {
-		t.Errorf("non-admin PUT with a malformed body: code=%d body=%s; want 403 (authz precedes binding)", code, body)
+		t.Errorf("member PUT with a well-formed body: code=%d body=%s; want the rule's 403", code, body)
 	}
 }
 

@@ -8,10 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gophercloud/gophercloud"
-	"github.com/gophercloud/gophercloud/openstack"
 	"github.com/gophercloud/gophercloud/openstack/compute/v2/servers"
-	"github.com/gophercloud/gophercloud/openstack/identity/v3/projects"
 	"github.com/gophercloud/gophercloud/openstack/networking/v2/extensions/security/groups"
 	"github.com/gophercloud/gophercloud/openstack/networking/v2/ports"
 	"github.com/stretchr/testify/assert"
@@ -127,16 +124,10 @@ func TestNovaAddSecurityGroupByID_Contract(t *testing.T) {
 func TestNovaAddSecurityGroupOfAnotherProject_Contract(t *testing.T) {
 	skipIfLightstackNotRunning(t)
 	token := issueToken(t)
-	identity, err := openstack.NewIdentityV3(contract.SetupOpenStackClient(t), gophercloud.EndpointOpts{})
-	require.NoError(t, err)
-	project, err := projects.Create(identity, projects.CreateOpts{
-		Name: "spec033-sg-owner-" + uuid.NewString()[:8], DomainID: "default",
-	}).Extract()
-	require.NoError(t, err, "creating the group's project")
-	t.Cleanup(func() { _ = projects.Delete(identity, project.ID).ExtractErr() })
+	project := contract.NewProject(t)
 	netClient := contract.SetupNeutronClient(t)
 	name := "contract-sg-foreign-" + uuid.NewString()[:8]
-	sg, err := groups.Create(netClient, groups.CreateOpts{Name: name, ProjectID: project.ID}).Extract()
+	sg, err := groups.Create(netClient, groups.CreateOpts{Name: name, ProjectID: project}).Extract()
 	require.NoError(t, err, "creating the other project's group")
 	t.Cleanup(func() { _ = groups.Delete(netClient, sg.ID).ExtractErr() })
 	server := serverOnNetwork(t, token, "spec033-sg-foreign", "10.244.104.0/24")

@@ -14,13 +14,6 @@ import (
 
 // ListGroups handles GET /v3/groups
 func (svc *Service) ListGroups(c *gin.Context) {
-	// Admin-only: the identity management surface
-	// must not honor a plain member — this is the role/assignment/catalog
-	// authority.
-	if !common.RequireAdmin(c, "keystone:identity-management") {
-		return
-	}
-
 	var f listFilter
 	f.eq(c, "name", "name")
 	f.eqDomain(c, "domain_id", "domain_id")
@@ -64,13 +57,6 @@ func (svc *Service) ListGroups(c *gin.Context) {
 
 // CreateGroup handles POST /v3/groups
 func (svc *Service) CreateGroup(c *gin.Context) {
-	// Admin-only: the identity management surface
-	// must not honor a plain member — this is the role/assignment/catalog
-	// authority.
-	if !common.RequireAdmin(c, "keystone:identity-management") {
-		return
-	}
-
 	var req struct {
 		Group struct {
 			Name        string `json:"name" binding:"required"`
@@ -81,6 +67,10 @@ func (svc *Service) CreateGroup(c *gin.Context) {
 
 	if err := c.ShouldBindJSON(&req); err != nil {
 		common.SendError(c, common.NewBadRequestError("invalid request body"))
+		return
+	}
+
+	if !svc.authorize(c, common.Target{}) {
 		return
 	}
 
@@ -135,13 +125,7 @@ func (svc *Service) CreateGroup(c *gin.Context) {
 func (svc *Service) GetGroup(c *gin.Context) {
 	groupID := c.Param("id")
 
-	// Admin-only: the identity management surface
-	// must not honor a plain member — this is the role/assignment/catalog
-	// authority.
-	if !common.RequireAdmin(c, "keystone:identity-management") {
-		return
-	}
-	// Authorization passed; validate the ids after it so 403 precedes the 404 (#515).
+	// The route's rule has passed; validate the ids after it so 403 precedes the 404 (#515).
 	if denyIfMalformedID(c, "group", groupID) {
 		return
 	}
@@ -179,17 +163,6 @@ func (svc *Service) GetGroup(c *gin.Context) {
 func (svc *Service) UpdateGroup(c *gin.Context) {
 	groupID := c.Param("id")
 
-	// Admin-only: the identity management surface
-	// must not honor a plain member — this is the role/assignment/catalog
-	// authority.
-	if !common.RequireAdmin(c, "keystone:identity-management") {
-		return
-	}
-	// Authorization passed; validate the ids after it so 403 precedes the 404 (#515).
-	if denyIfMalformedID(c, "group", groupID) {
-		return
-	}
-
 	var req struct {
 		Group struct {
 			Name        *string `json:"name"`
@@ -199,6 +172,11 @@ func (svc *Service) UpdateGroup(c *gin.Context) {
 
 	if err := c.ShouldBindJSON(&req); err != nil {
 		common.SendError(c, common.NewBadRequestError("invalid request body"))
+		return
+	}
+
+	// Upstream's order: the body, then the rule, then the group (#515: 403 precedes the 404).
+	if !svc.authorize(c, common.Target{}) || denyIfMalformedID(c, "group", groupID) {
 		return
 	}
 
@@ -253,14 +231,8 @@ func (svc *Service) UpdateGroup(c *gin.Context) {
 func (svc *Service) DeleteGroup(c *gin.Context) {
 	groupID := c.Param("id")
 
-	// Admin-only: the identity management surface
-	// must not honor a plain member — this is the role/assignment/catalog
-	// authority.
-	if !common.RequireAdmin(c, "keystone:identity-management") {
-		return
-	}
-	// Authorization passed; validate the ids after it so 403 precedes the 404 (#515).
-	if denyIfMalformedID(c, "group", groupID) {
+	// Upstream's order: the group is looked up (404), then the rule.
+	if svc.rowExistsOr404(c, groupExistsQuery, "group", groupID) || !svc.authorize(c, common.Target{}) {
 		return
 	}
 
@@ -287,14 +259,8 @@ func (svc *Service) DeleteGroup(c *gin.Context) {
 func (svc *Service) ListGroupUsers(c *gin.Context) {
 	groupID := c.Param("id")
 
-	// Admin-only: the identity management surface
-	// must not honor a plain member — this is the role/assignment/catalog
-	// authority.
-	if !common.RequireAdmin(c, "keystone:identity-management") {
-		return
-	}
-	// Authorization passed; validate the ids after it so 403 precedes the 404 (#515).
-	if denyIfMalformedID(c, "group", groupID) {
+	// The route's rule has passed; then the group's existence (#515).
+	if denyIfMalformedID(c, "group", groupID) || svc.rowExistsOr404(c, groupExistsQuery, "group", groupID) {
 		return
 	}
 
@@ -343,14 +309,9 @@ func (svc *Service) AddUserToGroup(c *gin.Context) {
 	groupID := c.Param("id")
 	userID := c.Param("user_id")
 
-	// Admin-only: the identity management surface
-	// must not honor a plain member — this is the role/assignment/catalog
-	// authority.
-	if !common.RequireAdmin(c, "keystone:identity-management") {
-		return
-	}
-	// Authorization passed; validate the ids after it so 403 precedes the 404 (#515).
-	if denyIfMalformedID(c, "group", groupID) || denyIfMalformedID(c, "user", userID) {
+	// The route's rule has passed; then the group's and the user's existence (#515).
+	if denyIfMalformedID(c, "group", groupID) || denyIfMalformedID(c, "user", userID) ||
+		svc.rowExistsOr404(c, groupExistsQuery, "group", groupID) || svc.rowExistsOr404(c, userExistsQuery, "user", userID) {
 		return
 	}
 
@@ -374,13 +335,7 @@ func (svc *Service) RemoveUserFromGroup(c *gin.Context) {
 	groupID := c.Param("id")
 	userID := c.Param("user_id")
 
-	// Admin-only: the identity management surface
-	// must not honor a plain member — this is the role/assignment/catalog
-	// authority.
-	if !common.RequireAdmin(c, "keystone:identity-management") {
-		return
-	}
-	// Authorization passed; validate the ids after it so 403 precedes the 404 (#515).
+	// The route's rule has passed; validate the ids after it so 403 precedes the 404 (#515).
 	if denyIfMalformedID(c, "group", groupID) || denyIfMalformedID(c, "user", userID) {
 		return
 	}

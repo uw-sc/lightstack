@@ -26,12 +26,28 @@ rgw s3 auth use keystone       = true
 rgw keystone api version       = 3
 rgw keystone url               = https://<lightstack-keystone>:35357
 rgw keystone implicit tenants  = s3
-rgw keystone accepted roles    = admin,member,reader
+rgw keystone accepted roles    = member,admin
+rgw keystone admin user        = <a user holding admin or service>
+rgw keystone admin password    = <its password>
+rgw keystone admin project     = <its project>
+rgw keystone admin domain      = Default
 ```
 
-No `rgw keystone admin token` is required — lightstack's `/v3/s3tokens` **self-validates**
-the signature. RGW must reach Lightstack on `:35357`; if Lightstack uses an internal-CA TLS,
-RGW must trust that CA.
+RGW authenticates itself before it calls `/v3/s3tokens`: as upstream Keystone, Lightstack's
+`/v3/s3tokens` and `/v3/ec2tokens` answer only a caller whose token holds `admin` or `service`
+(`identity:s3tokens_validate` / `identity:ec2tokens_validate`, SPEC-039), then validate the signature.
+`deployments/rgw-keystone-entrypoint.sh` and `deployments/rook/setup-rook-rgw.sh` set these four
+options. RGW must reach Lightstack on `:35357`; if Lightstack uses an internal-CA TLS, RGW must trust
+that CA.
+
+Leave `reader` out of `rgw keystone accepted roles`. On the S3 path RGW grants every user holding an
+accepted role full control of the project's account; `rgw keystone accepted reader roles` is not
+consulted there (Ceph `src/rgw/rgw_auth_keystone.cc`, `EC2Engine::authenticate`, through v21.3.0). With
+`member,admin`, a reader-only user is refused; Lightstack's tokens carry the implied roles, so a
+manager or administrator holds `member` and is admitted. Ceph v22.0.0 adds
+`rgw keystone accepted project reader roles`, which admits a role on its own and caps it to read-only
+when it is the only accepted role the user holds; on such a release add
+`rgw keystone accepted project reader roles = reader` to give readers read access.
 
 ## Tenant usage
 
@@ -59,21 +75,22 @@ openstack ec2 credentials delete <access>  # revocation — subsequent requests 
   `/v3/s3tokens` must recompute the HMAC signature — this mirrors OpenStack
   Keystone's EC2-credential storage. Protect DB access accordingly; secrets are
   never logged.
-- `s3tokens` / `ec2tokens` are **public and fail-closed**: any lookup or signature
-  failure returns `401` (the signature is the credential; no admin token needed).
-  The reason is deliberately masked in the response (matching Keystone, so the
-  endpoint never confirms *why* a request failed) but logged server-side with the
-  client IP and access key, so probing is visible in the Lightstack log.
-- **Unauthenticated exposure.** Because they cannot sit behind the auth middleware,
-  these two endpoints accept unauthenticated POSTs and do one indexed DB lookup plus
-  an HMAC verification per request, and **lightstack has no rate limiting today** (the
-  `rate_limiting` block in `config/lightstack.yaml` is not yet wired to any middleware —
-  ADR-002). Keep the RGW↔Keystone path on a trusted network, or front `:35357` with
-  a proxy/ingress request limit if it is reachable more widely.
-  When rate limiting does land, these endpoints must be limited **per client IP**
-  (the `auth_rate` class), never per project: the request carries no token, so a
-  project-keyed limiter would put all RGW traffic in one shared bucket and let a
-  single noisy client lock out every tenant.
+- `s3tokens` / `ec2tokens` **require the caller's token**, as upstream Keystone: a POST without
+  a valid token answers `401`, one whose token holds neither `admin` nor `service` answers `403`
+  (`identity:s3tokens_validate` / `identity:ec2tokens_validate`), both before any credential
+  lookup or signature work. Only then is the S3 signature checked, fail-closed: an unknown
+  access key answers `404` (RGW falls through to its local auth engine), a bad signature or a
+  disabled user or project `401`. The reason for a `401` is deliberately masked in the response
+  (matching Keystone, so the endpoint never confirms *why* a request failed) but logged
+  server-side with the client IP and access key, so probing is visible in the Lightstack log.
+- **Exposure.** Each authorized request costs one indexed DB lookup plus an HMAC verification,
+  and **lightstack has no rate limiting today** (the `rate_limiting` block in
+  `config/lightstack.yaml` is not yet wired to any middleware — ADR-002). Keep the
+  RGW↔Keystone path on a trusted network, or front `:35357` with a proxy/ingress request
+  limit if it is reachable more widely. When rate limiting does land, these endpoints must
+  be limited **per client IP** (the `auth_rate` class), never per project: every request
+  carries RGW's own token, so a project-keyed limiter would put all tenants' S3 traffic in
+  one shared bucket and let a single noisy client lock out every tenant.
 - `s3_insecure_skip_verify` defaults to `false` and is test-only.
 
 ## Known limitations

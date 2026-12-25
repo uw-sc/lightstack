@@ -406,6 +406,6 @@ func TestCinderDeleteSnapshotMetadataKey_Contract(t *testing.T) {
 	require.NoError(t, err)
 	defer resp.Body.Close()
 
-	// Should return 204 No Content
-	assert.Equal(t, http.StatusNoContent, resp.StatusCode)
+	// Upstream answers 200 with no body (api/v3/snapshot_metadata.py delete).
+	assert.Equal(t, http.StatusOK, resp.StatusCode)
 }

@@ -19,7 +19,7 @@ import (
 // project's for an administrator — narrowed by project_id/tenant_id (SPEC-033 FR-057).
 func (svc *Service) ListSubnetPools(c *gin.Context) {
 	f := &common.SQLFilter{}
-	projectScope(c, f, "project_id", ownedOrShared)
+	projectScope(c, f, "project_id", ruleGetSubnetPool, ownedOrShared)
 	rows, err := svc.pool.Query(c.Request.Context(), `
 		SELECT id, name, prefixes, min_prefixlen, max_prefixlen, default_prefixlen,
 		       shared, is_default, ip_version, COALESCE(description, ''), created_at, updated_at, COALESCE(project_id::text, '')
@@ -117,8 +117,16 @@ func (svc *Service) CreateSubnetPool(c *gin.Context) {
 		}
 	}
 
+	// is_default and shared enter the match rule when true, in that order (§3.2).
+	var attributes []common.Rule
+	if req.SubnetPool.IsDefault != nil && *req.SubnetPool.IsDefault {
+		attributes = append(attributes, ruleCreateSubnetPoolDefault)
+	}
+	if req.SubnetPool.Shared != nil && *req.SubnetPool.Shared {
+		attributes = append(attributes, ruleCreateSubnetPoolShared)
+	}
 	projectID, ok := svc.ownerOf(c, req.SubnetPool.ProjectID, req.SubnetPool.TenantID)
-	if !ok {
+	if !ok || !svc.authorize(c, targetOf(projectID), attributes...) {
 		return
 	}
 	poolID := uuid.New().String()
@@ -212,7 +220,7 @@ func (svc *Service) GetSubnetPool(c *gin.Context) {
 		       shared, is_default, ip_version, description, created_at, updated_at, COALESCE(project_id::text, '')
 		FROM subnet_pools
 		WHERE id = $1 AND `+scopeOrAdmin(ownedOrShared("$2"), "$3")+`
-	`, poolID, projectID, isAdmin(c)).Scan(&id, &name, &prefixes, &minPrefixlen, &maxPrefixlen, &defaultPrefixlen,
+	`, poolID, projectID, globalScope(c)).Scan(&id, &name, &prefixes, &minPrefixlen, &maxPrefixlen, &defaultPrefixlen,
 		&shared, &isDefault, &ipVersion, &description, &createdAt, &updatedAt, &owner)
 
 	if errors.Is(err, database.ErrNoRows) {
@@ -222,6 +230,9 @@ func (svc *Service) GetSubnetPool(c *gin.Context) {
 	if err != nil {
 		log.Error().Err(err).Str("operation", "get_subnet_pool").Msg("failed to get subnet pool")
 		common.SendError(c, common.NewInternalServerError("failed to get subnet pool"))
+		return
+	}
+	if !svc.authorize(c, sharedTarget(shared, owner)) {
 		return
 	}
 
@@ -253,7 +264,6 @@ func (svc *Service) GetSubnetPool(c *gin.Context) {
 // UpdateSubnetPool updates a subnet pool
 func (svc *Service) UpdateSubnetPool(c *gin.Context) {
 	poolID := c.Param("id")
-	projectID := c.GetString("project_id")
 
 	var req struct {
 		SubnetPool struct {
@@ -319,8 +329,11 @@ func (svc *Service) UpdateSubnetPool(c *gin.Context) {
 
 	u.Set("updated_at", time.Now())
 
-	query := "UPDATE subnet_pools SET " + u.Assignments() +
-		" WHERE id = " + u.Arg(poolID) + " AND " + common.OwnerOrAdmin("project_id", u.Arg(projectID), u.Arg(isAdmin(c)))
+	// The pool as the caller reads it; update_subnetpool on its project.
+	if !svc.authorizeResource(c, subnetPoolKind, poolID) {
+		return
+	}
+	query := "UPDATE subnet_pools SET " + u.Assignments() + " WHERE id = " + u.Arg(poolID)
 
 	result, err := svc.pool.Exec(c.Request.Context(), query, u.Args()...)
 	if err != nil {
@@ -341,12 +354,11 @@ func (svc *Service) UpdateSubnetPool(c *gin.Context) {
 // DeleteSubnetPool deletes a subnet pool
 func (svc *Service) DeleteSubnetPool(c *gin.Context) {
 	poolID := c.Param("id")
-	projectID := c.GetString("project_id")
 
-	result, err := svc.pool.Exec(c.Request.Context(), `
-		DELETE FROM subnet_pools
-		WHERE id = $1 AND `+common.OwnerOrAdmin("project_id", "$2", "$3")+`
-	`, poolID, projectID, isAdmin(c))
+	if !svc.authorizeResource(c, subnetPoolKind, poolID) {
+		return
+	}
+	result, err := svc.pool.Exec(c.Request.Context(), "DELETE FROM subnet_pools WHERE id::text = $1", poolID)
 
 	if err != nil {
 		log.Error().Err(err).Str("operation", "delete_subnet_pool").Msg("failed to delete subnet pool")

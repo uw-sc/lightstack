@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"strings"
 	"testing"
 
 	"github.com/cobaltcore-dev/lightstack/internal/database/dbtest"
@@ -88,7 +89,7 @@ func TestCinderLimitsAgreeWithQuotaSet(t *testing.T) {
 	if code != http.StatusOK {
 		t.Fatalf("limits: code=%d body=%s", code, limBody)
 	}
-	code, qsBody := doReq(r, http.MethodGet, "/v3/quota-sets/"+seededProjectID, "", hdr)
+	code, qsBody := doReq(r, http.MethodGet, "/v3/os-quota-sets/"+seededProjectID, "", hdr)
 	if code != http.StatusOK {
 		t.Fatalf("quota-set: code=%d body=%s", code, qsBody)
 	}
@@ -175,7 +176,7 @@ func TestBackupUsageIsCounted(t *testing.T) {
 	// hardcoded. An assertion that only checks the keys are present would pass with every
 	// in_use stuck at 0, which is the defect this whole test exists for.
 	// usage=yes is upstream's true as much as usage=true is (SPEC-033 T197).
-	_, detBody := doReq(r, http.MethodGet, "/v3/quota-sets/"+projectID+"?usage=yes", "", hdr)
+	_, detBody := doReq(r, http.MethodGet, "/v3/os-quota-sets/"+projectID+"?usage=yes", "", hdr)
 	det := cinderQuotaSet(t, detBody)
 	_, limBody = doReq(r, http.MethodGet, "/v3/limits", "", hdr)
 	abs = cinderAbsolute(t, limBody)
@@ -215,7 +216,7 @@ func TestQuotaSetUsageAndDefaults(t *testing.T) {
 	r := newCinderTestRouter()
 	hdr := cinderAuthHdr(seededProjectID, seededUserID)
 
-	code, body := doReq(r, http.MethodGet, "/v3/quota-sets/"+seededProjectID+"?usage=true", "", hdr)
+	code, body := doReq(r, http.MethodGet, "/v3/os-quota-sets/"+seededProjectID+"?usage=true", "", hdr)
 	if code != http.StatusOK {
 		t.Fatalf("usage view: code=%d body=%s; want 200", code, body)
 	}
@@ -233,7 +234,7 @@ func TestQuotaSetUsageAndDefaults(t *testing.T) {
 	// response stays flat ints — clients that never pass `usage` see unchanged behavior
 	// (FR-016). `usage=false` and a junk value are both the documented default.
 	for _, query := range []string{"", "?usage=false", "?usage=nonsense"} {
-		code, body := doReq(r, http.MethodGet, "/v3/quota-sets/"+seededProjectID+query, "", hdr)
+		code, body := doReq(r, http.MethodGet, "/v3/os-quota-sets/"+seededProjectID+query, "", hdr)
 		if code != http.StatusOK {
 			t.Fatalf("GET %s: code=%d body=%s; want 200", query, code, body)
 		}
@@ -242,7 +243,7 @@ func TestQuotaSetUsageAndDefaults(t *testing.T) {
 		}
 	}
 
-	code, body = doReq(r, http.MethodGet, "/v3/quota-sets/"+seededProjectID+"/defaults", "", hdr)
+	code, body = doReq(r, http.MethodGet, "/v3/os-quota-sets/"+seededProjectID+"/defaults", "", hdr)
 	if code != http.StatusOK {
 		t.Fatalf("defaults: code=%d body=%s; want 200", code, body)
 	}
@@ -291,22 +292,22 @@ func TestDeleteQuotaSetResetsToDefaults(t *testing.T) {
 			`DELETE FROM cinder_quotas WHERE project_id = $1 AND resource = 'volumes'`, seededProjectID)
 	})
 
-	code, body := doReq(r, http.MethodPut, "/v3/quota-sets/"+seededProjectID,
+	code, body := doReq(r, http.MethodPut, "/v3/os-quota-sets/"+seededProjectID,
 		`{"quota_set":{"volumes":42}}`, admin)
 	if code != http.StatusOK {
 		t.Fatalf("PUT: code=%d body=%s; want 200", code, body)
 	}
-	_, body = doReq(r, http.MethodGet, "/v3/quota-sets/"+seededProjectID, "", admin)
+	_, body = doReq(r, http.MethodGet, "/v3/os-quota-sets/"+seededProjectID, "", admin)
 	if got := cinderNum(t, cinderQuotaSet(t, body), "volumes"); got != override {
 		t.Fatalf("after PUT, volumes=%v; want %d — the override did not take", got, override)
 	}
 
-	code, body = doReq(r, http.MethodDelete, "/v3/quota-sets/"+seededProjectID, "", admin)
+	code, body = doReq(r, http.MethodDelete, "/v3/os-quota-sets/"+seededProjectID, "", admin)
 	if code != http.StatusNoContent {
 		t.Fatalf("DELETE: code=%d body=%s; want 204", code, body)
 	}
 
-	_, body = doReq(r, http.MethodGet, "/v3/quota-sets/"+seededProjectID, "", admin)
+	_, body = doReq(r, http.MethodGet, "/v3/os-quota-sets/"+seededProjectID, "", admin)
 	if got := cinderNum(t, cinderQuotaSet(t, body), "volumes"); got != 100 {
 		t.Errorf("after DELETE, volumes=%v; want the default 100 — the reset did not happen", got)
 	}
@@ -323,19 +324,19 @@ func TestDeleteQuotaSetResetsToDefaults(t *testing.T) {
 	}
 }
 
-// TestQuotaWritesRequireAdmin — PUT and DELETE had NO authorization at all before the
+// TestQuotaWritesAreAdminOnly — PUT and DELETE had NO authorization at all before the
 // fix, so any authenticated caller could rewrite or reset any project's quota (FR-020).
-func TestQuotaWritesRequireAdmin(t *testing.T) {
+func TestQuotaWritesAreAdminOnly(t *testing.T) {
 	r := newCinderTestRouter()
 	nonAdmin := map[string]string{"X-Test-Project": seededProjectID, "X-Test-User": seededUserID}
 
-	code, body := doReq(r, http.MethodPut, "/v3/quota-sets/"+seededProjectID,
+	code, body := doReq(r, http.MethodPut, "/v3/os-quota-sets/"+seededProjectID,
 		`{"quota_set":{"volumes":1}}`, nonAdmin)
 	if code != http.StatusForbidden {
 		t.Errorf("non-admin PUT quota-set: code=%d body=%s; want 403", code, body)
 	}
 
-	code, body = doReq(r, http.MethodDelete, "/v3/quota-sets/"+seededProjectID, "", nonAdmin)
+	code, body = doReq(r, http.MethodDelete, "/v3/os-quota-sets/"+seededProjectID, "", nonAdmin)
 	if code != http.StatusForbidden {
 		t.Errorf("non-admin DELETE quota-set: code=%d body=%s; want 403", code, body)
 	}
@@ -349,7 +350,7 @@ func TestCinderQuotaReadsAreProjectScoped(t *testing.T) {
 
 	// Upstream's volume_extension:quotas:show (SYSTEM_READER_OR_PROJECT_READER) guards
 	// both show and defaults, so a non-admin naming another project gets a 403 on each.
-	for _, path := range []string{"/v3/quota-sets/" + otherProject, "/v3/quota-sets/" + otherProject + "/defaults"} {
+	for _, path := range []string{"/v3/os-quota-sets/" + otherProject, "/v3/os-quota-sets/" + otherProject + "/defaults"} {
 		code, body := doReq(r, http.MethodGet, path, "",
 			map[string]string{"X-Test-Project": seededProjectID, "X-Test-User": seededUserID})
 		if code != http.StatusForbidden {
@@ -361,9 +362,9 @@ func TestCinderQuotaReadsAreProjectScoped(t *testing.T) {
 // TestRouteRegistration_NoWildcardConflict guards route registration in
 // internal/cinder/volumes.go: every flat /v3/<static> route must be registered at
 // all — order does not matter (see the note in volumes.go).
-// This feature adds three such routes (/v3/extensions and the two quota-set
-// variants), so the failure mode is worth catching in a test rather than in a
-// runbook pass (SPEC-020 T052).
+// SPEC-020 added such routes (/v3/extensions and the quota-set defaults), so the
+// failure mode is worth catching in a test rather than in a runbook pass (SPEC-020
+// T052). The quota-sets alias is gone since SPEC-039 (removed_routes_test.go).
 func TestRouteRegistration_NoWildcardConflict(t *testing.T) {
 	r := newCinderTestRouter()
 
@@ -374,9 +375,7 @@ func TestRouteRegistration_NoWildcardConflict(t *testing.T) {
 	}
 	for _, want := range []string{
 		"GET /v3/extensions",
-		"GET /v3/quota-sets/:id/defaults",
 		"GET /v3/:project_id/extensions",
-		"GET /v3/:project_id/quota-sets/:id/defaults",
 		// B1: the groups sub-resource cinderclient actually calls, at both the flat
 		// and the project-scoped path.
 		"GET /v3/groups/detail",
@@ -403,6 +402,8 @@ func TestRouteRegistration_NoWildcardConflict(t *testing.T) {
 		"GET /v3/:project_id/snapshots/detail",
 		"GET /v3/:project_id/types/default",
 		"GET /v3/:project_id/os-volume-transfer/detail",
+		// SPEC-039: upstream's project-scoped volume update, the only update left once PATCH went.
+		"PUT /v3/:project_id/volumes/:id",
 	} {
 		if !registered[want] {
 			t.Errorf("route %q is not registered", want)
@@ -423,9 +424,7 @@ func TestRouteRegistration_NoWildcardConflict(t *testing.T) {
 	// has no such sub-resource and shows usage via `?usage=true` on the show route.
 	// Registering it was speculative surface no client requests (FR-002, FR-014).
 	for _, unwanted := range []string{
-		"GET /v3/quota-sets/:id/detail",
 		"GET /v3/os-quota-sets/:id/detail",
-		"GET /v3/:project_id/quota-sets/:id/detail",
 		"GET /v3/:project_id/os-quota-sets/:id/detail",
 	} {
 		if registered[unwanted] {
@@ -451,9 +450,9 @@ func TestQuotaTargetMustExist(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			for _, path := range []string{
-				"/v3/quota-sets/" + tc.ref,
-				"/v3/quota-sets/" + tc.ref + "?usage=true",
-				"/v3/quota-sets/" + tc.ref + "/defaults",
+				"/v3/os-quota-sets/" + tc.ref,
+				"/v3/os-quota-sets/" + tc.ref + "?usage=true",
+				"/v3/os-quota-sets/" + tc.ref + "/defaults",
 			} {
 				code, body := doReq(r, http.MethodGet, path, "", admin)
 				if code != http.StatusNotFound {
@@ -462,14 +461,14 @@ func TestQuotaTargetMustExist(t *testing.T) {
 				}
 			}
 
-			code, body := doReq(r, http.MethodPut, "/v3/quota-sets/"+tc.ref,
+			code, body := doReq(r, http.MethodPut, "/v3/os-quota-sets/"+tc.ref,
 				`{"quota_set":{"volumes":5}}`, admin)
 			if code != http.StatusNotFound {
 				t.Errorf("PUT quota-set %s: code=%d body=%s; want 404 (never store quota rows "+
 					"against a nonexistent project)", tc.ref, code, body)
 			}
 
-			code, body = doReq(r, http.MethodDelete, "/v3/quota-sets/"+tc.ref, "", admin)
+			code, body = doReq(r, http.MethodDelete, "/v3/os-quota-sets/"+tc.ref, "", admin)
 			if code != http.StatusNotFound {
 				t.Errorf("DELETE quota-set %s: code=%d body=%s; want 404", tc.ref, code, body)
 			}
@@ -478,15 +477,15 @@ func TestQuotaTargetMustExist(t *testing.T) {
 }
 
 // TestQuotaTargetByName keeps the non-upstream name extension working: the contract
-// suite addresses quota-sets as the literal "default".
+// suite addresses os-quota-sets as the literal "default".
 func TestQuotaTargetByName(t *testing.T) {
 	requireDB(t)
 	r := newCinderTestRouter()
 	admin := cinderAuthHdr(seededProjectID, seededUserID)
 
-	code, body := doReq(r, http.MethodGet, "/v3/quota-sets/default", "", admin)
+	code, body := doReq(r, http.MethodGet, "/v3/os-quota-sets/default", "", admin)
 	if code != http.StatusOK {
-		t.Fatalf("GET quota-sets/default: code=%d body=%s; want 200", code, body)
+		t.Fatalf("GET os-quota-sets/default: code=%d body=%s; want 200", code, body)
 	}
 	if id, _ := cinderQuotaSet(t, body)["id"].(string); id != seededProjectID {
 		t.Errorf("quota_set.id=%q; want the resolved project id %q", id, seededProjectID)
@@ -526,46 +525,50 @@ func TestQuotaWriteTargetMatchesRead(t *testing.T) {
 	r := newCinderTestRouter()
 	admin := cinderAuthHdr(caller, seededUserID)
 
-	code, body := doReq(r, http.MethodPut, "/v3/quota-sets/default", `{"quota_set":{"volumes":7}}`, admin)
+	code, body := doReq(r, http.MethodPut, "/v3/os-quota-sets/default", `{"quota_set":{"volumes":7}}`, admin)
 	if code != http.StatusOK {
-		t.Fatalf("PUT quota-sets/default: code=%d body=%s; want 200", code, body)
+		t.Fatalf("PUT os-quota-sets/default: code=%d body=%s; want 200", code, body)
 	}
 	put := cinderQuotaSet(t, body)
-	_, body = doReq(r, http.MethodGet, "/v3/quota-sets/default", "", admin)
+	_, body = doReq(r, http.MethodGet, "/v3/os-quota-sets/default", "", admin)
 	get := cinderQuotaSet(t, body)
 	if put["id"] != caller || get["id"] != caller || cinderNum(t, get, "volumes") != 7 {
 		t.Errorf("PUT answered id=%v, GET answered id=%v volumes=%v; want both on the caller's project %s with volumes 7",
 			put["id"], get["id"], get["volumes"], caller)
 	}
 
-	if code, body = doReq(r, http.MethodDelete, "/v3/quota-sets/default", "", admin); code != http.StatusNoContent {
-		t.Fatalf("DELETE quota-sets/default: code=%d body=%s; want 204", code, body)
+	if code, body = doReq(r, http.MethodDelete, "/v3/os-quota-sets/default", "", admin); code != http.StatusNoContent {
+		t.Fatalf("DELETE os-quota-sets/default: code=%d body=%s; want 204", code, body)
 	}
 	var snapshots int
 	if err := testPool.QueryRow(ctx,
 		`SELECT "limit" FROM cinder_quotas WHERE project_id = $1 AND resource = 'snapshots'`,
 		seededProjectID).Scan(&snapshots); err != nil {
-		t.Errorf("DELETE quota-sets/default by a caller scoped elsewhere reset the project named `default`: %v", err)
+		t.Errorf("DELETE os-quota-sets/default by a caller scoped elsewhere reset the project named `default`: %v", err)
 	}
 }
 
 // TestLimitsRejectUnscopedToken: an unscoped token carries no project. GetLimits handed
-// its empty id to the uuid-typed cinder_quotas query — a 500 on both limits routes —
-// while the quota routes answered the same token 404 through QuotaTargetProject. All
-// now answer alike. Raised on PR #79.
+// its empty id to the uuid-typed cinder_quotas query — a 500 on both limits routes — so
+// both answer 404 (raised on PR #79). A quota show for a named project is refused by
+// volume_extension:quotas:show: a caller with no project is no reader of it (SPEC-039).
 func TestLimitsRejectUnscopedToken(t *testing.T) {
 	requireDB(t)
 	r := newCinderTestRouter()
-	unscoped := map[string]string{"X-Test-User": seededUserID} // no project, no roles
+	unscoped := map[string]string{"X-Test-User": seededUserID} // no project
 
 	for _, path := range []string{
 		"/v3/limits",
 		"/v3/" + seededProjectID + "/limits",
-		"/v3/quota-sets/" + seededProjectID,
 	} {
 		if code, body := doReq(r, http.MethodGet, path, "", unscoped); code != http.StatusNotFound {
 			t.Errorf("GET %s with an unscoped token: code=%d body=%s; want 404", path, code, body)
 		}
+	}
+	path := "/v3/os-quota-sets/" + seededProjectID
+	if code, body := doReq(r, http.MethodGet, path, "", unscoped); code != http.StatusForbidden ||
+		!strings.Contains(body, "Policy doesn't allow volume_extension:quotas:show to be performed.") {
+		t.Errorf("GET %s with an unscoped token: code=%d body=%s; want 403 naming volume_extension:quotas:show", path, code, body)
 	}
 }
 
@@ -581,7 +584,7 @@ func TestUpdateQuotaSet_PersistsUnderResolvedID(t *testing.T) {
 			"DELETE FROM cinder_quotas WHERE project_id = $1", seededProjectID)
 	})
 
-	code, body := doReq(r, http.MethodPut, "/v3/quota-sets/"+seededProjectID,
+	code, body := doReq(r, http.MethodPut, "/v3/os-quota-sets/"+seededProjectID,
 		`{"quota_set":{"volumes":42}}`, admin)
 	if code != http.StatusOK {
 		t.Fatalf("PUT: code=%d body=%s; want 200", code, body)

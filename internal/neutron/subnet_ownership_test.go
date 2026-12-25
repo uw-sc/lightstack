@@ -295,11 +295,15 @@ func TestCreateSubnetRefusalIsAudited(t *testing.T) {
 				}
 				var rec struct {
 					Level         string `json:"level"`
+					Message       string `json:"message"`
 					CallerProject string `json:"caller_project"`
 					NetworkID     string `json:"network_id"`
 					NetworkOwner  string `json:"network_owner"`
 				}
-				if err := json.Unmarshal([]byte(line), &rec); err != nil || rec.Level != "warn" {
+				// The audit record; the policy's own refusal record ("refused by policy", SPEC-039)
+				// is written beside it for the shared network, whose refusal is create_subnet's.
+				if err := json.Unmarshal([]byte(line), &rec); err != nil || rec.Level != "warn" ||
+					rec.Message != "refused cross-tenant subnet write" {
 					continue
 				}
 				warns++
@@ -617,8 +621,9 @@ func TestSharedNetworkGrantsReadNotDelete(t *testing.T) {
 	if code, resp := doReq(r, http.MethodGet, "/v2.0/subnets/"+subnetID, hdr(tenantB, "member")); code != http.StatusOK {
 		t.Fatalf("read on a shared network: code=%d body=%s; want 200", code, resp)
 	}
-	if code, resp := doJSONReq(r, http.MethodDelete, "/v2.0/subnets/"+subnetID, "", hdr(tenantB, "member")); code != http.StatusNotFound {
-		t.Fatalf("delete on a shared network: code=%d body=%s; want 404 — sharing grants read, not delete", code, resp)
+	// Readable, so refused 403 rather than hidden, as upstream's policy hook answers (SPEC-039 §1.3).
+	if code, resp := doJSONReq(r, http.MethodDelete, "/v2.0/subnets/"+subnetID, "", hdr(tenantB, "member")); code != http.StatusForbidden {
+		t.Fatalf("delete on a shared network: code=%d body=%s; want 403 — sharing grants read, not delete", code, resp)
 	}
 	if n := subnetCountOn(t, sharedNet); n != 1 {
 		t.Fatalf("a shared-network delete succeeded: %d subnet(s) left", n)

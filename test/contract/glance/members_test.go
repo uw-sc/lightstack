@@ -54,6 +54,13 @@ func skipIfLightstackNotRunning(t *testing.T) {
 	}
 }
 
+// sharedVisibility is the visibility an image needs for members: upstream refuses members on any other
+// ("Only shared images have members.", glance/api/v2/image_members.py _check_visibility_and_ownership).
+func sharedVisibility() *images.ImageVisibility {
+	v := images.ImageVisibilityShared
+	return &v
+}
+
 // TestGlanceImageMemberCreate_Contract tests POST /v2/images/{image_id}/members
 func TestGlanceImageMemberCreate_Contract(t *testing.T) {
 	skipIfLightstackNotRunning(t)
@@ -66,7 +73,7 @@ func TestGlanceImageMemberCreate_Contract(t *testing.T) {
 		Name:            imageName,
 		ContainerFormat: "bare",
 		DiskFormat:      "qcow2",
-		Visibility:      func() *images.ImageVisibility { v := images.ImageVisibilityPrivate; return &v }(), // Must be private for sharing
+		Visibility:      sharedVisibility(),
 	}
 
 	image, err := images.Create(client, createOpts).Extract()
@@ -98,7 +105,7 @@ func TestGlanceImageMemberList_Contract(t *testing.T) {
 		Name:            imageName,
 		ContainerFormat: "bare",
 		DiskFormat:      "qcow2",
-		Visibility:      func() *images.ImageVisibility { v := images.ImageVisibilityPrivate; return &v }(),
+		Visibility:      sharedVisibility(),
 	}).Extract()
 	require.NoError(t, err, "Setup: CreateImage should succeed")
 	defer images.Delete(client, image.ID)
@@ -131,7 +138,7 @@ func TestGlanceImageMemberGet_Contract(t *testing.T) {
 		Name:            imageName,
 		ContainerFormat: "bare",
 		DiskFormat:      "qcow2",
-		Visibility:      func() *images.ImageVisibility { v := images.ImageVisibilityPrivate; return &v }(),
+		Visibility:      sharedVisibility(),
 	}).Extract()
 	require.NoError(t, err, "Setup: CreateImage should succeed")
 	defer images.Delete(client, image.ID)
@@ -162,7 +169,7 @@ func TestGlanceImageMemberUpdate_Contract(t *testing.T) {
 		Name:            imageName,
 		ContainerFormat: "bare",
 		DiskFormat:      "qcow2",
-		Visibility:      func() *images.ImageVisibility { v := images.ImageVisibilityPrivate; return &v }(),
+		Visibility:      sharedVisibility(),
 	}).Extract()
 	require.NoError(t, err, "Setup: CreateImage should succeed")
 	defer images.Delete(client, image.ID)
@@ -197,7 +204,7 @@ func TestGlanceImageMemberDelete_Contract(t *testing.T) {
 		Name:            imageName,
 		ContainerFormat: "bare",
 		DiskFormat:      "qcow2",
-		Visibility:      func() *images.ImageVisibility { v := images.ImageVisibilityPrivate; return &v }(),
+		Visibility:      sharedVisibility(),
 	}).Extract()
 	require.NoError(t, err, "Setup: CreateImage should succeed")
 	defer images.Delete(client, image.ID)

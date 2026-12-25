@@ -66,7 +66,7 @@ func (svc *Service) ListPortForwardings(c *gin.Context) {
 	var exists bool
 	err := svc.pool.QueryRow(c.Request.Context(),
 		"SELECT EXISTS(SELECT 1 FROM floating_ips WHERE id = $1 AND "+common.OwnerOrAdmin("project_id", "$2", "$3")+")",
-		floatingIPID, projectID, isAdmin(c),
+		floatingIPID, projectID, globalScope(c),
 	).Scan(&exists)
 
 	if err != nil || !exists {
@@ -77,7 +77,7 @@ func (svc *Service) ListPortForwardings(c *gin.Context) {
 	// List port forwardings
 	f := &common.SQLFilter{}
 	f.Eq("floatingip_id", floatingIPID)
-	projectScope(c, f, "project_id", ownedBy("project_id"))
+	projectScope(c, f, "project_id", ruleGetPortForwarding, ownedBy("project_id"))
 	rows, err := svc.pool.Query(c.Request.Context(), `
 		SELECT id, project_id, floatingip_id, internal_port_id, internal_ip_address,
 		       external_port, internal_port, protocol, status, description,
@@ -172,6 +172,10 @@ func (svc *Service) CreatePortForwarding(c *gin.Context) {
 		// (research R20; SPEC-033 T192).
 		fip, err := readForwardingFloatingIP(ctx, tx, floatingIPID, scopeOf(c), false)
 		if err != nil {
+			return err
+		}
+		// create_floatingip_port_forwarding binds to the floating IP's project (ext_parent_owner).
+		if err := svc.authorized(c, targetOf(fip.owner)); err != nil {
 			return err
 		}
 		port, err := checkInternalPort(ctx, tx, fip, pf.InternalPortID, pf.InternalIPAddress)
@@ -277,7 +281,7 @@ func readForwardingFloatingIP(ctx context.Context, tx database.Tx, floatingIPID 
 		query += " FOR UPDATE"
 	}
 	var f forwardingFloatingIP
-	err := tx.QueryRow(ctx, query, floatingIPID, caller.project, caller.admin).Scan(&f.id, &f.owner, &f.network, &f.address, &f.port, &f.router)
+	err := tx.QueryRow(ctx, query, floatingIPID, caller.project, caller.global).Scan(&f.id, &f.owner, &f.network, &f.address, &f.port, &f.router)
 	if errors.Is(err, database.ErrNoRows) {
 		return f, common.NewNotFoundError("floating IP")
 	}
@@ -416,15 +420,16 @@ func (svc *Service) GetPortForwarding(c *gin.Context) {
 	projectID := c.GetString("project_id")
 
 	var pf PortForwarding
+	var parent string
 	err := svc.pool.QueryRow(c.Request.Context(), `
-		SELECT id, project_id, floatingip_id, internal_port_id, internal_ip_address,
-		       external_port, internal_port, protocol, status, description,
-		       created_at, updated_at
-		FROM port_forwardings
-		WHERE id = $1 AND floatingip_id = $2 AND `+common.OwnerOrAdmin("project_id", "$3", "$4")+`
-	`, pfID, floatingIPID, projectID, isAdmin(c)).Scan(&pf.ID, &pf.ProjectID, &pf.FloatingIPID,
+		SELECT pf.id, pf.project_id, pf.floatingip_id, pf.internal_port_id, pf.internal_ip_address,
+		       pf.external_port, pf.internal_port, pf.protocol, pf.status, pf.description,
+		       pf.created_at, pf.updated_at, COALESCE(fi.project_id::text, '')
+		FROM port_forwardings pf JOIN floating_ips fi ON fi.id = pf.floatingip_id
+		WHERE pf.id::text = $1 AND pf.floatingip_id::text = $2 AND `+common.OwnerOrAdmin("pf.project_id", "$3", "$4")+`
+	`, pfID, floatingIPID, projectID, globalScope(c)).Scan(&pf.ID, &pf.ProjectID, &pf.FloatingIPID,
 		&pf.InternalPortID, &pf.InternalIPAddress, &pf.ExternalPort, &pf.InternalPort,
-		&pf.Protocol, &pf.Status, &pf.Description, &pf.CreatedAt, &pf.UpdatedAt)
+		&pf.Protocol, &pf.Status, &pf.Description, &pf.CreatedAt, &pf.UpdatedAt, &parent)
 
 	if errors.Is(err, database.ErrNoRows) {
 		common.SendError(c, common.NewNotFoundError("port forwarding"))
@@ -433,6 +438,9 @@ func (svc *Service) GetPortForwarding(c *gin.Context) {
 	if err != nil {
 		log.Error().Err(err).Str("operation", "get_port_forwarding").Msg("failed to get port forwarding")
 		common.SendError(c, common.NewInternalServerError("failed to get port forwarding"))
+		return
+	}
+	if !svc.authorize(c, targetOf(parent)) { // the floating IP's project (ext_parent_owner)
 		return
 	}
 
@@ -496,6 +504,9 @@ func (svc *Service) UpdatePortForwarding(c *gin.Context) {
 		}
 		if err != nil {
 			return fmt.Errorf("lock port forwarding %s: %w", pfID, err)
+		}
+		if err := svc.authorized(c, targetOf(fip.owner)); err != nil { // the floating IP's project
+			return err
 		}
 		written = old
 		u := &common.SQLUpdate{}
@@ -565,16 +576,20 @@ func (svc *Service) DeletePortForwarding(c *gin.Context) {
 	ctx := c.Request.Context()
 
 	var router sql.NullString
+	var parent string
 	err := svc.pool.QueryRow(ctx, `
-		SELECT fi.router_id::text FROM port_forwardings pf JOIN floating_ips fi ON pf.floatingip_id = fi.id
+		SELECT fi.router_id::text, COALESCE(fi.project_id::text, '') FROM port_forwardings pf JOIN floating_ips fi ON pf.floatingip_id = fi.id
 		 WHERE pf.id::text = $1 AND pf.floatingip_id::text = $2 AND `+common.OwnerOrAdmin("pf.project_id", "$3", "$4"),
-		pfID, floatingIPID, projectID, isAdmin(c)).Scan(&router)
+		pfID, floatingIPID, projectID, globalScope(c)).Scan(&router, &parent)
 	if errors.Is(err, database.ErrNoRows) {
 		common.SendError(c, common.NewNotFoundError("port forwarding"))
 		return
 	}
 	if err != nil {
 		sendChangeError(c, err, "delete", "port forwarding")
+		return
+	}
+	if !svc.authorize(c, targetOf(parent)) { // the floating IP's project (ext_parent_owner)
 		return
 	}
 

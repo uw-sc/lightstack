@@ -58,8 +58,8 @@ func TestVolumeIDMatchWinsOverName(t *testing.T) {
 		if got := shownID(admin, target); got != target {
 			t.Errorf("show %s as administrator: got volume %s; want the volume with that id", target, got)
 		}
-		if code, body := doReq(r, http.MethodDelete, "/v3/volumes/"+target, "", admin); code != http.StatusNoContent {
-			t.Fatalf("delete %s as administrator: code=%d body=%s; want 204", target, code, body)
+		if code, body := doReq(r, http.MethodDelete, "/v3/volumes/"+target, "", admin); code != http.StatusAccepted {
+			t.Fatalf("delete %s as administrator: code=%d body=%s; want 202", target, code, body)
 		}
 		if remaining(target) != 0 || remaining(holder) != 1 {
 			t.Errorf("after deleting %s: target rows=%d holder rows=%d; want the target gone and the volume named after it kept",
@@ -80,8 +80,8 @@ func TestVolumeIDMatchWinsOverName(t *testing.T) {
 		if got := shownID(member, target); got != target {
 			t.Errorf("show %s as member: got volume %s; want the volume with that id", target, got)
 		}
-		if code, body := doReq(r, http.MethodDelete, "/v3/volumes/"+target, "", member); code != http.StatusNoContent {
-			t.Fatalf("delete %s as member: code=%d body=%s; want 204", target, code, body)
+		if code, body := doReq(r, http.MethodDelete, "/v3/volumes/"+target, "", member); code != http.StatusAccepted {
+			t.Fatalf("delete %s as member: code=%d body=%s; want 202", target, code, body)
 		}
 		if remaining(target) != 0 || remaining(holder) != 1 {
 			t.Errorf("after deleting %s: target rows=%d holder rows=%d; want the target gone and the volume named after it kept",
@@ -100,8 +100,8 @@ func TestVolumeIDMatchWinsOverName(t *testing.T) {
 		if got := shownID(member, "by-name"); got != id {
 			t.Errorf("show by name: got volume %s; want %s", got, id)
 		}
-		if code, body := doReq(r, http.MethodDelete, "/v3/volumes/by-name", "", member); code != http.StatusNoContent || remaining(id) != 0 {
-			t.Errorf("delete by name: code=%d body=%s rows=%d; want 204 and the volume gone", code, body, remaining(id))
+		if code, body := doReq(r, http.MethodDelete, "/v3/volumes/by-name", "", member); code != http.StatusAccepted || remaining(id) != 0 {
+			t.Errorf("delete by name: code=%d body=%s rows=%d; want 202 and the volume gone", code, body, remaining(id))
 		}
 	})
 }

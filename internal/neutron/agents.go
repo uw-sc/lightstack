@@ -9,8 +9,13 @@ import (
 	"github.com/rs/zerolog/log"
 )
 
-// ListAgents returns all network agents
+// ListAgents returns all network agents to an administrator, and none to anyone else: get_agent is
+// administrator-only, a filter, never a refusal (§1.3).
 func (svc *Service) ListAgents(c *gin.Context) {
+	if !mayRead(c, ruleGetAgent) {
+		c.JSON(http.StatusOK, gin.H{"agents": []map[string]any{}})
+		return
+	}
 	rows, err := svc.pool.Query(c.Request.Context(), `
 		SELECT id, agent_type, "binary", host, description, admin_state_up, alive, started_at, created_at, configurations
 		FROM neutron_agents
@@ -83,6 +88,9 @@ func (svc *Service) GetAgent(c *gin.Context) {
 		common.SendError(c, common.NewNotFoundError("agent"))
 		return
 	}
+	if !svc.authorize(c, common.Target{}) { // an agent belongs to no project
+		return
+	}
 
 	agent := map[string]any{
 		"id":             id,
@@ -130,7 +138,7 @@ func (svc *Service) ListDHCPAgentsOnNetwork(c *gin.Context) {
 			SELECT 1 FROM networks
 			WHERE (id::text = $1 AND `+scopeOrAdmin(networkReadScope("$2"), "$3")+`)
 			   OR (name = $1 AND `+networkReadScope("$2")+`)
-		)`, networkID, projectID, isAdmin(c)).Scan(&exists)
+		)`, networkID, projectID, globalScope(c)).Scan(&exists)
 	if err != nil {
 		log.Error().Err(err).Str("operation", "list_dhcp_agents_on_network").Str("network_id", networkID).Msg("database error")
 		common.SendError(c, common.NewInternalServerError("failed to list agents"))
@@ -158,7 +166,7 @@ func (svc *Service) ListL3AgentsOnRouter(c *gin.Context) {
 	var exists bool
 	err := svc.pool.QueryRow(c.Request.Context(),
 		"SELECT EXISTS(SELECT 1 FROM routers WHERE id::text = $1 AND "+common.OwnerOrAdmin("project_id", "$2", "$3")+")",
-		routerID, c.GetString("project_id"), isAdmin(c)).Scan(&exists)
+		routerID, c.GetString("project_id"), globalScope(c)).Scan(&exists)
 	if err != nil {
 		log.Error().Err(err).Str("operation", "list_l3_agents_on_router").Str("router_id", routerID).Msg("database error")
 		common.SendError(c, common.NewInternalServerError("failed to list agents"))
@@ -242,7 +250,7 @@ func (svc *Service) AddL3AgentToRouter(c *gin.Context) {
 	var routerExists bool
 	err := svc.pool.QueryRow(c.Request.Context(),
 		"SELECT EXISTS(SELECT 1 FROM routers WHERE id::text = $1 AND "+common.OwnerOrAdmin("project_id", "$2", "$3")+")",
-		routerID, c.GetString("project_id"), isAdmin(c)).Scan(&routerExists)
+		routerID, c.GetString("project_id"), globalScope(c)).Scan(&routerExists)
 	if err != nil {
 		log.Error().Err(err).Str("operation", "add_l3_agent_to_router").Str("router_id", routerID).Msg("database error")
 		common.SendError(c, common.NewInternalServerError("failed to add agent to router"))

@@ -25,7 +25,7 @@ func checkInterfaceSubnet(ctx context.Context, tx database.Tx, a interfaceAdd, s
 	if s.gateway == "" {
 		return netip.Addr{}, noGateway
 	}
-	if !a.admin && s.project != a.caller {
+	if !a.caller.admin && s.project != a.caller.project {
 		return netip.Addr{}, badRequest("router", fmt.Sprintf(
 			"Cannot add interface to router because subnet %s is not owned by project making the request", s.id))
 	}

@@ -97,7 +97,7 @@ func (svc *Service) ListRouters(c *gin.Context) {
 	}
 
 	f := &common.SQLFilter{}
-	projectScope(c, f, "project_id", ownedBy("project_id"))
+	projectScope(c, f, "project_id", ruleGetRouter, ownedBy("project_id"))
 
 	// Marker paging over a TOTAL order. created_at alone is not unique, so the order was undefined
 	// among ties AND `created_at < $n` excluded every row sharing the marker's timestamp rather than
@@ -110,7 +110,7 @@ func (svc *Service) ListRouters(c *gin.Context) {
 		var markerID string
 		err := svc.pool.QueryRow(c.Request.Context(),
 			"SELECT created_at, id FROM routers WHERE id = $1 AND "+common.OwnerOrAdmin("project_id", "$2", "$3"),
-			marker, projectID, isAdmin(c),
+			marker, projectID, globalScope(c),
 		).Scan(&markerCreatedAt, &markerID)
 		if err == nil {
 			f.Cond(fmt.Sprintf("(created_at, id) < (%s, %s)", f.Arg(markerCreatedAt), f.Arg(markerID)))
@@ -169,7 +169,7 @@ func (svc *Service) ListRouters(c *gin.Context) {
 		if p, ok := ports[r.ID]; ok {
 			port = &p
 		}
-		routers = append(routers, renderRouter(r, port))
+		routers = append(routers, renderRouter(c, r, port))
 	}
 
 	c.JSON(http.StatusOK, gin.H{"routers": routers})
@@ -189,28 +189,35 @@ func parseStoredGateway(routerID string, raw sql.NullString) map[string]any {
 	return stored
 }
 
-// renderRouter is a router as upstream reports it, its gateway's addresses read from its port.
-func renderRouter(r Router, port *gatewayPort) gin.H {
-	gateway := renderGatewayInfo(r.ExternalGatewayInfo, port)
-	return gin.H{
+// renderRouter is a router as upstream reports it to the caller, its gateway's addresses read from its
+// port; distributed and ha are the administrator's to read (§3.1).
+func renderRouter(c *gin.Context, r Router, port *gatewayPort) gin.H {
+	view := gin.H{
 		"id":                    r.ID,
 		"name":                  r.Name,
 		"tenant_id":             r.ProjectID,
 		"project_id":            r.ProjectID,
 		"admin_state_up":        r.AdminStateUp,
 		"status":                r.Status,
-		"external_gateway_info": gateway,
-		"distributed":           r.Distributed,
-		"ha":                    r.HA,
+		"external_gateway_info": renderGatewayInfo(r.ExternalGatewayInfo, port),
 		"created_at":            r.CreatedAt.Format(time.RFC3339),
 		"updated_at":            r.UpdatedAt.Format(time.RFC3339),
 	}
+	if shows(c, ruleGetRouterDistributed) {
+		view["distributed"] = r.Distributed
+	}
+	if shows(c, ruleGetRouterHA) {
+		view["ha"] = r.HA
+	}
+	return view
 }
 
 // readRouterView reads a router by id or name, with its gateway port, for a response: by id a router
-// of projectID, or of any project for an administrator (SPEC-033 FR-057); by name one of projectID. An
-// id match wins, so a router named after another's id cannot stand in for it.
-func (svc *Service) readRouterView(ctx context.Context, routerID, projectID string, admin bool) (gin.H, error) {
+// of projectID, or of any project for a caller whose lookups reach every project (global, globalScope;
+// SPEC-033 FR-057); by name one of projectID. An id match wins, so a router named after another's id
+// cannot stand in for it.
+func (svc *Service) readRouterView(c *gin.Context, routerID, projectID string, global bool) (gin.H, error) {
+	ctx := c.Request.Context()
 	var r Router
 	var gatewayInfo sql.NullString
 	// id::text comparison resolves by UUID or name without crashing on a non-UUID identifier — the CLI
@@ -222,7 +229,7 @@ func (svc *Service) readRouterView(ctx context.Context, routerID, projectID stri
 		WHERE ((id::text = $1 AND `+common.OwnerOrAdmin("project_id", "$2", "$3")+`) OR (name = $1 AND project_id = $2))
 		ORDER BY (id::text = $1) DESC
 		LIMIT 1
-	`, routerID, projectID, admin).Scan(&r.ID, &r.Name, &r.ProjectID, &r.AdminStateUp, &r.Status,
+	`, routerID, projectID, global).Scan(&r.ID, &r.Name, &r.ProjectID, &r.AdminStateUp, &r.Status,
 		&gatewayInfo, &r.Distributed, &r.HA, &r.CreatedAt, &r.UpdatedAt); err != nil {
 		return nil, err
 	}
@@ -235,7 +242,7 @@ func (svc *Service) readRouterView(ctx context.Context, routerID, projectID stri
 	if p, ok := ports[r.ID]; ok {
 		port = &p
 	}
-	return renderRouter(r, port), nil
+	return renderRouter(c, r, port), nil
 }
 
 // CreateRouter creates a router, and its gateway port when it is given one, in one transaction. The
@@ -269,15 +276,34 @@ func (svc *Service) CreateRouter(c *gin.Context) {
 		ha = *req.Router.HA
 	}
 
-	// The gateway: an external network, and the addresses an administrator may request (FR-038).
+	// The gateway: an external network, and the addresses an administrator may request (FR-038). A
+	// gateway given enters the match rule with the keys it sets (§3.1), checked before the network is;
+	// then ha and distributed, whatever their value (§3.2).
+	var attributes []common.Rule
+	var networkID string
+	if req.Router.ExternalGatewayInfo != nil {
+		var ok bool
+		if networkID, ok = gatewayNetworkID(c, req.Router.ExternalGatewayInfo); !ok {
+			return
+		}
+		attributes = gatewayRules("create_router", gatewayKeys(req.Router.ExternalGatewayInfo))
+	}
+	if req.Router.HA != nil {
+		attributes = append(attributes, ruleCreateRouterHA)
+	}
+	if req.Router.Distributed != nil {
+		attributes = append(attributes, ruleCreateRouterDistributed)
+	}
+	if !svc.authorize(c, targetOf(projectID), attributes...) {
+		return
+	}
 	var gatewayInfoJSON []byte
 	var gateway *gatewayRequest
 	if req.Router.ExternalGatewayInfo != nil {
-		networkID, ok := gatewayNetworkID(c, req.Router.ExternalGatewayInfo)
-		if !ok || !requireExternalNetwork(c, svc.pool, networkID, "a router gateway") {
+		if !requireExternalNetwork(c, svc.pool, networkID, "a router gateway") {
 			return
 		}
-		parsed, refusal := parseGatewayRequest(req.Router.ExternalGatewayInfo, common.HasRole(c, common.RoleAdmin), "create_router")
+		parsed, refusal := parseGatewayRequest(req.Router.ExternalGatewayInfo)
 		if refusal != nil {
 			common.SendError(c, refusal)
 			return
@@ -318,7 +344,7 @@ func (svc *Service) CreateRouter(c *gin.Context) {
 		return
 	}
 
-	view, err := svc.readRouterView(c.Request.Context(), routerID, projectID, false)
+	view, err := svc.readRouterView(c, routerID, projectID, false)
 	if err != nil {
 		log.Error().Err(err).Str("operation", "create_router").Str("router_id", routerID).Msg("database error")
 		common.SendError(c, common.NewInternalServerError("failed to read the created router"))
@@ -329,8 +355,14 @@ func (svc *Service) CreateRouter(c *gin.Context) {
 
 // GetRouter retrieves a single router
 func (svc *Service) GetRouter(c *gin.Context) {
+	svc.answerRouter(c, true)
+}
+
+// answerRouter answers with the router the path names: GetRouter's answer, checking get_router on what
+// it read (show), and an update's, which follows its own rule.
+func (svc *Service) answerRouter(c *gin.Context, show bool) {
 	routerID := c.Param("id")
-	view, err := svc.readRouterView(c.Request.Context(), routerID, c.GetString("project_id"), isAdmin(c))
+	view, err := svc.readRouterView(c, routerID, c.GetString("project_id"), globalScope(c))
 	if errors.Is(err, database.ErrNoRows) {
 		common.SendError(c, common.NewNotFoundError("router"))
 		return
@@ -338,6 +370,9 @@ func (svc *Service) GetRouter(c *gin.Context) {
 	if err != nil {
 		log.Error().Err(err).Str("operation", "get_router").Str("router_id", routerID).Msg("database error")
 		common.SendError(c, common.NewInternalServerError("failed to get router"))
+		return
+	}
+	if owner, _ := view["project_id"].(string); show && !svc.authorize(c, targetOf(owner)) {
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"router": view})
@@ -363,8 +398,20 @@ func (svc *Service) UpdateRouter(c *gin.Context) {
 		return
 	}
 
-	// Authorise first, before anything reaches a node.
-	id, ok := svc.resolveRouter(c, routerID, projectID)
+	// Authorise first, before anything reaches a node. A gateway given, null included, enters the match
+	// rule with the keys it sets (§3.1).
+	var attributes []common.Rule
+	var networkID string
+	if gatewayGiven {
+		if gateway != nil {
+			var ok bool
+			if networkID, ok = gatewayNetworkID(c, gateway); !ok {
+				return
+			}
+		}
+		attributes = gatewayRules("update_router", gatewayKeys(gateway))
+	}
+	id, ok := svc.resolveRouter(c, routerID, projectID, attributes...)
 	if !ok {
 		return
 	}
@@ -381,11 +428,10 @@ func (svc *Service) UpdateRouter(c *gin.Context) {
 		if gateway == nil {
 			u.Set("external_gateway_info", nil)
 		} else {
-			networkID, ok := gatewayNetworkID(c, gateway)
-			if !ok || !requireExternalNetwork(c, svc.pool, networkID, "a router gateway") {
+			if !requireExternalNetwork(c, svc.pool, networkID, "a router gateway") {
 				return
 			}
-			parsed, refusal := parseGatewayRequest(gateway, common.HasRole(c, common.RoleAdmin), "update_router")
+			parsed, refusal := parseGatewayRequest(gateway)
 			if refusal != nil {
 				common.SendError(c, refusal)
 				return
@@ -403,9 +449,9 @@ func (svc *Service) UpdateRouter(c *gin.Context) {
 	// The update's transaction: under the router's lock, the gateway as request asks — nil clears it —
 	// when given, then the row's assignments. A gateway a floating IP of the router goes through is not
 	// removed or moved (FR-039); its address is checked and taken here (FR-038).
-	admin := isAdmin(c)
+	global := globalScope(c)
 	store := func(tx database.Tx) error {
-		if err := lockRouter(ctx, tx, id, projectID, admin); err != nil {
+		if err := lockRouter(ctx, tx, id, projectID, global); err != nil {
 			return err
 		}
 		if gatewayGiven {
@@ -432,15 +478,15 @@ func (svc *Service) UpdateRouter(c *gin.Context) {
 			return
 		}
 	}
-	svc.GetRouter(c)
+	svc.answerRouter(c, false)
 }
 
-// lockRouter locks a router the caller may change: their project's, any project's for an
-// administrator. A router deleted since it was authorised is not found.
-func lockRouter(ctx context.Context, tx database.Tx, id, projectID string, admin bool) error {
+// lockRouter locks a router the caller may change: their project's, any project's for a caller of
+// global scope (globalScope). A router deleted since it was authorised is not found.
+func lockRouter(ctx context.Context, tx database.Tx, id, projectID string, global bool) error {
 	var locked string
 	err := tx.QueryRow(ctx, "SELECT id::text FROM routers WHERE id::text = $1 AND "+common.OwnerOrAdmin("project_id", "$2", "$3")+" FOR UPDATE",
-		id, projectID, admin).Scan(&locked)
+		id, projectID, global).Scan(&locked)
 	if errors.Is(err, database.ErrNoRows) {
 		return common.NewNotFoundError("router")
 	}
@@ -454,7 +500,7 @@ func (svc *Service) changeRouterGateway(c *gin.Context, id, projectID string, st
 	ctx := c.Request.Context()
 	var before, after routerGatewayRecord
 	err := database.WithTx(ctx, svc.pool, func(tx database.Tx) error {
-		if err := lockRouter(ctx, tx, id, projectID, isAdmin(c)); err != nil {
+		if err := lockRouter(ctx, tx, id, projectID, globalScope(c)); err != nil {
 			return err
 		}
 		var err error
@@ -493,7 +539,7 @@ func (svc *Service) clearRouterGateway(c *gin.Context, id, projectID string, sto
 	ctx := c.Request.Context()
 	var port string
 	err := database.WithTx(ctx, svc.pool, func(tx database.Tx) error {
-		if err := lockRouter(ctx, tx, id, projectID, isAdmin(c)); err != nil {
+		if err := lockRouter(ctx, tx, id, projectID, globalScope(c)); err != nil {
 			return err
 		}
 		ports, err := gatewayPortsOf(ctx, tx, []string{id})
@@ -684,7 +730,7 @@ func (svc *Service) DeleteRouter(c *gin.Context) {
 		return
 	}
 	refuseInUse := func(tx database.Tx) error {
-		if err := lockRouter(ctx, tx, id, projectID, isAdmin(c)); err != nil {
+		if err := lockRouter(ctx, tx, id, projectID, globalScope(c)); err != nil {
 			return err
 		}
 		var interfaces int
@@ -747,7 +793,8 @@ func (svc *Service) AddRouterInterface(c *gin.Context) {
 		return
 	}
 	a := interfaceAdd{router: c.Param("id"), subnet: req.SubnetID, port: req.PortID,
-		caller: c.GetString("project_id"), admin: isAdmin(c)}
+		caller:    scopeOf(c),
+		authorize: func(routerProject string) error { return svc.authorized(c, targetOf(routerProject)) }}
 	ctx := c.Request.Context()
 	var added routerInterface
 	err := database.WithTx(ctx, svc.pool, func(tx database.Tx) error {
@@ -785,10 +832,12 @@ func interfaceRequestRefusal(subnetID, portID string) *common.OpenStackError {
 }
 
 // interfaceAdd is an add_router_interface request: the router, the subnet or the port it names, and its
-// caller's project and role.
+// caller.
 type interfaceAdd struct {
-	router, subnet, port, caller string
-	admin                        bool
+	router, subnet, port string
+	caller               callerScope
+	// authorize checks add_router_interface on the router's project once the router is found (FR-017b).
+	authorize func(routerProject string) error
 }
 
 // routerInterface is an interface as an add stored it, for its undo: the subnets it joined to the router —
@@ -814,11 +863,14 @@ type portJoin struct{ before, after common.FixedIPs }
 func addInterfaceRecords(ctx context.Context, tx database.Tx, a interfaceAdd) (routerInterface, error) {
 	var routerProject *string
 	err := tx.QueryRow(ctx, "SELECT id::text, project_id::text FROM routers WHERE id::text = $1 AND "+
-		common.OwnerOrAdmin("project_id", "$2", "$3")+" FOR UPDATE", a.router, a.caller, a.admin).Scan(&a.router, &routerProject)
+		common.OwnerOrAdmin("project_id", "$2", "$3")+" FOR UPDATE", a.router, a.caller.project, a.caller.global).Scan(&a.router, &routerProject)
 	if errors.Is(err, database.ErrNoRows) {
 		return routerInterface{}, common.NewNotFoundError("router")
 	}
 	if err != nil {
+		return routerInterface{}, err
+	}
+	if err := a.authorize(derefOr(routerProject, "")); err != nil {
 		return routerInterface{}, err
 	}
 	var added routerInterface
@@ -851,7 +903,7 @@ func makeInterfacePort(ctx context.Context, tx database.Tx, a interfaceAdd, rout
 		SELECT s.id::text, s.network_id::text, s.project_id::text, s.cidr, s.gateway_ip
 		  FROM subnets s JOIN networks n ON s.network_id = n.id
 		 WHERE s.id::text = $1 AND `+scopeOrAdmin(subnetReadScope("$2"), "$3"),
-		a.subnet, a.caller, a.admin).Scan(&subnet.id, &subnet.networkID, &project, &subnet.cidr, &gateway)
+		a.subnet, a.caller.project, a.caller.global).Scan(&subnet.id, &subnet.networkID, &project, &subnet.cidr, &gateway)
 	if errors.Is(err, database.ErrNoRows) {
 		return added, common.NewNotFoundError("subnet")
 	}
@@ -927,7 +979,7 @@ func takeInterfacePort(ctx context.Context, tx database.Tx, a interfaceAdd) (rou
 	var device *string
 	var fixed common.FixedIPs
 	err := tx.QueryRow(ctx, "SELECT id::text, network_id::text, device_id, device_owner, fixed_ips FROM ports WHERE id::text = $1 AND "+
-		common.OwnerOrAdmin("project_id", "$2", "$3")+" FOR UPDATE", a.port, a.caller, a.admin,
+		common.OwnerOrAdmin("project_id", "$2", "$3")+" FOR UPDATE", a.port, a.caller.project, a.caller.global,
 	).Scan(&added.port, &network, &device, &added.previousOwner, &fixed)
 	if errors.Is(err, database.ErrNoRows) {
 		return added, common.NewNotFoundError("port")
@@ -1098,7 +1150,7 @@ func (svc *Service) RemoveRouterInterface(c *gin.Context) {
 	}
 	var removal interfaceRemoval
 	find := func(tx database.Tx) error {
-		if err := lockRouter(ctx, tx, id, projectID, isAdmin(c)); err != nil {
+		if err := lockRouter(ctx, tx, id, projectID, globalScope(c)); err != nil {
 			return err
 		}
 		var err error
@@ -1241,16 +1293,17 @@ func takeSubnetOffPort(ctx context.Context, tx database.Tx, routerID, portID, su
 }
 
 // resolveRouter returns the stored id of the router routerID names, if the caller may write it — their
-// own project's, any project's for an administrator (SPEC-033 FR-058) — writing the refusal itself:
-// 404, as for any router the caller cannot see, so the handler only has to return. Router writes
+// own project's, any project's for an administrator (SPEC-033 FR-058) — and checks the route's rule on
+// the router's project, with the request's attribute rules, writing the refusal itself: 404, as for any
+// router the caller cannot see, or the policy's, so the handler only has to return. Router writes
 // authorise through it before they touch anything, the host included. By id only, as upstream; a
 // client resolves a name to an id before it writes.
-func (svc *Service) resolveRouter(c *gin.Context, routerID, projectID string) (string, bool) {
-	var id string
+func (svc *Service) resolveRouter(c *gin.Context, routerID, projectID string, attributes ...common.Rule) (string, bool) {
+	var id, owner string
 	err := svc.pool.QueryRow(c.Request.Context(),
-		"SELECT id::text FROM routers WHERE id::text = $1 AND "+common.OwnerOrAdmin("project_id", "$2", "$3"),
-		routerID, projectID, isAdmin(c),
-	).Scan(&id)
+		"SELECT id::text, project_id::text FROM routers WHERE id::text = $1 AND "+common.OwnerOrAdmin("project_id", "$2", "$3"),
+		routerID, projectID, globalScope(c),
+	).Scan(&id, &owner)
 	if errors.Is(err, database.ErrNoRows) {
 		common.SendError(c, common.NewNotFoundError("router"))
 		return "", false
@@ -1260,7 +1313,7 @@ func (svc *Service) resolveRouter(c *gin.Context, routerID, projectID string) (s
 		common.SendError(c, common.NewInternalServerError("failed to look up router"))
 		return "", false
 	}
-	return id, true
+	return id, svc.authorize(c, targetOf(owner), attributes...)
 }
 
 // requireExternalNetwork refuses a network that is not marked external, writing the refusal itself
@@ -1310,7 +1363,7 @@ func externalNetworkRefusal(ctx context.Context, q subnetQuerier, networkID, use
 	query := `SELECT external FROM networks
 		WHERE id::text = $1 AND ` + scopeOrAdmin(networkReadScope("$2"), "$3")
 	var external bool
-	err := q.QueryRow(ctx, query, networkID, caller.project, caller.admin).Scan(&external)
+	err := q.QueryRow(ctx, query, networkID, caller.project, caller.global).Scan(&external)
 	if errors.Is(err, database.ErrNoRows) {
 		return common.NewNotFoundError("network")
 	}

@@ -16,6 +16,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cobaltcore-dev/lightstack/internal/apiversion"
+	"github.com/cobaltcore-dev/lightstack/internal/common/policytest"
 	"github.com/cobaltcore-dev/lightstack/internal/console"
 	"github.com/cobaltcore-dev/lightstack/pkg/hypervisor"
 	"github.com/gin-gonic/gin"
@@ -42,9 +44,7 @@ func newConsoleTestRouter(t *testing.T, mode string, opts ...func(*Service)) (*g
 		if u := c.GetHeader("X-Test-User"); u != "" {
 			c.Set("user_id", u)
 		}
-		if roles := c.GetHeader("X-Test-Roles"); roles != "" {
-			c.Set("roles", strings.Split(roles, ","))
-		}
+		c.Set("roles", policytest.HeaderRoles(c))
 	})
 	svc := NewService(testPool, testRelease, "", mode, nil)
 	store := console.NewStore(testPool, t.TempDir(), 10*time.Minute)
@@ -91,37 +91,55 @@ func seedConsoleInstanceNamed(t *testing.T, projectID, name string) string {
 	return id
 }
 
-// --- Refusals that need no database ------------------------------------------
+// --- Refusals of consoles this deployment does not serve ----------------------
 
 // Every console type but novnc, and every protocol but vnc, must be refused with 400
 // rather than handed a fabricated URL. Before SPEC-021 each of these returned 200
 // with a localhost URL that led nowhere. Upstream picks the console by protocol, so
 // a novnc type under another protocol is no VNC console there either.
+//
+// The legacy console actions exist at microversions up to 2.5 only, so they are sent
+// at 2.5. remote-consoles, Serial and SPICE look the server up before refusing the
+// type, as upstream's do (SPEC-039 contract *Server actions*, remote_consoles.py:152-185),
+// so they address a seeded server; RDP is refused unconditionally.
 func TestConsoleUnsupportedTypesAreRefused(t *testing.T) {
 	r, _ := newConsoleTestRouter(t, "stub")
 	hdr := testAuthHdr(seededProjectID, seededUserID)
+	legacyHdr := testAuthHdr(seededProjectID, seededUserID)
+	legacyHdr["X-OpenStack-Nova-API-Version"] = "2.5"
 	id := "11111111-2222-3333-4444-555555555555"
 
-	cases := []struct{ name, path, body string }{
-		{"remote-consoles xvpvnc", "/v2.1/servers/" + id + "/remote-consoles",
-			`{"remote_console":{"protocol":"vnc","type":"xvpvnc"}}`},
-		{"remote-consoles serial", "/v2.1/servers/" + id + "/remote-consoles",
-			`{"remote_console":{"protocol":"serial","type":"serial"}}`},
-		{"remote-consoles serial protocol, novnc type", "/v2.1/servers/" + id + "/remote-consoles",
-			`{"remote_console":{"protocol":"serial","type":"novnc"}}`},
-		{"remote-consoles spice protocol, novnc type", "/v2.1/servers/" + id + "/remote-consoles",
-			`{"remote_console":{"protocol":"spice","type":"novnc"}}`},
-		{"action os-getSerialConsole", "/v2.1/servers/" + id + "/action",
-			`{"os-getSerialConsole":{"type":"serial"}}`},
-		{"action os-getSPICEConsole", "/v2.1/servers/" + id + "/action",
-			`{"os-getSPICEConsole":{"type":"spice-html5"}}`},
+	cases := []struct {
+		name, path, body string
+		seeded           bool // the path's server must exist
+	}{
+		{"remote-consoles xvpvnc", "/v2.1/servers/%s/remote-consoles",
+			`{"remote_console":{"protocol":"vnc","type":"xvpvnc"}}`, true},
+		{"remote-consoles serial", "/v2.1/servers/%s/remote-consoles",
+			`{"remote_console":{"protocol":"serial","type":"serial"}}`, true},
+		{"remote-consoles serial protocol, novnc type", "/v2.1/servers/%s/remote-consoles",
+			`{"remote_console":{"protocol":"serial","type":"novnc"}}`, true},
+		{"remote-consoles spice protocol, novnc type", "/v2.1/servers/%s/remote-consoles",
+			`{"remote_console":{"protocol":"spice","type":"novnc"}}`, true},
+		{"action os-getSerialConsole", "/v2.1/servers/%s/action",
+			`{"os-getSerialConsole":{"type":"serial"}}`, true},
+		{"action os-getSPICEConsole", "/v2.1/servers/%s/action",
+			`{"os-getSPICEConsole":{"type":"spice-html5"}}`, true},
 		{"action os-getRDPConsole", "/v2.1/servers/" + id + "/action",
-			`{"os-getRDPConsole":{"type":"rdp-html5"}}`},
+			`{"os-getRDPConsole":{"type":"rdp-html5"}}`, false},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			code, body := doReq(r, http.MethodPost, tc.path, tc.body, hdr)
+			path, h := tc.path, hdr
+			if strings.Contains(tc.body, `"os-get`) {
+				h = legacyHdr
+			}
+			if tc.seeded {
+				requireDB(t)
+				path = fmt.Sprintf(tc.path, seedConsoleInstanceNamed(t, seededProjectID, "spec039-"+strings.ReplaceAll(tc.name, " ", "-")))
+			}
+			code, body := doReq(r, http.MethodPost, path, tc.body, h)
 			if code != http.StatusBadRequest {
 				t.Errorf("status = %d; want 400. body: %s", code, body)
 			}
@@ -197,8 +215,11 @@ func TestConsoleWithoutAProxyIsRefused(t *testing.T) {
 			r, _ := newConsoleTestRouter(t, "real", noProxy)
 			id := seedConsoleInstance(t, seededProjectID)
 
-			code, body := doReq(r, http.MethodPost, fmt.Sprintf(tc.path, id), tc.body,
-				testAuthHdr(seededProjectID, seededUserID))
+			hdr := testAuthHdr(seededProjectID, seededUserID)
+			if tc.name == "os-getVNCConsole" {
+				hdr["X-OpenStack-Nova-API-Version"] = "2.5" // the legacy action's last version
+			}
+			code, body := doReq(r, http.MethodPost, fmt.Sprintf(tc.path, id), tc.body, hdr)
 
 			if code != http.StatusBadRequest {
 				t.Errorf("status = %d; want 400. body: %s", code, body)
@@ -878,5 +899,163 @@ func TestConsoleOutputLookupFailureIs500(t *testing.T) {
 	}
 	if strings.Contains(w.Body.String(), `"output"`) {
 		t.Errorf("console output served without a successful lookup: %s", w.Body.String())
+	}
+}
+
+// TestRemoteConsoleRefusalOrder: POST /servers/{id}/remote-consoles looks the server up (404), then
+// checks os_compute_api:os-remote-consoles (403), and only then refuses a console this deployment does
+// not serve (400), as upstream's create does (remote_consoles.py:152-185: the handler's
+// ConsoleTypeUnavailable comes after common.get_instance and context.can).
+func TestRemoteConsoleRefusalOrder(t *testing.T) {
+	requireDB(t)
+	seedNovaPolicyProjects(t)
+	rel, err := apiversion.Select(apiversion.Names()[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, engine := novaPolicyEngine(t, rel)
+	path := "/v2.1/servers/" + polServer + "/remote-consoles"
+	for _, tc := range []struct {
+		name, project, roles, body string
+		want                       int
+	}{
+		{"another project's server, unserved protocol", polQ, "member", `{"remote_console": {"protocol": "spice", "type": "spice-html5"}}`, http.StatusNotFound},
+		{"own server as a reader, unserved protocol", polP, "reader", `{"remote_console": {"protocol": "spice", "type": "spice-html5"}}`, http.StatusForbidden},
+		{"own server as a reader, unserved type", polP, "reader", `{"remote_console": {"protocol": "vnc", "type": "xvpvnc"}}`, http.StatusForbidden},
+		{"own server as a member, unserved protocol", polP, "member", `{"remote_console": {"protocol": "spice", "type": "spice-html5"}}`, http.StatusBadRequest},
+		{"own server as a member, unserved type", polP, "member", `{"remote_console": {"protocol": "vnc", "type": "xvpvnc"}}`, http.StatusBadRequest},
+	} {
+		seedNovaPolicyFixtures(t)
+		h := novaHeaders(tc.project, tc.roles)
+		h["X-OpenStack-Nova-API-Version"] = "2.6"
+		code, body := doReq(engine, http.MethodPost, path, tc.body, h)
+		if code != tc.want {
+			t.Errorf("%s: %d %s; want %d", tc.name, code, body, tc.want)
+		}
+	}
+}
+
+// TestRemoteConsoleSchema: POST /servers/{id}/remote-consoles checks its body against upstream's
+// schema (schemas/remote_consoles.py create_v26, create_v28 from 2.8) before the server is looked up,
+// with upstream's jsonschema message (nova/api/validation/validators.py:292-316): a caller naming
+// another project's server still gets the 400. A value the schema allows but this deployment does not
+// serve is the server's 404 instead (TestRemoteConsoleRefusalOrder).
+func TestRemoteConsoleSchema(t *testing.T) {
+	requireDB(t)
+	seedNovaPolicyProjects(t)
+	rel, err := apiversion.Select(apiversion.Names()[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, engine := novaPolicyEngine(t, rel)
+	seedNovaPolicyFixtures(t)
+	const v26 = "Invalid input for field/attribute "
+	for _, tc := range []struct {
+		version, body, message string // message "" for a body the schema allows: the lookup's 404
+	}{
+		{"2.6", `{"remote_console": {"protocol": "foo", "type": "novnc"}}`,
+			v26 + "protocol. Value: foo. 'foo' is not one of ['vnc', 'spice', 'serial', 'rdp']"},
+		{"2.6", `{"remote_console": {"protocol": "mks", "type": "webmks"}}`,
+			v26 + "protocol. Value: mks. 'mks' is not one of ['vnc', 'spice', 'serial', 'rdp']"},
+		{"2.8", `{"remote_console": {"protocol": "mks", "type": "webmks"}}`, ""},
+		{"2.6", `{"remote_console": {"protocol": "vnc", "type": "webmks"}}`,
+			v26 + "type. Value: webmks. 'webmks' is not one of ['novnc', 'xvpvnc', 'spice-html5', 'serial', 'rdp-html5']"},
+		{"2.8", `{"remote_console": {"protocol": "vnc", "type": "spice-direct"}}`,
+			v26 + "type. Value: spice-direct. 'spice-direct' is not one of ['novnc', 'xvpvnc', 'spice-html5', 'serial', 'rdp-html5', 'webmks']"},
+		{"2.6", `{"remote_console": {"protocol": 5, "type": "novnc"}}`, v26 + "protocol. Value: 5. 5 is not of type 'string'"},
+		{"2.6", `{"remote_console": {"protocol": "bad", "type": 5}}`,
+			v26 + "protocol. Value: bad. 'bad' is not one of ['vnc', 'spice', 'serial', 'rdp']"},
+		{"2.6", `{"remote_console": {"protocol": "vnc"}}`,
+			v26 + `remote_console. Value: {"protocol": "vnc"}. 'type' is a required property`},
+		{"2.6", `{"remote_console": {"protocol": "vnc", "type": "novnc", "x": 1}}`,
+			v26 + `remote_console. Value: {"protocol": "vnc", "type": "novnc", "x": 1}. Additional properties are not allowed ('x' was unexpected)`},
+		{"2.6", `{"remote_console": "x"}`, v26 + `remote_console. Value: x. "x" is not of type 'object'`},
+		{"2.6", `{"console": {}}`, "'remote_console' is a required property"},
+		{"2.6", `{"remote_console": {"protocol": "vnc", "type": "novnc"}, "x": 1}`, "Additional properties are not allowed ('x' was unexpected)"},
+		{"2.6", `[]`, "[] is not of type 'object'"},
+		{"2.6", `{"remote_console":`, "Malformed request body"},
+		{"2.6", ``, "None is not of type 'object'"},
+	} {
+		h := novaHeaders(polQ, "member")
+		h["X-OpenStack-Nova-API-Version"] = tc.version
+		what := "at " + tc.version + " " + tc.body
+		code, body := doReq(engine, http.MethodPost, "/v2.1/servers/"+polServer+"/remote-consoles", tc.body, h)
+		if tc.message == "" {
+			if code != http.StatusNotFound {
+				t.Errorf("%s: %d %s; want the lookup's 404", what, code, body)
+			}
+			continue
+		}
+		assertNovaFault(t, what, code, body, http.StatusBadRequest, "badRequest", tc.message)
+	}
+}
+
+// TestConsoleOutputStripsControlCharacters: the console output loses the control characters upstream
+// removes from it (console_output.py: [\x00-\x08\x0B-\x1F], every one but tab and newline), after
+// its length has cut it — a serial log's carriage returns and escape sequences included.
+func TestConsoleOutputStripsControlCharacters(t *testing.T) {
+	log := "boot\r\n\x1b[32mOK\x1b[0m\tready\x00\x07\x0b\x0c\x1f\nlogin: "
+	for _, tc := range []struct {
+		length any
+		want   string
+	}{
+		{nil, "boot\n[32mOK[0m\tready\nlogin: "},
+		{json.Number("2"), "[32mOK[0m\tready\nlogin: "},
+	} {
+		if got := consoleOutputText(log, tc.length); got != tc.want {
+			t.Errorf("length %v: %q; want %q", tc.length, got, tc.want)
+		}
+	}
+}
+
+// os-getConsoleOutput's length is the number of trailing lines, as upstream's compute manager cuts the
+// log (_tail_log: the output split on "\n", the last int(length) pieces joined again; 0 is nothing).
+// It may be an integer or a string of digits; null or absent is the whole log. -1 keeps upstream's
+// slice, every piece but the first (servers' TODO: "accept a length of -1 as meaning unlimited").
+func TestConsoleOutputLength(t *testing.T) {
+	requireDB(t)
+	r, _ := newConsoleTestRouter(t, "stub")
+	id := seedConsoleInstance(t, seededProjectID)
+	output := func(t *testing.T, body string) string {
+		t.Helper()
+		code, resp := doReq(r, http.MethodPost, "/v2.1/servers/"+id+"/action", body, testAuthHdr(seededProjectID, seededUserID))
+		if code != http.StatusOK {
+			t.Fatalf("%s: %d %s; want 200", body, code, resp)
+		}
+		var got struct {
+			Output string `json:"output"`
+		}
+		if err := json.Unmarshal([]byte(resp), &got); err != nil {
+			t.Fatalf("%s: body is not {\"output\": …}: %v", body, err)
+		}
+		return got.Output
+	}
+	whole := output(t, `{"os-getConsoleOutput": {}}`)
+	lines := strings.Split(whole, "\n")
+	if len(lines) < 4 {
+		t.Fatalf("the whole log has %d pieces; want several: %q", len(lines), whole)
+	}
+	for _, tc := range []struct{ body, want string }{
+		{`{"os-getConsoleOutput": {"length": null}}`, whole},
+		{`{"os-getConsoleOutput": {"length": 2}}`, strings.Join(lines[len(lines)-2:], "\n")},
+		{`{"os-getConsoleOutput": {"length": 2.0}}`, strings.Join(lines[len(lines)-2:], "\n")},
+		{`{"os-getConsoleOutput": {"length": "3"}}`, strings.Join(lines[len(lines)-3:], "\n")},
+		{`{"os-getConsoleOutput": {"length": 0}}`, ""},
+		{`{"os-getConsoleOutput": {"length": -1}}`, strings.Join(lines[1:], "\n")},
+		{`{"os-getConsoleOutput": {"length": 1000}}`, whole},
+	} {
+		if got := output(t, tc.body); got != tc.want {
+			t.Errorf("%s: output %q; want %q", tc.body, got, tc.want)
+		}
+	}
+
+	const f = "Invalid input for field/attribute length. Value: "
+	for _, tc := range []struct{ body, message string }{
+		{`{"os-getConsoleOutput": {"length": "abc"}}`, f + "abc. 'abc' does not match '^-?[0-9]+$'"},
+		{`{"os-getConsoleOutput": {"length": -2}}`, f + "-2. -2 is less than the minimum of -1"},
+		{`{"os-getConsoleOutput": {"length": 1.5}}`, f + "1.5. 1.5 is not of type 'integer', 'string', 'null'"},
+	} {
+		code, resp := doReq(r, http.MethodPost, "/v2.1/servers/"+id+"/action", tc.body, testAuthHdr(seededProjectID, seededUserID))
+		assertNovaFault(t, tc.body, code, resp, http.StatusBadRequest, "badRequest", tc.message)
 	}
 }

@@ -28,7 +28,7 @@ func TestUploadImageDataOwnership_DB(t *testing.T) {
 
 	r := newGlanceTestRouter(t)
 	upload := func(hdr map[string]string) int {
-		code, _ := doReqBody(r, "PUT", "/images/"+id+"/file", "not really an image", hdr)
+		code, _ := doReqBody(r, "PUT", "/v2/images/"+id+"/file", "not really an image", hdr)
 		return code
 	}
 
@@ -58,7 +58,7 @@ func TestUploadImageDataOwnership_DB(t *testing.T) {
 		t.Fatalf("insert image 2: %v", err)
 	}
 	t.Cleanup(func() { testPool.Exec(ctx, "DELETE FROM images WHERE id=$1", id2) })
-	if code, _ := doReqBody(r, "PUT", "/images/"+id2+"/file", "admin bytes", hdr(otherProject, "admin")); code < 200 || code >= 300 {
+	if code, _ := doReqBody(r, "PUT", "/v2/images/"+id2+"/file", "admin bytes", hdr(otherProject, "admin")); code < 200 || code >= 300 {
 		t.Errorf("admin upload: code=%d; want 2xx", code)
 	}
 }
@@ -83,7 +83,7 @@ func TestOverCapUploadAnswers413(t *testing.T) {
 	svc := newGlanceTestService(t)
 	svc.uploadCap = 8
 	r := newGlanceTestRouterForService(t, svc)
-	code, body := doReqBody(r, "PUT", "/images/"+id+"/file",
+	code, body := doReqBody(r, "PUT", "/v2/images/"+id+"/file",
 		"this body is longer than eight bytes", hdr(seededProjectID, "member"))
 	if code != http.StatusRequestEntityTooLarge {
 		t.Errorf("over-cap upload: code=%d body=%s; want 413", code, body)

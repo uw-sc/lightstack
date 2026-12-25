@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/cobaltcore-dev/lightstack/internal/common/policytest"
 	"github.com/gin-gonic/gin"
 )
 
@@ -22,14 +23,12 @@ func TestIdentityNotFound_ReadPaths(t *testing.T) {
 	r := gin.New()
 	svc := NewService(testPool, testRelease, nil)
 	svc.RegisterRoutes(&r.RouterGroup, func(c *gin.Context) {
-		if roles := c.GetHeader("X-Test-Roles"); roles != "" {
-			c.Set("roles", strings.Split(roles, ","))
-		}
+		c.Set("roles", policytest.HeaderRoles(c))
 		if uid := c.GetHeader("X-Test-User"); uid != "" {
 			c.Set("user_id", uid)
 		}
 		c.Next()
-	})
+	}, passBody)
 
 	serve := func(path string) (int, string) {
 		req := httptest.NewRequest(http.MethodGet, path, nil)

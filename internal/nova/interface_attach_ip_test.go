@@ -19,7 +19,7 @@ func TestInterfaceAttach_NetworkAndBroadcastAddressesRefused(t *testing.T) {
 
 	for _, ip := range []string{"10.33.0.0", "10.33.0.255"} {
 		code, body := doReq(r, http.MethodPost, "/v2.1/servers/"+server+"/os-interface",
-			`{"interfaceAttachment":{"net_id":"`+network+`","fixed_ip":"`+ip+`"}}`, hdr)
+			`{"interfaceAttachment":{"net_id":"`+network+`","fixed_ips":[{"ip_address":"`+ip+`"}]}}`, hdr)
 		if code != http.StatusBadRequest || !strings.Contains(body, "is not a valid IP for the specified subnet") {
 			t.Errorf("attach with fixed_ip %s: code=%d body=%s; want 400 InvalidIpForSubnet", ip, code, body)
 		}
@@ -34,7 +34,7 @@ func TestInterfaceAttach_NetworkAndBroadcastAddressesRefused(t *testing.T) {
 
 	// A host address inside the subnet is still accepted.
 	if code, body := doReq(r, http.MethodPost, "/v2.1/servers/"+server+"/os-interface",
-		`{"interfaceAttachment":{"net_id":"`+network+`","fixed_ip":"10.33.0.77"}}`, hdr); code != http.StatusOK {
+		`{"interfaceAttachment":{"net_id":"`+network+`","fixed_ips":[{"ip_address":"10.33.0.77"}]}}`, hdr); code != http.StatusOK {
 		t.Errorf("attach with fixed_ip 10.33.0.77: code=%d body=%s; want 200", code, body)
 	}
 }

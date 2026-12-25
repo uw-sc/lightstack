@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"net/http"
 	"regexp"
-	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -18,44 +17,36 @@ import (
 	"github.com/rs/zerolog/log"
 )
 
+// usageQueryCheck answers a usage request whose query upstream's schema refuses (checkUsageQuery)
+// ahead of the route's policy, as upstream's validation runs before its policy check. index says
+// whether it is the every-project report.
+func usageQueryCheck(index bool) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		if apiErr := checkUsageQuery(c, index); apiErr != nil {
+			common.SendError(c, apiErr)
+			c.Abort()
+		}
+	}
+}
+
 // ListTenantUsage handles GET /v2.1/os-simple-tenant-usage — the aggregate form.
 //
-// Administrator-only (SPEC-023 FR-008b). It reports EVERY project's consumption
-// broken down by project, so before this check any authenticated tenant could
-// enumerate how large every other tenant on the deployment was. Usage is derived
-// by grouping instances and has no owner row of its own, which is how it came to
-// have no ownership check at all. The query is checked first, as upstream's schema
-// validation runs before its policy.
+// Administrator-only (os_compute_api:os-simple-tenant-usage:list, checked by the route). It
+// reports EVERY project's consumption broken down by project, so before SPEC-023 any
+// authenticated tenant could enumerate how large every other tenant on the deployment was.
 func (svc *Service) ListTenantUsage(c *gin.Context) {
-	if apiErr := checkUsageQuery(c, true); apiErr != nil {
-		common.SendError(c, apiErr)
-		return
-	}
-	if !common.RequireAdmin(c, "os-simple-tenant-usage:index") {
-		return
-	}
 	svc.serveUsage(c, "")
 }
 
 // GetTenantUsage handles GET /v2.1/os-simple-tenant-usage/:id — one project.
 //
-// An administrator may name any project, a deleted one included; a non-administrator naming
-// another project is refused with 403 (SPEC-023 FR-008c, SPEC-035 FR-027). Before SPEC-023 the
-// `:id` path parameter went STRAIGHT into the query, so any tenant could read any named project's
-// consumption just by knowing its id.
+// The route checks os_compute_api:os-simple-tenant-usage:show on the project the path names: an
+// administrator may name any project, a deleted one included; anyone else only their own
+// (SPEC-023 FR-008c, SPEC-035 FR-027). So the resolver below never refuses a caller the policy
+// passed.
 func (svc *Service) GetTenantUsage(c *gin.Context) {
-	if apiErr := checkUsageQuery(c, false); apiErr != nil {
-		common.SendError(c, apiErr)
-		return
-	}
 	tenantID, apiErr := common.TargetProjectAllowGone(c, svc.pool)
 	if apiErr != nil {
-		// The shared resolver words its refusal for the quota endpoints; this one names the
-		// usage policy, as the aggregate form's refusal does.
-		if apiErr.StatusCode == http.StatusForbidden {
-			apiErr = common.NewForbiddenError(
-				"Policy doesn't allow os-simple-tenant-usage:show to be performed. Admin role required.")
-		}
 		common.SendError(c, apiErr)
 		return
 	}
@@ -139,8 +130,8 @@ func checkUsageQuery(c *gin.Context, index bool) *common.OpenStackError {
 	}
 	for _, raw := range c.QueryArray("limit") {
 		if !usageLimitPattern.MatchString(raw) {
-			return common.NewBadRequestError(fmt.Sprintf(
-				"Invalid input for query parameters limit. Value: %s. '%s' does not match '^[0-9]*$'", raw, raw))
+			return common.NewBadRequestError(fmt.Sprintf("Invalid input for query parameters limit. Value: %s. %s does not match %s",
+				raw, common.PythonRepr(raw), common.PythonRepr("^[0-9]*$")))
 		}
 	}
 	return nil
@@ -152,23 +143,14 @@ func refuseUnknownUsageParams(c *gin.Context, index bool) *common.OpenStackError
 	if !requestedMicroversion(c).AtLeast(microversionStrictQuery) {
 		return nil
 	}
-	allowed := map[string]bool{"start": true, "end": true, "limit": true, "marker": true, "detailed": index}
-	var unexpected []string
-	for key := range c.Request.URL.Query() {
-		if !allowed[key] {
-			unexpected = append(unexpected, "'"+key+"'")
-		}
+	allowed := []string{"start", "end", "limit", "marker"}
+	if index {
+		allowed = append(allowed, "detailed")
 	}
-	if len(unexpected) == 0 {
-		return nil
+	if unexpected := common.UnexpectedKeys(c.Request.URL.Query(), allowed...); len(unexpected) > 0 {
+		return common.NewBadRequestError(common.AdditionalProperties(unexpected))
 	}
-	sort.Strings(unexpected)
-	verb := "was"
-	if len(unexpected) > 1 {
-		verb = "were"
-	}
-	return common.NewBadRequestError(fmt.Sprintf("Additional properties are not allowed (%s %s unexpected)",
-		strings.Join(unexpected, ", "), verb))
+	return nil
 }
 
 // readUsageRequest reads a usage report's window at every version, then its limit and marker from

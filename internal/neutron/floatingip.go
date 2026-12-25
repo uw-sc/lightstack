@@ -63,7 +63,7 @@ func (svc *Service) ListFloatingIPs(c *gin.Context) {
 	}
 
 	f := &common.SQLFilter{}
-	projectScope(c, f, "project_id", ownedBy("project_id"))
+	projectScope(c, f, "project_id", ruleGetFloatingIP, ownedBy("project_id"))
 
 	// Standard Neutron list filters (neutron-lib FloatingIPDbMixin):
 	// floating_network_id, port_id, router_id, status, fixed_ip_address,
@@ -112,7 +112,7 @@ func (svc *Service) ListFloatingIPs(c *gin.Context) {
 		var markerID string
 		err := svc.pool.QueryRow(c.Request.Context(),
 			"SELECT created_at, id FROM floating_ips WHERE id = $1 AND "+common.OwnerOrAdmin("project_id", "$2", "$3"),
-			marker, projectID, isAdmin(c),
+			marker, projectID, globalScope(c),
 		).Scan(&markerCreatedAt, &markerID)
 		if err == nil {
 			f.Cond(fmt.Sprintf("(created_at, id) < (%s, %s)", f.Arg(markerCreatedAt), f.Arg(markerID)))
@@ -208,7 +208,6 @@ func (svc *Service) CreateFloatingIP(c *gin.Context) {
 	}
 
 	ctx := c.Request.Context()
-	caller, admin := c.GetString("project_id"), isAdmin(c)
 	floatingIPID := uuid.New().String()
 	networkID := req.FloatingIP.FloatingNetworkID
 	// The body's own checks, before anything is read.
@@ -223,12 +222,14 @@ func (svc *Service) CreateFloatingIP(c *gin.Context) {
 	if !ok {
 		return
 	}
-	// Choosing the address is an administrator's or the project manager's, as upstream's
-	// create_floatingip:floating_ip_address (FR-054). A non-administrator's floating IP is their own
-	// project's, which their token's roles are held on. null, as absent, asks for none.
-	if req.FloatingIP.FloatingIPAddress != "" && !admin && !common.HasRole(c, common.RoleManager) {
-		common.SendError(c, common.NewNeutronError(http.StatusForbidden, "PolicyNotAuthorized",
-			"(rule:create_floatingip:floating_ip_address) is disallowed by policy"))
+	// create_floatingip on the floating IP's project; choosing the address is an administrator's or the
+	// project manager's, as upstream's create_floatingip:floating_ip_address (FR-054). null, as absent,
+	// asks for none and enters no rule.
+	var attributes []common.Rule
+	if req.FloatingIP.FloatingIPAddress != "" {
+		attributes = append(attributes, ruleCreateFloatingIPAddress)
+	}
+	if !svc.authorize(c, targetOf(projectID), attributes...) {
 		return
 	}
 
@@ -256,11 +257,11 @@ func (svc *Service) CreateFloatingIP(c *gin.Context) {
 		if err := database.AdvisoryLock(ctx, tx, floatingIPAllocationLock); err != nil {
 			return err
 		}
-		if err := externalNetworkRefusal(ctx, tx, networkID, "a floating-IP pool", callerScope{project: caller, admin: admin}); err != nil {
+		if err := externalNetworkRefusal(ctx, tx, networkID, "a floating-IP pool", scopeOf(c)); err != nil {
 			return err
 		}
 		if req.FloatingIP.PortID != "" {
-			port, err := portFixedIP(ctx, tx, callerScope{project: caller, admin: admin}, req.FloatingIP.PortID, req.FloatingIP.FixedIPAddress)
+			port, err := portFixedIP(ctx, tx, scopeOf(c), projectID, req.FloatingIP.PortID, req.FloatingIP.FixedIPAddress)
 			if err != nil {
 				return err
 			}
@@ -381,7 +382,7 @@ func (svc *Service) GetFloatingIP(c *gin.Context) {
 		FROM floating_ips
 		WHERE ((id::text = $1 AND `+common.OwnerOrAdmin("project_id", "$2", "$3")+`) OR (floating_ip_address = $1 AND project_id = $2))
 		LIMIT 1
-	`, floatingIPID, projectID, isAdmin(c)).Scan(&fip.ID, &fip.ProjectID, &fip.FloatingNetworkID, &fip.FloatingIPAddress,
+	`, floatingIPID, projectID, globalScope(c)).Scan(&fip.ID, &fip.ProjectID, &fip.FloatingNetworkID, &fip.FloatingIPAddress,
 		&fixedIP, &portID, &routerID, &fip.Status, &description, &fip.CreatedAt, &fip.UpdatedAt)
 
 	if errors.Is(err, database.ErrNoRows) {
@@ -391,6 +392,9 @@ func (svc *Service) GetFloatingIP(c *gin.Context) {
 	if err != nil {
 		log.Error().Err(err).Str("operation", "get_floatingip").Str("floatingip_id", floatingIPID).Msg("database error")
 		common.SendError(c, common.NewInternalServerError("failed to get floating IP"))
+		return
+	}
+	if !svc.authorize(c, targetOf(fip.ProjectID)) {
 		return
 	}
 
@@ -496,7 +500,7 @@ func errFixedIPWithoutPort() *common.OpenStackError {
 // FR-008a, research R20).
 func (svc *Service) UpdateFloatingIP(c *gin.Context) {
 	floatingIPID := c.Param("id")
-	projectID, admin := c.GetString("project_id"), isAdmin(c)
+	projectID, global := c.GetString("project_id"), globalScope(c)
 	ctx := c.Request.Context()
 
 	// Parse raw JSON to detect if port_id key is present
@@ -518,21 +522,25 @@ func (svc *Service) UpdateFloatingIP(c *gin.Context) {
 		next := fipAssociation{status: "DOWN"}
 		if newPort != "" {
 			// The floating IP's network and address, read unlocked: neither ever changes.
-			var current string
-			err := tx.QueryRow(ctx, "SELECT floating_network_id::text, floating_ip_address FROM floating_ips WHERE id::text = $1 AND "+
-				common.OwnerOrAdmin("project_id", "$2", "$3"), floatingIPID, projectID, admin).Scan(&network, &current)
+			var current, owner string
+			err := tx.QueryRow(ctx, "SELECT floating_network_id::text, floating_ip_address, COALESCE(project_id::text, '') FROM floating_ips WHERE id::text = $1 AND "+
+				common.OwnerOrAdmin("project_id", "$2", "$3"), floatingIPID, projectID, global).Scan(&network, &current, &owner)
 			if errors.Is(err, database.ErrNoRows) {
 				return common.NewNotFoundError("floating IP")
 			}
 			if err != nil {
 				return fmt.Errorf("read floating IP: %w", err)
 			}
+			// update_floatingip on the floating IP's project, before the port is looked at.
+			if err := svc.authorized(c, targetOf(owner)); err != nil {
+				return err
+			}
 			// The new port first, then its router, and only then the row (research R20): a port's
 			// deletion holds the port before it clears the floating IPs that name it, so the
 			// opposite order could deadlock with it. The router is upstream's choice (FR-028), and
-			// the fixed IP may have no other floating IP of the network (FR-029). An administrator may
-			// name any project's port (FR-058).
-			port, err := portFixedIP(ctx, tx, callerScope{project: projectID, admin: admin}, newPort, requestedFixed)
+			// the fixed IP may have no other floating IP of the network (FR-029). Only an administrator
+			// may name another project's port (FR-058, portFixedIP).
+			port, err := portFixedIP(ctx, tx, scopeOf(c), owner, newPort, requestedFixed)
 			if err != nil {
 				return err
 			}
@@ -545,12 +553,17 @@ func (svc *Service) UpdateFloatingIP(c *gin.Context) {
 			}
 			next = fipAssociation{port: nullable(newPort), fixed: nullable(port.fixedIP), router: nullable(routerID), status: "ACTIVE"}
 		}
+		var owner string
 		err := tx.QueryRow(ctx, `
-			SELECT id::text, floating_ip_address, floating_network_id::text, port_id::text, fixed_ip_address, router_id::text, COALESCE(status, '')
-			FROM floating_ips WHERE id::text = $1 AND `+common.OwnerOrAdmin("project_id", "$2", "$3")+` FOR UPDATE`, floatingIPID, projectID, admin,
-		).Scan(&id, &address, &network, &old.port, &old.fixed, &old.router, &old.status)
+			SELECT id::text, floating_ip_address, floating_network_id::text, port_id::text, fixed_ip_address, router_id::text, COALESCE(status, ''),
+			       COALESCE(project_id::text, '')
+			FROM floating_ips WHERE id::text = $1 AND `+common.OwnerOrAdmin("project_id", "$2", "$3")+` FOR UPDATE`, floatingIPID, projectID, global,
+		).Scan(&id, &address, &network, &old.port, &old.fixed, &old.router, &old.status, &owner)
 		if errors.Is(err, database.ErrNoRows) {
 			return common.NewNotFoundError("floating IP")
+		}
+		if err == nil && newPort == "" {
+			err = svc.authorized(c, targetOf(owner)) // update_floatingip, when no port was looked at first
 		}
 		if err != nil {
 			return fmt.Errorf("lock floating IP: %w", err)
@@ -731,7 +744,7 @@ func (svc *Service) DeleteFloatingIP(c *gin.Context) {
 		err := tx.QueryRow(ctx, `
 			SELECT id::text, floating_ip_address, project_id::text, floating_network_id::text, fixed_ip_address,
 			       port_id::text, router_id::text, COALESCE(status, ''), description, created_at, updated_at
-			FROM floating_ips WHERE id::text = $1 AND `+common.OwnerOrAdmin("project_id", "$2", "$3")+` FOR UPDATE`, floatingIPID, projectID, isAdmin(c),
+			FROM floating_ips WHERE id::text = $1 AND `+common.OwnerOrAdmin("project_id", "$2", "$3")+` FOR UPDATE`, floatingIPID, projectID, globalScope(c),
 		).Scan(&row.id, &row.address, &row.project, &row.network, &row.fixed, &row.port, &row.router,
 			&row.status, &row.descr, &row.created, &row.updated)
 		if errors.Is(err, database.ErrNoRows) {
@@ -739,6 +752,9 @@ func (svc *Service) DeleteFloatingIP(c *gin.Context) {
 		}
 		if err != nil {
 			return fmt.Errorf("lock floating IP: %w", err)
+		}
+		if err := svc.authorized(c, targetOf(row.project.String)); err != nil {
+			return err
 		}
 		if forwardings, err = readPortForwardings(ctx, tx, row.id); err != nil {
 			return err

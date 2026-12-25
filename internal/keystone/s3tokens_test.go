@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"github.com/cobaltcore-dev/lightstack/internal/common"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -125,6 +126,7 @@ func TestS3TokensBodyCarriesFreshAuditID(t *testing.T) {
 	for _, path := range []string{"/v3/s3tokens", "/v3/s3tokens", "/v3/ec2tokens"} {
 		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(signedS3TokensBody(access, secret)))
 		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Test-Roles", common.RoleService) // RGW's own token (identity:s3tokens_validate)
 		w := httptest.NewRecorder()
 		r.ServeHTTP(w, req)
 		if w.Code != http.StatusOK {

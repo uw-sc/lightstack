@@ -79,13 +79,22 @@ func (i Image) Current() Version {
 	panic("apiversion: Image lists no CURRENT version")
 }
 
+// BlockStorage is Block Storage in one release: its version, and how its policy reads.
+type BlockStorage struct {
+	Version
+	// EnforceNewDefaults is upstream's [oslo_policy] enforce_new_defaults (cinder/policy.py): true
+	// evaluates each rule's new default only (Hibiscus), false its new or its deprecated default
+	// (Gazpacho). The only policy difference between the two releases (SPEC-039 R6).
+	EnforceNewDefaults bool
+}
+
 // Release is one entry of the table: one OpenStack release and what each service advertises in it.
 type Release struct {
 	Name         string // "2026.2 Hibiscus"
 	Identity     Identity
 	Compute      Version
 	Network      Network
-	BlockStorage Version
+	BlockStorage BlockStorage
 	Image        Image
 	Placement    Version
 }

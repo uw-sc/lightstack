@@ -15,7 +15,7 @@ import (
 
 // GetServerDiagnostics handles GET /v2.1/servers/:id/diagnostics
 func (svc *Service) GetServerDiagnostics(c *gin.Context) {
-	instanceID, projectID, authorized := resolveServerOr404(c, svc.pool, c.Param("id"))
+	instanceID, projectID, authorized := svc.resolveServer(c, c.Param("id"))
 	if !authorized {
 		return
 	}
@@ -85,20 +85,22 @@ func (svc *Service) resolveDeletedServerForHistory(c *gin.Context, ref string) (
 	if !wantsDeletedInstanceActions(c) {
 		return "", false, nil
 	}
-	if uuid.Validate(ref) != nil {
+	parsed, err := uuid.Parse(ref)
+	if err != nil {
 		return "", false, nil
 	}
 
+	// Bound in its canonical form: PostgreSQL's uuid input refuses the urn form uuid.Parse accepts.
 	query := `SELECT DISTINCT instance_id::text FROM instance_actions
 	           WHERE instance_id = $1 AND project_id = $2`
-	args := []any{ref, c.GetString("project_id")}
+	args := []any{parsed.String(), c.GetString("project_id")}
 	if common.HasRole(c, common.RoleAdmin) {
 		query = `SELECT DISTINCT instance_id::text FROM instance_actions WHERE instance_id = $1`
-		args = []any{ref}
+		args = []any{parsed.String()}
 	}
 
 	var id string
-	err := svc.pool.QueryRow(c.Request.Context(), query, args...).Scan(&id)
+	err = svc.pool.QueryRow(c.Request.Context(), query, args...).Scan(&id)
 	if errors.Is(err, database.ErrNoRows) {
 		return "", false, nil
 	}
@@ -129,7 +131,8 @@ func (svc *Service) ListInstanceActions(c *gin.Context) {
 	// final answer here. A lookup the database could not answer is not that answer either: it
 	// is one 500, and the request ends. It used to be reported AND taken for an absent server,
 	// so a 404 or the history itself followed the 500 in the same body.
-	instanceID, _, err := targetInstance(c, svc.pool, ref)
+	instanceID, owner, err := targetInstance(c, svc.pool, ref)
+	target := projectTarget(owner)
 	switch {
 	case errors.Is(err, database.ErrNoRows):
 		// The server is not reachable as a live instance. It may still be one this
@@ -148,10 +151,15 @@ func (svc *Service) ListInstanceActions(c *gin.Context) {
 			common.SendError(c, common.NewNotFoundError("instance"))
 			return
 		}
-		instanceID = id
+		// The records found are the caller's own project's, or any project's for an
+		// administrator, whom the rule passes on any project.
+		instanceID, target = id, common.CallerTarget(c)
 	case err != nil:
 		log.Error().Err(err).Str("instance_ref", ref).Msg("instance lookup failed")
 		common.SendError(c, common.NewInternalServerError("failed to look up instance"))
+		return
+	}
+	if !svc.authorize(c, target) {
 		return
 	}
 
@@ -200,7 +208,7 @@ func (svc *Service) ListInstanceActions(c *gin.Context) {
 
 // GetInstanceAction handles GET /v2.1/servers/:id/os-instance-actions/:request_id
 func (svc *Service) GetInstanceAction(c *gin.Context) {
-	instanceID, _, authorized := resolveServerOr404(c, svc.pool, c.Param("id"))
+	instanceID, _, authorized := svc.resolveServer(c, c.Param("id"))
 	if !authorized {
 		return
 	}

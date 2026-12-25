@@ -103,6 +103,24 @@ func countRows(t *testing.T, table, project string) int {
 	return n
 }
 
+// seedTransfer offers volumeID, of sourceProject, for transfer under authKey, as a transfer create
+// leaves it: the transfer row, and the volume awaiting transfer. The row goes when the test ends.
+func seedTransfer(t *testing.T, volumeID, sourceProject, authKey string) string {
+	t.Helper()
+	id := uuid.NewString()
+	if _, err := testPool.Exec(context.Background(),
+		`INSERT INTO volume_transfers (id, volume_id, name, auth_key, source_project_id, accepted, created_at)
+		 VALUES ($1, $2, 'xfer', $3, $4, false, NOW())`,
+		id, volumeID, authKey, sourceProject); err != nil {
+		t.Fatalf("seeding transfer: %v", err)
+	}
+	markAwaitingTransfer(t, volumeID)
+	t.Cleanup(func() {
+		_, _ = testPool.Exec(context.Background(), "DELETE FROM volume_transfers WHERE id = $1", id)
+	})
+	return id
+}
+
 // quotaRouter and quotaReq wrap the package's existing newCinderTestRouter / doReq so
 // every request in this file is scoped to the quota test project without repeating the
 // header map at ~30 call sites.
@@ -183,13 +201,10 @@ func TestQuotaPerVolumeCeiling(t *testing.T) {
 	setQuotaLimit(t, "per_volume_gigabytes", 5)
 	r := quotaRouter(t)
 
+	// Upstream's VolumeSizeExceedsLimit (exception.py:632-634, volume/flows/api/create_volume.py).
 	code, body := quotaReq(r, http.MethodPost, "/v3/"+quotaProject+"/volumes", `{"volume":{"size":6}}`, quotaProject)
-	if code != http.StatusRequestEntityTooLarge {
-		t.Errorf("over-ceiling create: code=%d body=%s; want 413", code, body)
-	}
-	if !strings.Contains(body, "per_volume_gigabytes") {
-		t.Errorf("over-ceiling create: body=%s; want per_volume_gigabytes named", body)
-	}
+	assertCinderFault(t, "over-ceiling create", code, body, http.StatusRequestEntityTooLarge, "overLimit",
+		"Requested volume size 6G is larger than maximum allowed limit 5G.")
 	if code, body := quotaReq(r, http.MethodPost, "/v3/"+quotaProject+"/volumes", `{"volume":{"size":5}}`, quotaProject); code != http.StatusAccepted {
 		t.Errorf("at-ceiling create: code=%d body=%s; want 202", code, body)
 	}
@@ -385,18 +400,8 @@ func TestQuotaTransferAcceptEnforced(t *testing.T) {
 	// A volume in the other project, offered for transfer.
 	vol := seedSizedVolume(t, quotaOtherProject, 1)
 
-	transferID := uuid.NewString()
 	authKey := "secret-key"
-	if _, err := testPool.Exec(context.Background(),
-		`INSERT INTO volume_transfers (id, volume_id, name, auth_key, source_project_id, accepted, created_at)
-		 VALUES ($1, $2, 'xfer', $3, $4, false, NOW())`,
-		transferID, vol, authKey, quotaOtherProject); err != nil {
-		t.Skipf("volume_transfers not usable in this schema: %v", err)
-	}
-	markAwaitingTransfer(t, vol)
-	t.Cleanup(func() {
-		_, _ = testPool.Exec(context.Background(), "DELETE FROM volume_transfers WHERE id = $1", transferID)
-	})
+	transferID := seedTransfer(t, vol, quotaOtherProject, authKey)
 	r := quotaRouter(t)
 
 	code, resp := quotaReq(r, http.MethodPost, "/v3/"+quotaProject+"/os-volume-transfer/"+transferID+"/accept",
@@ -694,22 +699,9 @@ func TestQuotaConcurrentTransferAccepts(t *testing.T) {
 	type xfer struct{ id, key string }
 	xfers := make([]xfer, 4)
 	for i := range xfers {
-		vol := seedSizedVolume(t, quotaOtherProject, 1)
-		id, key := uuid.NewString(), fmt.Sprintf("key-%d", i)
-		if _, err := testPool.Exec(context.Background(),
-			`INSERT INTO volume_transfers (id, volume_id, name, auth_key, source_project_id, accepted, created_at)
-			 VALUES ($1, $2, 'xfer', $3, $4, false, NOW())`,
-			id, vol, key, quotaOtherProject); err != nil {
-			t.Skipf("volume_transfers not usable in this schema: %v", err)
-		}
-		markAwaitingTransfer(t, vol)
-		xfers[i] = xfer{id, key}
+		key := fmt.Sprintf("key-%d", i)
+		xfers[i] = xfer{seedTransfer(t, seedSizedVolume(t, quotaOtherProject, 1), quotaOtherProject, key), key}
 	}
-	t.Cleanup(func() {
-		for _, x := range xfers {
-			_, _ = testPool.Exec(context.Background(), "DELETE FROM volume_transfers WHERE id = $1", x.id)
-		}
-	})
 	r := quotaRouter(t)
 
 	codes := make([]int, len(xfers))
@@ -773,5 +765,30 @@ func TestQuotaExceededErrorMessage(t *testing.T) {
 	}
 	if err.QuotaResource() != "gigabytes" {
 		t.Errorf("QuotaResource() = %q; want the resource name", err.QuotaResource())
+	}
+}
+
+// os-extend checks the per-volume ceiling against the new size before the gigabytes it adds
+// (volume/api.py _extend: per_volume_gigabytes, then gigabytes): an extend past it is refused, 413,
+// whatever the project's total allowance, and leaves the volume as it was.
+func TestQuotaExtendPerVolumeCeiling(t *testing.T) {
+	requireDB(t)
+	seedQuotaProject(t)
+	setQuotaLimit(t, "gigabytes", 10000)
+	setQuotaLimit(t, "per_volume_gigabytes", 5)
+	r := quotaRouter(t)
+	volume := seedSizedVolume(t, quotaProject, 1)
+	path := "/v3/" + quotaProject + "/volumes/" + volume + "/action"
+
+	// Upstream's VolumeSizeExceedsLimit (volume/api.py _extend, exception.py:632-634).
+	code, body := quotaReq(r, http.MethodPost, path, `{"os-extend": {"new_size": 6}}`, quotaProject)
+	assertCinderFault(t, "extend past the ceiling", code, body, http.StatusRequestEntityTooLarge, "overLimit",
+		"Requested volume size 6G is larger than maximum allowed limit 5G.")
+	var size int
+	if err := testPool.QueryRow(context.Background(), "SELECT size_gb FROM volumes WHERE id = $1", volume).Scan(&size); err != nil || size != 1 {
+		t.Errorf("volume after the refused extend: size %d (%v); want 1", size, err)
+	}
+	if code, body := quotaReq(r, http.MethodPost, path, `{"os-extend": {"new_size": 5}}`, quotaProject); code != http.StatusAccepted {
+		t.Errorf("extend to the ceiling: code=%d body=%s; want 202", code, body)
 	}
 }

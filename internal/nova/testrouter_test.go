@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/cobaltcore-dev/lightstack/internal/common/policytest"
 	"github.com/cobaltcore-dev/lightstack/internal/database"
 	"github.com/gin-gonic/gin"
 )
@@ -44,9 +45,7 @@ func testAuthMiddleware() gin.HandlerFunc {
 		if u := c.GetHeader("X-Test-User"); u != "" {
 			c.Set("user_id", u)
 		}
-		if roles := c.GetHeader("X-Test-Roles"); roles != "" {
-			c.Set("roles", strings.Split(roles, ","))
-		}
+		c.Set("roles", policytest.HeaderRoles(c))
 	}
 }
 

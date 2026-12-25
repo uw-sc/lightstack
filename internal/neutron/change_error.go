@@ -8,11 +8,15 @@ import (
 	"github.com/rs/zerolog/log"
 )
 
-// sendChangeError answers a request whose change failed: a refusal (*common.OpenStackError) as it is,
+// sendChangeError answers a request whose change failed: nothing more for a policy refusal (errRefused),
+// which is answered already; a refusal (*common.OpenStackError) as it is,
 // anything else as 500 "failed to <operation> <resource>", logged with the request's path. A handler's
 // failure ends here, directly or through a helper that first maps errors of its own
 // (sendFloatingIPStoreError, sendRuleStoreError, sendPortChangeError).
 func sendChangeError(c *gin.Context, err error, operation, resource string) {
+	if errors.Is(err, errRefused) {
+		return // the policy's refusal is answered
+	}
 	var refusal *common.OpenStackError
 	if errors.As(err, &refusal) {
 		common.SendError(c, refusal)

@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/cobaltcore-dev/lightstack/internal/common/policytest"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 
@@ -51,9 +52,7 @@ func newNoHypervisorServiceAndRouter(t *testing.T, mgr *hypervisor.VMManager) (*
 		if u := c.GetHeader("X-Test-User"); u != "" {
 			c.Set("user_id", u)
 		}
-		if roles := c.GetHeader("X-Test-Roles"); roles != "" {
-			c.Set("roles", strings.Split(roles, ","))
-		}
+		c.Set("roles", policytest.HeaderRoles(c))
 	})
 	svc.RegisterRoutes(&r.RouterGroup)
 	return svc, r

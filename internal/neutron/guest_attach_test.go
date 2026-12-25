@@ -88,7 +88,7 @@ func TestGuestAttachRuleMatchesUpstreamAndBothPathsAgree(t *testing.T) {
 				want = tc.admin
 			}
 			preErr := svc.NetworkUsableBy(ctx, netID, seededProjectID, admin)
-			_, allocErr := svc.AllocatePortForInstance(ctx, InstancePort{NetworkID: netID, ProjectID: seededProjectID, InstanceID: uuid.New().String(), SecurityGroupIDs: nil, CopyGroupsFrom: "", Admin: admin})
+			_, allocErr := svc.AllocatePortForInstance(ctx, InstancePort{NetworkID: netID, ProjectID: seededProjectID, InstanceID: uuid.New().String(), SecurityGroupIDs: nil, CopyGroupsFrom: "", MayAttachExternal: admin})
 
 			for _, got := range []struct {
 				path string
@@ -151,7 +151,7 @@ func TestAllocationFailuresMarkWhatATenantMaySee(t *testing.T) {
 		{"no subnet", noSubnet},
 		{"unshared external network", foreignExternal},
 	} {
-		_, err := svc.AllocatePortForInstance(ctx, InstancePort{NetworkID: tc.networkID, ProjectID: seededProjectID, InstanceID: uuid.New().String(), SecurityGroupIDs: nil, CopyGroupsFrom: "", Admin: false})
+		_, err := svc.AllocatePortForInstance(ctx, InstancePort{NetworkID: tc.networkID, ProjectID: seededProjectID, InstanceID: uuid.New().String(), SecurityGroupIDs: nil, CopyGroupsFrom: "", MayAttachExternal: false})
 		var visible tenantMessager
 		if !errors.As(err, &visible) {
 			t.Errorf("%s: %v is not marked fit for the tenant; it is a condition they can act on", tc.name, err)
@@ -170,7 +170,7 @@ func TestAllocationFailuresMarkWhatATenantMaySee(t *testing.T) {
 	}{
 		{"pre-flight", svc.NetworkUsableBy(cancelled, noSubnet, seededProjectID, false)},
 		{"allocation", func() error {
-			_, err := svc.AllocatePortForInstance(cancelled, InstancePort{NetworkID: noSubnet, ProjectID: seededProjectID, InstanceID: uuid.New().String(), SecurityGroupIDs: nil, CopyGroupsFrom: "", Admin: false})
+			_, err := svc.AllocatePortForInstance(cancelled, InstancePort{NetworkID: noSubnet, ProjectID: seededProjectID, InstanceID: uuid.New().String(), SecurityGroupIDs: nil, CopyGroupsFrom: "", MayAttachExternal: false})
 			return err
 		}()},
 	} {

@@ -44,10 +44,10 @@ func TestCredentialRolesAreAtomic(t *testing.T) {
 	})
 	svc := NewService(failCredentialDB{testPool}, testRelease, nil)
 	r := gin.New()
-	r.POST("/users/:id/application_credentials", func(c *gin.Context) {
+	svc.RegisterRoutes(&r.RouterGroup, func(c *gin.Context) {
 		c.Set("user_id", userID)
 		c.Set("roles", []string{roleID})
-	}, svc.CreateApplicationCredential)
+	}, passBody)
 	payload := func(roles []map[string]string) string {
 		b, err := json.Marshal(map[string]any{"application_credential": map[string]any{"name": name, "roles": roles}})
 		if err != nil {
@@ -55,7 +55,7 @@ func TestCredentialRolesAreAtomic(t *testing.T) {
 		}
 		return string(b)
 	}
-	path := "/users/" + userID + "/application_credentials"
+	path := "/v3/users/" + userID + "/application_credentials"
 	body := payload([]map[string]string{{"id": roleID}})
 	if code, resp := doReqBody(r, http.MethodPost, path, body, nil); code != 500 {
 		t.Fatalf("injected role failure: %d %s", code, resp)

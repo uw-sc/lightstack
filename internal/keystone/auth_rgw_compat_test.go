@@ -6,10 +6,13 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/cobaltcore-dev/lightstack/internal/common"
+	"github.com/cobaltcore-dev/lightstack/internal/common/policytest"
 	"github.com/gin-gonic/gin"
 	"github.com/golang-jwt/jwt/v5"
 )
@@ -44,14 +47,12 @@ func newRGWCompatRouter(rgwCompat bool) *gin.Engine {
 	authSvc := NewAuthService(testPool, rgwCompatTestSecret, time.Hour)
 	authSvc.SetRGWCompatTenantIDs(rgwCompat)
 	NewService(testPool, testRelease, authSvc).RegisterRoutes(&r.RouterGroup, func(c *gin.Context) {
-		if roles := c.GetHeader("X-Test-Roles"); roles != "" {
-			c.Set("roles", strings.Split(roles, ","))
-		}
+		c.Set("roles", policytest.HeaderRoles(c))
 		if uid := c.GetHeader("X-Test-User"); uid != "" {
 			c.Set("user_id", uid)
 		}
 		c.Next()
-	})
+	}, passBody)
 	return r
 }
 
@@ -178,11 +179,13 @@ func decodeTokenBody(t *testing.T, w *httptest.ResponseRecorder) tokenResponseBo
 }
 
 // getToken issues GET /v3/auth/tokens (token validation) with X-Subject-Token
-// — the call Ceph RGW's Swift keystone engine makes for every user token.
+// — the call Ceph RGW's Swift keystone engine makes for every user token, as a
+// service (identity:validate_token, SPEC-039).
 func getToken(t *testing.T, r *gin.Engine, token string) *httptest.ResponseRecorder {
 	t.Helper()
 	req := httptest.NewRequest(http.MethodGet, "/v3/auth/tokens", nil)
 	req.Header.Set("X-Subject-Token", token)
+	req.Header.Set("X-Test-Roles", common.RoleService)
 	w := httptest.NewRecorder()
 	r.ServeHTTP(w, req)
 	return w
@@ -479,10 +482,16 @@ func TestTokenProjectIDRGWCompatValidation(t *testing.T) {
 			if len(body.Token.Roles) == 0 {
 				t.Fatal("validation response missing roles (mandatory for Ceph RGW)")
 			}
+			// member and the reader it implies (SPEC-039 R1), each named as its id.
+			var names []string
 			for _, role := range body.Token.Roles {
-				if role.Name != "member" || role.ID != "member" {
-					t.Errorf("token.roles entry = %+v, want {id: member, name: member}", role)
+				if role.ID != role.Name {
+					t.Errorf("token.roles entry = %+v, want the name as the id", role)
 				}
+				names = append(names, role.Name)
+			}
+			if !slices.Equal(names, []string{"member", "reader"}) {
+				t.Errorf("token.roles = %v, want [member reader]", names)
 			}
 
 			// The catalog keeps the CANONICAL project id (template endpoint).
@@ -662,10 +671,11 @@ func TestTokenTimestampsAreUTC(t *testing.T) {
 
 // TestValidateTokenRejectsMissingExpiry: Keystone tokens always carry an
 // expiry; the JWT library only enforces exp when the claim is present, so a
-// signed token without one must be rejected up front (401) instead of
-// validating and rendering an empty expires_at — mandatory for Ceph RGW's
-// TokenEnvelope decoder. Covers the GET validation and the token re-scope
-// path (both route through AuthService.ValidateToken).
+// signed token without one must be rejected up front instead of validating and
+// rendering an empty expires_at — mandatory for Ceph RGW's TokenEnvelope
+// decoder. Covers the GET validation (a subject that does not validate is one
+// upstream cannot find: 404) and the token re-scope path (401); both route
+// through AuthService.ValidateToken.
 func TestValidateTokenRejectsMissingExpiry(t *testing.T) {
 	r := newRGWCompatRouter(false)
 	token := mintTestToken(t, &TokenClaims{
@@ -674,8 +684,8 @@ func TestValidateTokenRejectsMissingExpiry(t *testing.T) {
 	})
 
 	w := getToken(t, r, token)
-	if w.Code != http.StatusUnauthorized {
-		t.Errorf("GET /v3/auth/tokens with exp-less token: code=%d body=%s, want %d", w.Code, w.Body.String(), http.StatusUnauthorized)
+	if w.Code != http.StatusNotFound {
+		t.Errorf("GET /v3/auth/tokens with exp-less token: code=%d body=%s, want %d", w.Code, w.Body.String(), http.StatusNotFound)
 	}
 
 	rescope := postTokens(t, r, tokenAuthBody(token, rgwCompatProjectID))
@@ -684,8 +694,8 @@ func TestValidateTokenRejectsMissingExpiry(t *testing.T) {
 	}
 }
 
-// TestValidateTokenRejectsExpired: expired tokens fail validation (401) on
-// the GET validation and re-scope paths — jwt/v5 enforces exp when present.
+// TestValidateTokenRejectsExpired: expired tokens fail validation on the GET
+// validation (404) and re-scope (401) paths — jwt/v5 enforces exp when present.
 func TestValidateTokenRejectsExpired(t *testing.T) {
 	r := newRGWCompatRouter(false)
 	token := mintTestToken(t, &TokenClaims{
@@ -698,8 +708,8 @@ func TestValidateTokenRejectsExpired(t *testing.T) {
 	})
 
 	w := getToken(t, r, token)
-	if w.Code != http.StatusUnauthorized {
-		t.Errorf("GET /v3/auth/tokens with expired token: code=%d body=%s, want %d", w.Code, w.Body.String(), http.StatusUnauthorized)
+	if w.Code != http.StatusNotFound {
+		t.Errorf("GET /v3/auth/tokens with expired token: code=%d body=%s, want %d", w.Code, w.Body.String(), http.StatusNotFound)
 	}
 
 	rescope := postTokens(t, r, tokenAuthBody(token, rgwCompatProjectID))
@@ -709,7 +719,8 @@ func TestValidateTokenRejectsExpired(t *testing.T) {
 }
 
 // TestValidateTokenDeadScopeIsRefused: once the token's project row is gone, the token no longer
-// validates (401), as upstream Keystone stops validating a deleted project's tokens. A project's
+// validates (GET /v3/auth/tokens 404, re-scope 401), as upstream Keystone stops validating a deleted
+// project's tokens. A project's
 // deletion leaves its resources (SPEC-035 FR-026), so a token that kept validating could create more
 // in a project that no longer exists; the auth middleware of every service validates the same way.
 func TestValidateTokenDeadScopeIsRefused(t *testing.T) {
@@ -731,8 +742,8 @@ func TestValidateTokenDeadScopeIsRefused(t *testing.T) {
 		t.Fatalf("delete project: %v", err)
 	}
 
-	if w := getToken(t, r, tokenString); w.Code != http.StatusUnauthorized {
-		t.Errorf("GET /v3/auth/tokens (deleted project): code=%d body=%s; want 401", w.Code, w.Body.String())
+	if w := getToken(t, r, tokenString); w.Code != http.StatusNotFound {
+		t.Errorf("GET /v3/auth/tokens (deleted project): code=%d body=%s; want 404", w.Code, w.Body.String())
 	}
 	if rescope := postTokens(t, r, tokenAuthBody(tokenString, rgwCompatProjectID)); rescope.Code != http.StatusUnauthorized {
 		t.Errorf("token re-scope (deleted project): code=%d body=%s; want 401", rescope.Code, rescope.Body.String())
@@ -968,13 +979,12 @@ func TestRenderS3TokenTenantEncoding(t *testing.T) {
 	})
 }
 
-// TestValidateTokenDeadUserOmitsUser: a token whose user row is gone must
-// omit the user key from the validation envelope — the exact mirror of the
-// dead-scope handling. Ceph RGW's envelope parser requires a user, so the
-// token is dead for it; the rendered identity never outlives the identity
-// row. The JWT itself stays valid (signature + expiry), so the status is
-// still 200 — only the envelope fails closed.
-func TestValidateTokenDeadUserOmitsUser(t *testing.T) {
+// TestValidateTokenDeadUserIsNotFound: a scoped token whose user row is gone
+// no longer validates. Its role assignments died with the user, so the token
+// has no access to its project and validating it finds nothing (404), as
+// upstream's _validate_project_scope; the rendered identity never outlives
+// the identity row.
+func TestValidateTokenDeadUserIsNotFound(t *testing.T) {
 	requireDB(t)
 	seedRGWCompatFixtures(t)
 	ctx := context.Background()
@@ -1024,24 +1034,8 @@ func TestValidateTokenDeadUserOmitsUser(t *testing.T) {
 		t.Fatalf("delete user: %v", err)
 	}
 
-	w := getToken(t, r, token)
-	if w.Code != http.StatusOK {
-		t.Fatalf("GET /v3/auth/tokens (dead user): code=%d body=%s", w.Code, w.Body.String())
-	}
-	var raw struct {
-		Token map[string]any `json:"token"`
-	}
-	if err := json.Unmarshal(w.Body.Bytes(), &raw); err != nil {
-		t.Fatalf("decode raw validation response: %v", err)
-	}
-	if _, ok := raw.Token["user"]; ok {
-		t.Error("dead user: validation response carries a user key")
-	}
-	if _, ok := raw.Token["roles"]; ok {
-		t.Error("dead user: validation response carries a roles key (the assignments died with the user)")
-	}
-	if _, ok := raw.Token["project"]; !ok {
-		t.Error("dead user: validation response should still carry the (alive) project key")
+	if w := getToken(t, r, token); w.Code != http.StatusNotFound {
+		t.Errorf("GET /v3/auth/tokens (dead user): code=%d body=%s; want 404", w.Code, w.Body.String())
 	}
 }
 
@@ -1128,8 +1122,8 @@ func TestValidateTokenDisabledUserOmitsUser(t *testing.T) {
 }
 
 // TestValidateTokenDisabledProjectIsRefused: disabling the scope project takes effect on validation
-// immediately — the issue paths reject disabled projects with 401, and so does validation of a token
-// already issued for it, as upstream Keystone's (SPEC-035, as for a deleted project).
+// immediately — the issue paths reject disabled projects with 401, and validation of a token already
+// issued for it no longer finds it (404), as upstream Keystone's (SPEC-035, as for a deleted project).
 func TestValidateTokenDisabledProjectIsRefused(t *testing.T) {
 	requireDB(t)
 	seedRGWCompatFixtures(t)
@@ -1184,8 +1178,8 @@ func TestValidateTokenDisabledProjectIsRefused(t *testing.T) {
 		t.Fatalf("disable project: %v", err)
 	}
 
-	if w := getToken(t, r, token); w.Code != http.StatusUnauthorized {
-		t.Errorf("GET /v3/auth/tokens (disabled project): code=%d body=%s; want 401", w.Code, w.Body.String())
+	if w := getToken(t, r, token); w.Code != http.StatusNotFound {
+		t.Errorf("GET /v3/auth/tokens (disabled project): code=%d body=%s; want 404", w.Code, w.Body.String())
 	}
 }
 
@@ -1255,10 +1249,10 @@ func TestTokenMethodsAreServerRecorded(t *testing.T) {
 }
 
 // TestValidateTokenRoleRevocation: revoking the role assignment takes effect
-// on the validation envelope immediately — roles are re-read live from the
-// role assignments, not replayed from the JWT claims. Ceph RGW requires a
-// non-empty roles list, so a fully revoked scoped token is dead for it, while
-// the user and project keys stay rendered.
+// on validation immediately — roles are re-read live from the role
+// assignments, not replayed from the JWT claims. A scoped token left with no
+// role on its project has no access to it, so validating it finds nothing
+// (404), as upstream's _validate_project_scope.
 func TestValidateTokenRoleRevocation(t *testing.T) {
 	requireDB(t)
 	seedRGWCompatFixtures(t)
@@ -1283,26 +1277,7 @@ func TestValidateTokenRoleRevocation(t *testing.T) {
 		t.Fatalf("revoke role assignment: %v", err)
 	}
 
-	w := getToken(t, r, tokenString)
-	if w.Code != http.StatusOK {
-		t.Fatalf("GET /v3/auth/tokens: code=%d body=%s", w.Code, w.Body.String())
-	}
-	if body := decodeValidationBody(t, w); len(body.Token.Roles) != 0 {
-		t.Errorf("revoked roles still render: %v, want none (live read, fail closed)", body.Token.Roles)
-	}
-	var raw struct {
-		Token map[string]any `json:"token"`
-	}
-	if err := json.Unmarshal(w.Body.Bytes(), &raw); err != nil {
-		t.Fatalf("decode raw validation response: %v", err)
-	}
-	if _, ok := raw.Token["roles"]; ok {
-		t.Error("revoked roles: validation response carries a roles key")
-	}
-	if _, ok := raw.Token["project"]; !ok {
-		t.Error("revocation: the project key should stay (only the assignment died)")
-	}
-	if _, ok := raw.Token["user"]; !ok {
-		t.Error("revocation: the user key should stay (the user is alive)")
+	if w := getToken(t, r, tokenString); w.Code != http.StatusNotFound {
+		t.Errorf("GET /v3/auth/tokens: code=%d body=%s; want 404 (no role left on the project)", w.Code, w.Body.String())
 	}
 }

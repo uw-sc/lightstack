@@ -2,13 +2,22 @@ package cinder
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
+	"os"
 	"slices"
 	"testing"
 	"time"
 
+	"github.com/cobaltcore-dev/lightstack/internal/database"
+	"github.com/cobaltcore-dev/lightstack/internal/database/dbtest"
 	"github.com/cobaltcore-dev/lightstack/internal/reservation"
+	"github.com/cobaltcore-dev/lightstack/pkg/paths"
+	"github.com/cobaltcore-dev/lightstack/pkg/storage"
+	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 )
 
@@ -345,4 +354,339 @@ func TestHeartbeatRestoresADeletedRegistration(t *testing.T) {
 	if status, _, _, _, _ := reservedVolume(t, created); status != "available" {
 		t.Errorf("the create finished %q; want available", status)
 	}
+}
+
+// SPEC-039 US6, FR-015a, R16 (constitution Article II, the reservation exception's fourth limit): a
+// create whose own undo failed leaves its row creating under this process's reservation. This
+// process's next sweep completes the removal — the row, compare-and-set on creating and this
+// process's reservation, then the backing — and never touches a row a request still holds, nor one
+// that left creating meanwhile.
+
+// leftoverKind is a resource whose create reserves a row: volumes, or snapshots of a volume.
+type leftoverKind struct {
+	table string // also the quota resource that counts it
+	// abandon is the create's undo; deleted the fake backing's record of what was removed.
+	abandon func(svc *Service, ctx context.Context, volumeID, id string)
+	deleted func(f *fakeBacking) []string
+}
+
+var leftoverKinds = []leftoverKind{
+	{"volumes",
+		func(svc *Service, ctx context.Context, _, id string) { svc.abandonVolume(ctx, id) },
+		func(f *fakeBacking) []string { return f.calls(&f.deleted) }},
+	{"snapshots",
+		func(svc *Service, ctx context.Context, volumeID, id string) { svc.abandonSnapshot(ctx, volumeID, id) },
+		func(f *fakeBacking) []string { return f.calls(&f.deletedSnapshots) }},
+}
+
+// reservedRow seeds a 1 GiB row of kind in status, reserved by svc's own process as its create
+// reserves one; a snapshot is of volumeID.
+func reservedRow(t *testing.T, svc *Service, kind leftoverKind, project, volumeID, status string) string {
+	t.Helper()
+	id := uuid.NewString()
+	query := `INSERT INTO volumes (id, name, project_id, user_id, size_gb, status, reserved_by, reserved_owner)
+		 VALUES ($1, 'spec039-leftover', $2, $3, 1, $4, $5, $6)`
+	args := []any{id, project, seededUserID, status, svc.owner.Node, svc.owner.ID}
+	if kind.table == "snapshots" {
+		query = `INSERT INTO snapshots (id, name, project_id, volume_id, size_gb, status, reserved_by, reserved_owner)
+		 VALUES ($1, 'spec039-leftover', $2, $3, 1, $4, $5, $6)`
+		args[2] = volumeID
+	}
+	if _, err := testPool.Exec(context.Background(), query, args...); err != nil {
+		t.Fatalf("seed a %s row: %v", kind.table, err)
+	}
+	return id
+}
+
+// rowStatus is a row's status, or "" when it is gone.
+func rowStatus(t *testing.T, table, id string) string {
+	t.Helper()
+	var status string
+	err := testPool.QueryRow(context.Background(), "SELECT status FROM "+table+" WHERE id = $1", id).Scan(&status)
+	if errors.Is(err, database.ErrNoRows) {
+		return ""
+	}
+	if err != nil {
+		t.Fatalf("read %s %s: %v", table, id, err)
+	}
+	return status
+}
+
+// lockWaitPool is a handle on the test database whose statements give up on a row lock another
+// transaction holds: on SQLite the test pool itself, after the busy timeout (database.LockWait); on
+// PostgreSQL a pool of its own with a short lock_timeout, standing in for a lock held past any wait.
+func lockWaitPool(t *testing.T) database.DB {
+	t.Helper()
+	if testPool.Backend() != database.Postgres {
+		return testPool
+	}
+	u, err := url.Parse(dbtest.URL())
+	if err != nil {
+		t.Fatalf("parse the test database URL: %v", err)
+	}
+	q := u.Query()
+	q.Set("lock_timeout", "200")
+	u.RawQuery = q.Encode()
+	db, err := database.Open(context.Background(), u.String(), database.Options{})
+	if err != nil {
+		t.Fatalf("open the test database with a lock_timeout: %v", err)
+	}
+	t.Cleanup(db.Close)
+	return db
+}
+
+// holdRowLock takes the write lock on a row of table — on SQLite the whole database's — in an open
+// transaction on the test pool, and returns its release.
+func holdRowLock(t *testing.T, table, id string) (release func()) {
+	t.Helper()
+	ctx := context.Background()
+	tx, err := testPool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin: %v", err)
+	}
+	var status string
+	if err := tx.QueryRow(ctx, "SELECT status FROM "+table+" WHERE id = $1 FOR UPDATE", id).Scan(&status); err != nil {
+		_ = tx.Rollback(ctx)
+		t.Fatalf("lock %s %s: %v", table, id, err)
+	}
+	return func() { _ = tx.Rollback(context.Background()) }
+}
+
+// count is how often id appears in ids.
+func count(ids []string, id string) int {
+	n := 0
+	for _, x := range ids {
+		if x == id {
+			n++
+		}
+	}
+	return n
+}
+
+// An undo that cannot remove its row — another transaction holds the row's lock past the wait —
+// leaves it creating. This process's next sweep removes it and its backing, and the project's usage
+// no longer counts it; a row an administrator reset to error, and a finalised one, are left with
+// their backing.
+func TestSweepCompletesAFailedUndo(t *testing.T) {
+	requireDB(t)
+	for _, kind := range leftoverKinds {
+		t.Run(kind.table, func(t *testing.T) {
+			ctx := context.Background()
+			project := cinderProject(t, nil)
+			fake := &fakeBacking{}
+			svc, _ := backingRouter(t, fake, "undo-"+uuid.NewString()[:8])
+			svc.pool = lockWaitPool(t)
+			volumeID := ""
+			if kind.table == "snapshots" {
+				volumeID = seedAvailableVolume(t, project)
+			}
+			leftover := reservedRow(t, svc, kind, project, volumeID, "creating")
+			reset := reservedRow(t, svc, kind, project, volumeID, "error") // an administrator's os-reset_status
+			finalised := reservedRow(t, svc, kind, project, volumeID, "available")
+
+			release := holdRowLock(t, kind.table, leftover)
+			kind.abandon(svc, ctx, volumeID, leftover)
+			release()
+			if status := rowStatus(t, kind.table, leftover); status != "creating" {
+				t.Fatalf("after an undo that could not remove its row, the row is %q; want creating (the case under test)", status)
+			}
+			before, err := cinderQuotaUsage(ctx, testPool, project)
+			if err != nil {
+				t.Fatal(err)
+			}
+			removed := count(kind.deleted(fake), leftover)
+
+			svc.owner.Sweep(ctx, svc.SweepInterruptedReservations)
+
+			if status := rowStatus(t, kind.table, leftover); status != "" {
+				t.Errorf("the leftover row is %q after this process's sweep; want it removed", status)
+			}
+			if n := count(kind.deleted(fake), leftover); n != removed+1 {
+				t.Errorf("the sweep removed the leftover's backing %d times; want once", n-removed)
+			}
+			after, err := cinderQuotaUsage(ctx, testPool, project)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, resource := range []string{kind.table, "gigabytes"} {
+				if after[resource] != before[resource]-1 {
+					t.Errorf("%s usage is %d after the sweep; want %d, the leftover no longer counted", resource, after[resource], before[resource]-1)
+				}
+			}
+			for id, want := range map[string]string{reset: "error", finalised: "available"} {
+				if status := rowStatus(t, kind.table, id); status != want {
+					t.Errorf("the %s row is %q after the sweep; want it left %s", want, status, want)
+				}
+				if slices.Contains(kind.deleted(fake), id) {
+					t.Errorf("the sweep removed the backing of the %s row; want it kept", want)
+				}
+			}
+		})
+	}
+}
+
+// A row a request of this process holds is never swept, whatever its status says; once the hold is
+// released, the next sweep removes it.
+func TestSweepLeavesAHeldCreate(t *testing.T) {
+	requireDB(t)
+	for _, kind := range leftoverKinds {
+		t.Run(kind.table, func(t *testing.T) {
+			ctx := context.Background()
+			project := cinderProject(t, nil)
+			fake := &fakeBacking{}
+			svc, _ := backingRouter(t, fake, "held-"+uuid.NewString()[:8])
+			volumeID := ""
+			if kind.table == "snapshots" {
+				volumeID = seedAvailableVolume(t, project)
+			}
+			held := reservedRow(t, svc, kind, project, volumeID, "creating")
+
+			release := svc.creates.Hold(held)
+			svc.owner.Sweep(ctx, svc.SweepInterruptedReservations)
+			if status := rowStatus(t, kind.table, held); status != "creating" {
+				t.Errorf("the held row is %q after the sweep; want it left creating", status)
+			}
+			if slices.Contains(kind.deleted(fake), held) {
+				t.Errorf("the sweep removed the backing of a held row")
+			}
+
+			release()
+			svc.owner.Sweep(ctx, svc.SweepInterruptedReservations)
+			if status := rowStatus(t, kind.table, held); status != "" {
+				t.Errorf("the row is %q after its hold was released and the sweep ran; want it removed", status)
+			}
+		})
+	}
+}
+
+// The constitution's stub-and-real gate: with the real local backing, the sweep removes a leftover
+// volume's row and its file.
+func TestSweepRemovesALeftoverLocalVolume(t *testing.T) {
+	requireDB(t)
+	base := paths.Base()
+	paths.SetBase(t.TempDir())
+	t.Cleanup(func() { paths.SetBase(base) })
+	project := cinderProject(t, nil)
+	svc, _ := backingRouter(t, &fakeBacking{}, "local-"+uuid.NewString()[:8])
+	svc.cephClient = storage.NewCephClient("local", "", "")
+	leftover := reservedRow(t, svc, leftoverKinds[0], project, "", "creating")
+	file := storage.LocalVolumePath(leftover)
+	if err := os.WriteFile(file, []byte("a leftover backing"), 0o600); err != nil {
+		t.Fatalf("write the leftover's backing under %s: %v", storage.LocalVolumeDir(), err)
+	}
+
+	svc.owner.Sweep(context.Background(), svc.SweepInterruptedReservations)
+
+	if status := rowStatus(t, "volumes", leftover); status != "" {
+		t.Errorf("the leftover volume is %q after the sweep; want it removed", status)
+	}
+	if _, err := os.Stat(file); !os.IsNotExist(err) {
+		t.Errorf("the leftover's file %s survives the sweep (%v); want it removed", file, err)
+	}
+}
+
+// createdThroughAPI creates a row of kind through the API as project's administrator — a snapshot of
+// volumeID — and returns its id.
+func createdThroughAPI(t *testing.T, r *gin.Engine, kind leftoverKind, project, volumeID string) string {
+	t.Helper()
+	member, body := "volume", volumeCreateBody("spec039-finished", "")
+	if kind.table == "snapshots" {
+		member, body = "snapshot", fmt.Sprintf(`{"snapshot":{"volume_id":%q}}`, volumeID)
+	}
+	code, resp := doReq(r, http.MethodPost, "/v3/"+kind.table, body, cinderAuthHdr(project, seededUserID))
+	if code != http.StatusAccepted {
+		t.Fatalf("create a %s = %d %s; want 202", member, code, resp)
+	}
+	var out map[string]struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal([]byte(resp), &out); err != nil || out[member].ID == "" {
+		t.Fatalf("no %s id in %s (%v)", member, resp, err)
+	}
+	return out[member].ID
+}
+
+// reservationOf is a row's reserved_by and reserved_owner.
+func reservationOf(t *testing.T, table, id string) (by, owner *string) {
+	t.Helper()
+	if err := testPool.QueryRow(context.Background(),
+		"SELECT reserved_by, reserved_owner FROM "+table+" WHERE id = $1", id).Scan(&by, &owner); err != nil {
+		t.Fatalf("read the reservation of %s %s: %v", table, id, err)
+	}
+	return by, owner
+}
+
+// Review SRC-1: a create that finished releases its reservation, as the image upload's finalise does.
+// The row is no create's any more, so no sweep — of this process or a successor — may take it for one.
+func TestFinishedCreateReleasesItsReservation(t *testing.T) {
+	requireDB(t)
+	for _, kind := range leftoverKinds {
+		t.Run(kind.table, func(t *testing.T) {
+			project := cinderProject(t, nil)
+			_, r := backingRouter(t, &fakeBacking{}, "done-"+uuid.NewString()[:8])
+			volumeID := ""
+			if kind.table == "snapshots" {
+				volumeID = seedAvailableVolume(t, project)
+			}
+			id := createdThroughAPI(t, r, kind, project, volumeID)
+			if by, owner := reservationOf(t, kind.table, id); by != nil || owner != nil {
+				t.Errorf("the finished create still holds its reservation (reserved_by %v, reserved_owner %v); want both NULL",
+					deref(by), deref(owner))
+			}
+		})
+	}
+}
+
+// Review SRC-1: an administrator's os-reset_status disarms the cleanup of the row it resets, as
+// upstream's _reset_status destroys the row's cleanup worker (api/contrib/admin_actions.py). A row reset
+// to creating — a finished one, or a leftover whose undo failed — is kept by this process's next sweep,
+// with its backing.
+func TestSweepLeavesARowResetToCreating(t *testing.T) {
+	requireDB(t)
+	for _, kind := range leftoverKinds {
+		t.Run(kind.table, func(t *testing.T) {
+			ctx := context.Background()
+			project := cinderProject(t, nil)
+			fake := &fakeBacking{}
+			svc, r := backingRouter(t, fake, "reset-"+uuid.NewString()[:8])
+			volumeID := ""
+			if kind.table == "snapshots" {
+				volumeID = seedAvailableVolume(t, project)
+			}
+			rows := map[string]string{
+				"finished": createdThroughAPI(t, r, kind, project, volumeID),
+				"leftover": reservedRow(t, svc, kind, project, volumeID, "creating"),
+			}
+			for what, id := range rows {
+				code, body := doReq(r, http.MethodPost, "/v3/"+kind.table+"/"+id+"/action",
+					`{"os-reset_status":{"status":"creating"}}`, cinderAuthHdr(project, seededUserID))
+				if code != http.StatusAccepted {
+					t.Fatalf("reset the %s row to creating = %d %s; want 202", what, code, body)
+				}
+				if by, owner := reservationOf(t, kind.table, id); by != nil || owner != nil {
+					t.Errorf("the reset %s row still holds a reservation (reserved_by %v, reserved_owner %v); want both NULL",
+						what, deref(by), deref(owner))
+				}
+			}
+
+			svc.owner.Sweep(ctx, svc.SweepInterruptedReservations)
+
+			for what, id := range rows {
+				if status := rowStatus(t, kind.table, id); status != "creating" {
+					t.Errorf("the %s row reset to creating is %q after the sweep; want it kept creating", what, status)
+				}
+				if slices.Contains(kind.deleted(fake), id) {
+					t.Errorf("the sweep removed the backing of the %s row reset to creating; want it kept", what)
+				}
+			}
+		})
+	}
+}
+
+// deref is *s, or "<nil>".
+func deref(s *string) string {
+	if s == nil {
+		return "<nil>"
+	}
+	return *s
 }

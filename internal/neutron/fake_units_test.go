@@ -301,6 +301,9 @@ func (f *fakeNodeCaller) converge(ctx context.Context, node string, req unitRequ
 	f.calls = append(f.calls, nodeCallRecord{Node: node, Req: req})
 	target, ok := f.services[node]
 	f.mu.Unlock()
+	if !ok && req.Unit == unitPorts {
+		return nil // a host that is no node holds no chains, as httpNodeCaller answers (TestNodeCallPortsOfNoNode)
+	}
 	if !ok {
 		return fmt.Errorf("node %s is not an active node", node)
 	}
@@ -452,14 +455,16 @@ func (f *fakeBridges) ListManagedBridges() ([]string, error) {
 type fakeFDB struct {
 	mu    sync.Mutex
 	ports []string
+	macs  []string
 	inTx  []bool
 	err   error
 }
 
-func (f *fakeFDB) RecordFDB(_ context.Context, tx database.Tx, _, portID, _ string) error {
+func (f *fakeFDB) RecordFDB(_ context.Context, tx database.Tx, _, portID, mac string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.ports = append(f.ports, portID)
+	f.macs = append(f.macs, mac)
 	f.inTx = append(f.inTx, tx != nil)
 	return f.err
 }

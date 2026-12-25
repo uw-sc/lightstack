@@ -1,11 +1,12 @@
 package nova
 
 import (
+	"errors"
 	"net/http"
 	"time"
-	"unicode/utf8"
 
 	"github.com/cobaltcore-dev/lightstack/internal/common"
+	"github.com/cobaltcore-dev/lightstack/internal/database"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	"github.com/rs/zerolog/log"
@@ -29,8 +30,7 @@ func (svc *Service) ListServerGroups(c *gin.Context) {
 		f.Eq("project_id", projectID)
 	}
 	rows, err := svc.pool.Query(c.Request.Context(),
-		`SELECT id, name, policies, members, project_id, rules, created_at, updated_at
-		 FROM server_groups`+f.Where(), f.Args()...)
+		"SELECT "+serverGroupColumns+" FROM server_groups"+f.Where(), f.Args()...)
 	if err != nil {
 		log.Error().Err(err).Str("operation", "list_server_groups").Msg("database error")
 		common.SendError(c, common.NewInternalServerError("failed to list server groups"))
@@ -40,19 +40,15 @@ func (svc *Service) ListServerGroups(c *gin.Context) {
 
 	serverGroups := []gin.H{}
 	for rows.Next() {
-		var id, name, projectID string
-		var policies []string
-		var members []string
-		var rules map[string]int
-		var createdAt, updatedAt time.Time
-
-		err := rows.Scan(&id, &name, &policies, &members, &projectID, &rules, &createdAt, &updatedAt)
+		// A row that does not scan ends the listing with a 500: the driver closes the rows on a
+		// scan error, so skipping it would answer a silently truncated list.
+		group, err := scanServerGroup(rows)
 		if err != nil {
-			continue
+			log.Error().Err(err).Str("operation", "list_server_groups").Msg("database error")
+			common.SendError(c, common.NewInternalServerError("failed to list server groups"))
+			return
 		}
-
-		serverGroups = append(serverGroups,
-			serverGroupResponse(serverGroupRow{ID: id, Name: name, Policies: policies, Members: members, ProjectID: projectID, Rules: rules}))
+		serverGroups = append(serverGroups, serverGroupResponse(group))
 	}
 	if err := rows.Err(); err != nil {
 		log.Error().Err(err).Msg("rows iteration error")
@@ -132,23 +128,18 @@ func serverGroupResponse(group serverGroupRow) gin.H {
 func (svc *Service) CreateServerGroup(c *gin.Context) {
 	projectID := c.GetString("project_id")
 
+	// The route has checked the body against upstream's schema (serverGroupCreateSchema): a name of 1
+	// to 255 characters, a policy or a one-entry policies list, and rules of a max_server_per_host from
+	// 1, an integer or a string of digits.
 	var req struct {
 		ServerGroup struct {
 			Name     string         `json:"name"`
 			Policies []string       `json:"policies"`
 			Policy   string         `json:"policy"`
-			Rules    map[string]int `json:"rules"`
+			Rules    map[string]any `json:"rules"`
 		} `json:"server_group"`
 	}
-
-	if err := c.ShouldBindJSON(&req); err != nil {
-		common.SendError(c, common.NewBadRequestError("invalid request body"))
-		return
-	}
-	if req.ServerGroup.Name == "" || utf8.RuneCountInString(req.ServerGroup.Name) > 255 {
-		common.SendError(c, common.NewBadRequestError("name must contain 1 to 255 characters"))
-		return
-	}
+	_ = c.ShouldBindJSON(&req)
 
 	policy, ok := serverGroupPolicyFrom(req.ServerGroup.Policies, req.ServerGroup.Policy)
 	if !ok {
@@ -156,15 +147,13 @@ func (svc *Service) CreateServerGroup(c *gin.Context) {
 			"server group needs exactly one policy (policy string or policies array)"))
 		return
 	}
-
+	rules := map[string]int{}
 	for key, value := range req.ServerGroup.Rules {
-		if key != "max_server_per_host" || value < 1 || policy != "anti-affinity" {
-			common.SendError(c, common.NewBadRequestError("rules require anti-affinity and a positive max_server_per_host"))
+		if policy != "anti-affinity" {
+			common.SendError(c, common.NewBadRequestError("Only anti-affinity policy supports rules."))
 			return
 		}
-	}
-	if req.ServerGroup.Rules == nil {
-		req.ServerGroup.Rules = map[string]int{}
+		rules[key], _ = schemaInt(value)
 	}
 
 	// An unscoped token has no project to create the group in.
@@ -180,7 +169,7 @@ func (svc *Service) CreateServerGroup(c *gin.Context) {
 	_, err := svc.pool.Exec(c.Request.Context(),
 		`INSERT INTO server_groups (id, name, policies, members, project_id, rules, created_at, updated_at)
 		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
-		groupID, req.ServerGroup.Name, []string{policy}, []string{}, projectID, req.ServerGroup.Rules, now, now,
+		groupID, req.ServerGroup.Name, []string{policy}, []string{}, projectID, rules, now, now,
 	)
 	if err != nil {
 		log.Error().Err(err).Str("operation", "create_server_group").Msg("database error")
@@ -189,7 +178,7 @@ func (svc *Service) CreateServerGroup(c *gin.Context) {
 	}
 
 	c.JSON(http.StatusOK, gin.H{
-		"server_group": serverGroupResponse(serverGroupRow{ID: groupID, Name: req.ServerGroup.Name, Policies: []string{policy}, Members: []string{}, ProjectID: projectID, Rules: req.ServerGroup.Rules}),
+		"server_group": serverGroupResponse(serverGroupRow{ID: groupID, Name: req.ServerGroup.Name, Policies: []string{policy}, Members: []string{}, ProjectID: projectID, Rules: rules}),
 	})
 }
 
@@ -197,51 +186,22 @@ func (svc *Service) CreateServerGroup(c *gin.Context) {
 // for an administrator, a deleted project's included (SPEC-035 FR-027), so a client can look up the
 // group it is about to delete.
 func (svc *Service) GetServerGroup(c *gin.Context) {
-	groupID := c.Param("id")
-	projectID := c.GetString("project_id")
-	// An unscoped token owns no server group (see ListServerGroups).
-	if projectID == "" {
-		common.SendError(c, common.NewNotFoundError("server group"))
+	group, ok := svc.serverGroupTarget(c, "get_server_group")
+	if !ok {
 		return
 	}
-
-	var name, projectIDFromDB string
-	var policies []string
-	var members []string
-	var rules map[string]int
-	var createdAt, updatedAt time.Time
-
-	err := svc.pool.QueryRow(c.Request.Context(),
-		`SELECT name, policies, members, project_id, rules, created_at, updated_at
-		 FROM server_groups WHERE id = $1 AND `+common.OwnerOrAdmin("project_id", "$2", "$3"),
-		groupID, projectID, common.HasRole(c, common.RoleAdmin),
-	).Scan(&name, &policies, &members, &projectIDFromDB, &rules, &createdAt, &updatedAt)
-
-	if err != nil {
-		common.SendError(c, common.NewNotFoundError("server group"))
-		return
-	}
-
-	c.JSON(http.StatusOK, gin.H{
-		"server_group": serverGroupResponse(serverGroupRow{ID: groupID, Name: name, Policies: policies, Members: members, ProjectID: projectIDFromDB, Rules: rules}),
-	})
+	c.JSON(http.StatusOK, gin.H{"server_group": serverGroupResponse(group)})
 }
 
 // DeleteServerGroup handles DELETE /v2.1/os-server-groups/:id: the caller's own group, or any
 // project's for an administrator, a deleted project's included (SPEC-035 FR-027).
 func (svc *Service) DeleteServerGroup(c *gin.Context) {
-	groupID := c.Param("id")
-	projectID := c.GetString("project_id")
-	// An unscoped token owns no server group (see ListServerGroups).
-	if projectID == "" {
-		common.SendError(c, common.NewNotFoundError("server group"))
+	group, ok := svc.serverGroupTarget(c, "delete_server_group")
+	if !ok {
 		return
 	}
 
-	result, err := svc.pool.Exec(c.Request.Context(),
-		"DELETE FROM server_groups WHERE id = $1 AND "+common.OwnerOrAdmin("project_id", "$2", "$3"),
-		groupID, projectID, common.HasRole(c, common.RoleAdmin),
-	)
+	result, err := svc.pool.Exec(c.Request.Context(), "DELETE FROM server_groups WHERE id = $1", group.ID)
 	if err != nil {
 		log.Error().Err(err).Str("operation", "delete_server_group").Msg("database error")
 		common.SendError(c, common.NewInternalServerError("failed to delete server group"))
@@ -254,4 +214,50 @@ func (svc *Service) DeleteServerGroup(c *gin.Context) {
 	}
 
 	c.Status(http.StatusNoContent)
+}
+
+// serverGroupTarget looks up the group the route's :id names — the caller's own, or any project's for
+// an administrator — and checks the route's rule on its project, as upstream looks it up first
+// (instance_group.py:46): an invisible group is 404 before any refusal. op names the operation in the
+// log.
+func (svc *Service) serverGroupTarget(c *gin.Context, op string) (serverGroupRow, bool) {
+	groupID, ok := serverGroupID(c)
+	if !ok {
+		return serverGroupRow{}, false
+	}
+	group, err := scanServerGroup(svc.pool.QueryRow(c.Request.Context(),
+		"SELECT "+serverGroupColumns+" FROM server_groups WHERE id = $1 AND "+common.OwnerOrAdmin("project_id", "$2", "$3"),
+		groupID, c.GetString("project_id"), common.HasRole(c, common.RoleAdmin)))
+	switch {
+	case errors.Is(err, database.ErrNoRows):
+		common.SendError(c, common.NewNotFoundError("server group"))
+	case err != nil:
+		log.Error().Err(err).Str("operation", op).Msg("database error")
+		common.SendError(c, common.NewInternalServerError("failed to look up server group"))
+	default:
+		return group, svc.authorize(c, projectTarget(group.ProjectID))
+	}
+	return serverGroupRow{}, false
+}
+
+// serverGroupID is the route's :id as the canonical form of the uuid it spells, which is what is bound
+// (PostgreSQL's uuid input refuses the urn form google/uuid accepts). An id that is no uuid names no
+// group, 404; so does any id for an unscoped token, which owns no server group (see ListServerGroups).
+func serverGroupID(c *gin.Context) (string, bool) {
+	id, err := uuid.Parse(c.Param("id"))
+	if err != nil || c.GetString("project_id") == "" {
+		common.SendError(c, common.NewNotFoundError("server group"))
+		return "", false
+	}
+	return id.String(), true
+}
+
+// serverGroupColumns are the server_groups columns scanServerGroup reads, in its order.
+const serverGroupColumns = "id, name, policies, members, project_id, rules"
+
+// scanServerGroup reads one server_groups row (serverGroupColumns).
+func scanServerGroup(row database.Row) (serverGroupRow, error) {
+	var g serverGroupRow
+	err := row.Scan(&g.ID, &g.Name, &g.Policies, &g.Members, &g.ProjectID, &g.Rules)
+	return g, err
 }

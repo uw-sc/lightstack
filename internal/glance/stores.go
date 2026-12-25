@@ -3,7 +3,6 @@ package glance
 import (
 	"net/http"
 
-	"github.com/cobaltcore-dev/lightstack/internal/common"
 	"github.com/cobaltcore-dev/lightstack/pkg/storage"
 	"github.com/gin-gonic/gin"
 )
@@ -57,12 +56,8 @@ func (svc *Service) ListStores(c *gin.Context) {
 }
 
 // GetStoresDetail handles GET /v2/info/stores/detail: each store with its type, properties and
-// weight, for administrators and the service role (upstream's stores_info_detail policy).
+// weight, for administrators and the service role (stores_info_detail, checked by the route).
 func (svc *Service) GetStoresDetail(c *gin.Context) {
-	if !common.HasRole(c, common.RoleAdmin) && !common.HasRole(c, common.RoleService) {
-		common.SendError(c, common.NewForbiddenError("not authorized to view store details"))
-		return
-	}
 	stores := svc.stores()
 	for _, store := range stores {
 		kind := storeKinds[store["id"].(string)]

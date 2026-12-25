@@ -47,14 +47,14 @@ func TestRouterPortsAreNotDeletedThroughThePortAPI(t *testing.T) {
 		{"a member, the interface's", iface, ownerRouterInterface, rr.member},
 		{"an administrator, the interface's", iface, ownerRouterInterface, rr.admin},
 		{"an administrator, the gateway's", gateway, ownerRouterGateway, rr.admin},
+		// The gateway port has no project; the member's project owns its external network, so the member
+		// reads it and passes delete_port (network_owner), and meets the router's guard, as upstream.
+		{"a member of the external network's project, the gateway's", gateway, ownerRouterGateway, rr.member},
 	} {
 		code, body := doReq(rr.r, http.MethodDelete, "/v2.0/ports/"+tc.port, tc.hdr)
 		if code != http.StatusConflict || neutronErrorType(t, body) != "ServicePortInUse" || !strings.Contains(body, "has device owner "+tc.owner) {
 			t.Errorf("%s: code=%d body=%s; want 409 ServicePortInUse naming %s", tc.name, code, body, tc.owner)
 		}
-	}
-	if code, body := doReq(rr.r, http.MethodDelete, "/v2.0/ports/"+gateway, rr.member); code != http.StatusNotFound {
-		t.Errorf("a member, the gateway's: code=%d body=%s; want 404, a port of no project", code, body)
 	}
 	var interfaces int
 	if err := testPool.QueryRow(ctx, "SELECT count(*) FROM router_interfaces WHERE router_id = $1 AND port_id::text = $2", router, iface).Scan(&interfaces); err != nil || interfaces != 1 {

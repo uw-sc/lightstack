@@ -232,10 +232,36 @@ func TestAttachActionRecordsTheMountpoint(t *testing.T) {
 	if code, body := action(volumeID, attach(serverID, "/dev/vdc")); code != http.StatusAccepted {
 		t.Fatalf("re-attach = %d %s", code, body)
 	}
-	if code, body := action(volumeID, `{"os-force_detach":{}}`); code != http.StatusAccepted {
+	// os-force_detach is the administrator's (SPEC-039 FR-011).
+	forceDetachHdr := cinderMemberHdr()
+	forceDetachHdr["X-Test-Roles"] = "admin"
+	if code, body := doReq(r, http.MethodPost, "/v3/volumes/"+volumeID+"/action", `{"os-force_detach":{}}`, forceDetachHdr); code != http.StatusAccepted {
 		t.Fatalf("os-force_detach = %d %s; want 202", code, body)
 	}
 	if v := show(); v.Volume.Status != "available" || len(v.Volume.Attachments) != 0 || rows() != 0 {
 		t.Errorf("after os-force_detach: status %q, attachments %v, %d rows; want available and none", v.Volume.Status, v.Volume.Attachments, rows())
+	}
+}
+
+// os-attach's instance_uuid in another form upstream's uuid format accepts — urn:uuid:, braces — names
+// the server it spells, bound canonical: it was bound as sent, which names nothing on SQLite and fails
+// PostgreSQL's uuid input on the urn form.
+func TestAttachTakesAnyUUIDFormOfTheServer(t *testing.T) {
+	requireDB(t)
+	r := newCinderTestRouter()
+	serverID := seedServer(t)
+	for i, form := range []string{"urn:uuid:" + serverID, "{" + serverID + "}"} {
+		volumeID := seedAvailableVolume(t, seededProjectID)
+		t.Cleanup(func() { _, _ = testPool.Exec(context.Background(), `DELETE FROM volumes WHERE id = $1`, volumeID) })
+		code, body := doReq(r, http.MethodPost, "/v3/volumes/"+volumeID+"/action",
+			fmt.Sprintf(`{"os-attach":{"instance_uuid":%q,"mountpoint":"/dev/vd%c"}}`, form, 'b'+i), cinderMemberHdr())
+		if code != http.StatusAccepted {
+			t.Errorf("attach to %s = %d %s; want 202", form, code, body)
+			continue
+		}
+		var attached string
+		if err := testPool.QueryRow(t.Context(), `SELECT instance_id::text FROM volume_attachments WHERE volume_id = $1`, volumeID).Scan(&attached); err != nil || attached != serverID {
+			t.Errorf("attach to %s recorded server %q (%v); want %s", form, attached, err, serverID)
+		}
 	}
 }

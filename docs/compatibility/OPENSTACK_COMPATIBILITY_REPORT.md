@@ -14,6 +14,11 @@
 > (#534) remains open. Treat this document's coverage numbers and "100% client" rows as pre-v0.6
 > estimates, superseded by the grounded SPEC-016 (Terraform) and SPEC-018/019/020 (Horizon) reports in
 > this directory.
+>
+> **Update — 2026-12-23:** the title's 2025.2 baseline is this snapshot's. Lightstack now serves
+> 2026.2 Hibiscus (`api_version: actual`) and 2026.1 Gazpacho (`previous`); see *OpenStack Release
+> Compatibility* and each service's "Per release" subsection. Every service enforces upstream's
+> policy personas (*Policy personas in every service*, SPEC-039).
 
 ## Executive Summary
 
@@ -246,6 +251,32 @@ Flamingo, Gazpacho and Hibiscus; the per-endpoint result is in
 
 **API Coverage**: 65/68 endpoints (~96%)
 
+#### Per release (`api_version`, SPEC-039)
+
+Both releases advertise Block Storage `3.0`–`3.71`, `updated` `2023-08-31T00:00:00Z` (`GET /`,
+`GET /v3`). Cinder's policy files are identical in Gazpacho and Hibiscus; the one difference is
+`cinder/policy.py`'s `enforce_new_defaults`, which the version table carries as
+`apiversion.BlockStorage.EnforceNewDefaults`. Every endpoint was checked against cinder's source for
+both releases; the per-endpoint result is in
+[`docs/specs/039-block-storage-release-api/spec.md`](../specs/039-block-storage-release-api/spec.md),
+the rule and persona of every route and action key in its
+[`contracts/block-storage-policy.md`](../specs/039-block-storage-release-api/contracts/block-storage-policy.md).
+The engine serves 135 routes (75 flat, 60 under `/v3/{project_id}`) and 15 action keys, the same
+under both values.
+
+| Behaviour | `actual` (2026.2 Hibiscus) | `previous` (2026.1 Gazpacho) |
+|---|---|---|
+| policy defaults | new defaults only (`enforce_new_defaults` true): reads need `reader`, writes and actions `member`, on the resource's project | new default **or** deprecated default: most rules fall back to `admin_or_owner`, so any role on the project passes and a reader-only user may still write; a create whose deprecated rule is empty (volume, group, backup, transfer accept) passes any project-scoped caller |
+| administrator-only rules | `admin`: `os-force_detach`, `os-reset_status`, `os-unmanage`, QoS specs, `os-services`, `…/os-volume-type-access`, type and extra-spec writes, quota update and delete, manage | the same: these rules have no deprecated default. `os-force_detach`, the QoS spec reads, `os-services` and `…/os-volume-type-access` were open to any caller before SPEC-039 |
+| `os-reimage` | `member` | `member` (no deprecated rule) |
+| policy refusal | `403` `{"forbidden": {"code": 403, "message": "Policy doesn't allow <rule> to be performed."}}`, naming the first rule refused; a refused `volume:get` answers `404` "Volume <id> could not be found."; another project's resource `404` before any policy, except to an administrator, who reaches every project's by id (what it creates from one is its own project's) | same |
+| removed paths | `PATCH /v3[/{project_id}]/volumes/{volume_id}`, `PATCH /v3[/{project_id}]/snapshots/{snapshot_id}` and the 8 `/v3[/{project_id}]/quota-sets/{project_id}[/defaults]` routes answer `404`; use `PUT` and `os-quota-sets`. The Block Storage engine answers no `405`: a method a path does not serve is `404`, as upstream | same |
+| added paths | `POST /v3/backups/{backup_id}/restore` (`backup:restore`, `202` with upstream's `restore` summary; the body is checked against upstream's schema first); `PUT /v3/{project_id}/volumes/{volume_id}`; `PUT /v3[/{project_id}]/snapshots/{snapshot_id}/metadata` (replaces all metadata) | same |
+| `…/action` routes of volumes, snapshots, types and backups | before any lookup or policy: a body that is not JSON or whose length is not 1 `400` "Malformed request body"; a one-element array or string, a number, boolean or null `404` "The resource could not be found."; an empty body or one without Content-Type `400` "There is no such action: None. …"; a key the route does not serve `400` "There is no such action: <key>. Verify the request body and Content-Type header and try again." — `{"restore": …}` on `POST /v3/backups/{backup_id}/action` among them | same |
+| snapshot metadata | `POST …/metadata` merges, `PUT …/metadata` replaces, `PUT …/metadata/{key}` sets one key; each body is checked against upstream's schema (keys `^[a-zA-Z0-9-_:. ]{1,255}$`, string values up to 255 characters), `400` with jsonschema's message and nothing stored; a missing key on `GET`/`DELETE …/metadata/{key}` `404` "Snapshot <id> has no metadata with key <key>."; a key delete answers `200` | same |
+| quota usage overflow | volume create, `os-extend`, snapshot create, backup create, transfer accept, manage volume, manage snapshot and restore into a new volume refuse a change that would push usage above `2147483647`, whatever the limit and before it: `413` `overLimit` "Quota usage would overflow for resources: ['gigabytes']. The requested operation would exceed the maximum allowed value (2147483647) for quota tracking.", `Retry-After: 0` | same |
+| a create whose own undo failed | the process's reservation sweep, every 60 s, removes the volume or snapshot row it left `creating` and its backing; it then answers `404` and no longer counts against `volumes`/`snapshots` and `gigabytes`. A row an administrator reset first stays, with its backing | same |
+
 #### ✅ Fully Implemented (from code analysis)
 - **Volumes** (10+ endpoints) ✅
   - List, Create, Get, Update, Delete
@@ -263,8 +294,9 @@ Flamingo, Gazpacho and Hibiscus; the per-endpoint result is in
 - **Snapshots** (5 endpoints) ✅
   - List, Create, Get, Update, Delete
 
-- **Backups** (6 endpoints) ✅
-  - List, Create, Get, Delete, Export, Import
+- **Backups** (7 endpoints) ✅
+  - List, Detail, Create, Get, Delete, Restore (`POST /v3/backups/{backup_id}/restore`)
+  - Flat paths only; no backup action is served (upstream's are `os-reset_status`, `os-force_delete`)
 
 - **Volume Transfers** (5 endpoints) ✅
   - List, Create, Get, Accept, Delete
@@ -279,8 +311,8 @@ Flamingo, Gazpacho and Hibiscus; the per-endpoint result is in
   - List, Create, Get, Update, Delete
   - Associate/disassociate with volume types
 
-- **Quotas** (3 endpoints) ✅
-  - Get, Update, Delete
+- **Quotas** (4 endpoints) ✅
+  - Get, Defaults, Update, Delete, at `os-quota-sets` only
 
 - **Availability Zones** (1 endpoint) ✅
   - List storage availability zones
@@ -365,6 +397,79 @@ checked against glance's source for Flamingo, Gazpacho and Hibiscus; the per-end
 
 ---
 
+## Policy personas in every service (SPEC-039)
+
+Every route of Block Storage, Compute, Network, Image and Identity is checked against the default
+rule upstream's policy gives it, with upstream's personas: `reader`, `member`, `manager` and
+`admin`, each bound to the resource's project (or user, domain, network, security group or parent
+resource) where the rule binds it. Except for Block Storage, whose release difference is the
+table above, a rule is the same under both values; the `actual`-only routes (Identity's
+`DELETE /v3/users/{user_id}/tokens`, Image's cache clean, prune and nodes) are absent under
+`previous`. Network's `create_port` and `delete_port`, whose 2026.2 defaults differ, keep the 2026.1 rule
+under both values; their per-release change is not part of SPEC-039. The per-route tables are
+[`docs/specs/039-block-storage-release-api/contracts/`](../specs/039-block-storage-release-api/contracts/)`*-policy.md`.
+
+**Role chain.** Tokens carry the roles their assigned roles imply, as upstream Keystone's: `admin` →
+`manager` → `member` → `reader` (`common.ImpliedRoles`), at issue, at validation and in the
+`/v3/s3tokens` and `/v3/ec2tokens` bodies. A member's token lists `reader`, an administrator's all
+four. The assigned roles are read again at every validation, as upstream's token model computes them:
+a removed role stops authorizing at once, and a project-scoped token whose user holds no role on its
+project any more is refused (`401`). `manager` is seeded beside `admin`, `member` and `reader` by a
+guarded insert that keeps an operator's existing `manager` row. Role assignments and their listings
+stay as assigned. A user holding only an operator-defined role passes no persona, as upstream.
+
+**One enforcer.** `internal/common/policy.go` evaluates every service's rules. A rule is upstream's
+check string as data: a disjunction of checks, each a persona and what of the target it binds to.
+Each service's `policy.go` holds its rules, its route records and its refusal renderers. A route
+registers with its rule and when it is checked: before the handler, or by the handler right after its
+visibility lookup, so an invisible resource answers `404` before any `403`, as upstream. Block
+Storage's and Compute's `…/action` routes are checked per action key; before any lookup or policy
+they answer a body that is not JSON or whose length is not 1 with `400` "Malformed request body", a
+keyless one-element value, number, boolean or null with `404`, and a key they do not serve with the
+service's "There is no such action: <key>" text. Compute, Block Storage and Identity refuse a request
+body over 114688 bytes with `413`, as oslo's `sizelimit` filter in upstream's pipelines: a
+`Content-Length` over the limit before authentication, a body without one when it is read, after
+authentication. Compute checks every request body and its list filters against upstream's
+schemas before the policy and the lookup, so a malformed request is `400` for every caller. A
+caller holding the `service` role reaches every project's Networking resources where upstream's
+rules grant `service`, as upstream's `model_query_scope_is_project` has it; a listing keeps only the
+rows its rule grants, as upstream's policy hook filters them.
+
+| Service | Refusal | Message |
+|---|---|---|
+| Block Storage | `403`; a refused `volume:get` `404` "Volume <id> could not be found." | `Policy doesn't allow <rule> to be performed.` |
+| Compute | `403`; an invisible server is the lookup's `404` | `Policy doesn't allow <rule> to be performed.` |
+| Network | show `404` "The resource could not be found." (pecan's bare body); update, delete and member actions `403` when the caller passes the show rule, else `404`; lists filtered, never refused; create `403` | `<match rule> is disallowed by policy` (`PolicyNotAuthorized`), the match rule being `rule:<action>` and one nested `rule:<action>:<attribute>` per policy-enforced attribute the request sets |
+| Image | show `404`; a write `403` when the caller passes `get_image`, else `404`; image list `403`; metadef namespace and resource-type lists a bare `404` | `You are not authorized to complete <rule> action.` |
+| Identity | `403` | `You are not authorized to perform the requested action: <rule>.` |
+
+Lightstack's earlier refusal texts ("Admin role required", "cannot manage another user's
+resources", …) are gone.
+
+**One recorded divergence.** Upstream Neutron defines `add_router_interface`,
+`remove_router_interface`, `add_subports` and `remove_subports` as member rules, but its served
+(pecan) stack never evaluates policy for member actions, so a reader of the project may run them.
+Lightstack enforces the defined rule: `404` when the caller cannot see the router or trunk, then
+`403` "rule:<rule> is disallowed by policy". This is entry 9 of the constitution's Known Divergences
+register (v2.2.0, `.specify/memory/constitution.md`), on its security ground, recorded as SPEC-039
+FR-017b.
+
+**Tests.** Each service has `internal/{cinder,nova,neutron,glance,keystone}/policy_routes_test.go`.
+It builds the service's router as production does, under both values, and sends every registered
+route and every action key as a reader-only, member, manager, administrator and operator-role-only
+caller, asserting the contract's verdict and refusal. A served route without a contract row fails,
+and so does a contract row without a route.
+
+| Service | Routes (`actual` / `previous`) | Action keys |
+|---|---|---|
+| Block Storage | 135 / 135 | 15 (volume 12, snapshot 1, type 2, backup 0) |
+| Compute | 77 / 77 | 39 (server 33, flavor 2, aggregate 3, migration 1) |
+| Network | 104 / 104 | — (member actions are routes) |
+| Image | 53 / 50 (+12 `405` handlers under `actual`, which carry no rule) | — |
+| Identity | 67 / 66 | — |
+
+---
+
 ## Gap Analysis: Missing Tests
 
 ### Tests to Create (Priority Order)
@@ -430,12 +535,16 @@ checked against glance's source for Flamingo, Gazpacho and Hibiscus; the per-end
 
 ### OpenStack Release Compatibility
 
-| Release | Year | Compatibility | Notes |
-|---------|------|---------------|-------|
-| **2025.2 Epoxy** | 2025 | ✅ **TARGET** | 93% endpoint coverage |
-| 2025.1 Dalmatian | 2025 | ✅ Compatible | Superset of features |
-| 2024.2 Caracal | 2024 | ✅ Compatible | All core features supported |
-| 2024.1 Bobcat | 2024 | ✅ Compatible | Backwards compatible |
+Lightstack serves the two newest stable releases, one at a time, selected by `api_version`
+(`internal/apiversion`, SPEC-036). Per-release behaviour is recorded in each service's
+"Per release" subsection above.
+
+| `api_version` | Release | Per-release differences recorded |
+|---|---|---|
+| `actual` (default) | 2026.2 Hibiscus | Identity (SPEC-037), Image (SPEC-038), Block Storage policy defaults (SPEC-039) |
+| `previous` | 2026.1 Gazpacho | the same services |
+
+Earlier releases are not served.
 
 ---
 

@@ -332,7 +332,7 @@ func TestAllocatePortForInstanceGroups(t *testing.T) {
 	}
 
 	alloc := func(instance string, groups []string, copyFrom string) (string, error) {
-		info, err := svc.AllocatePortForInstance(ctx, InstancePort{NetworkID: netID, ProjectID: seededProjectID, InstanceID: instance, SecurityGroupIDs: groups, CopyGroupsFrom: copyFrom, Admin: false})
+		info, err := svc.AllocatePortForInstance(ctx, InstancePort{NetworkID: netID, ProjectID: seededProjectID, InstanceID: instance, SecurityGroupIDs: groups, CopyGroupsFrom: copyFrom, MayAttachExternal: false})
 		if err != nil {
 			return "", err
 		}

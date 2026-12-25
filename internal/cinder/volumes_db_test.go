@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/cobaltcore-dev/lightstack/internal/common/policytest"
 	"github.com/cobaltcore-dev/lightstack/internal/database"
 	"github.com/cobaltcore-dev/lightstack/internal/database/dbtest"
 	"github.com/cobaltcore-dev/lightstack/internal/reservation"
@@ -87,9 +88,7 @@ func cinderRouter(svc *Service) *gin.Engine {
 		if u := c.GetHeader("X-Test-User"); u != "" {
 			c.Set("user_id", u)
 		}
-		if roles := c.GetHeader("X-Test-Roles"); roles != "" {
-			c.Set("roles", strings.Split(roles, ","))
-		}
+		c.Set("roles", policytest.HeaderRoles(c))
 	})
 	svc.RegisterRoutes(&r.RouterGroup)
 	return r
@@ -103,6 +102,12 @@ func doReq(r *gin.Engine, method, path, body string, headers map[string]string) 
 // unavailable (dbtest.Unavailable) pass a deadline so a statement blocked on PostgreSQL's
 // ACCESS EXCLUSIVE lock fails rather than waiting indefinitely.
 func doReqCtx(ctx context.Context, r *gin.Engine, method, path, body string, headers map[string]string) (int, string) {
+	w := serveReq(ctx, r, method, path, body, headers)
+	return w.Code, w.Body.String()
+}
+
+// serveReq serves one request and returns the whole response, for a test that reads its headers.
+func serveReq(ctx context.Context, r *gin.Engine, method, path, body string, headers map[string]string) *httptest.ResponseRecorder {
 	var rdr io.Reader
 	if body != "" {
 		rdr = strings.NewReader(body)
@@ -116,7 +121,7 @@ func doReqCtx(ctx context.Context, r *gin.Engine, method, path, body string, hea
 	}
 	w := httptest.NewRecorder()
 	r.ServeHTTP(w, req)
-	return w.Code, w.Body.String()
+	return w
 }
 
 func cinderAuthHdr(project, user string) map[string]string {
@@ -132,6 +137,12 @@ func TestVolumeCreateReadback_DB(t *testing.T) {
 	requireDB(t)
 	r := newCinderTestRouter()
 	hdr := cinderAuthHdr(seededProjectID, seededUserID)
+	// A create names an existing type (api/v3/volumes.py create resolves it).
+	if _, err := testPool.Exec(context.Background(),
+		"INSERT INTO volume_types (id, name, is_public) VALUES ($1, 'gold', true) ON CONFLICT (name) DO NOTHING", uuid.NewString()); err != nil {
+		t.Fatalf("seed the gold type: %v", err)
+	}
+	t.Cleanup(func() { _, _ = testPool.Exec(context.Background(), "DELETE FROM volume_types WHERE name = 'gold'") })
 
 	code, body := doReq(r, http.MethodPost, "/v3/volumes", `{"volume":{"name":"dbvol","size":2,"volume_type":"gold","description":"round-trip me"}}`, hdr)
 	if code != http.StatusAccepted {

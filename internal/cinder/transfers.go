@@ -56,10 +56,14 @@ func refuseAwaitingTransfer(c *gin.Context, volumeRef, status string) bool {
 	return true
 }
 
-// CreateVolumeTransfer handles POST /v3/os-volume-transfer
-func (svc *Service) CreateVolumeTransfer(c *gin.Context) {
-	projectID := c.GetString("project_id")
+// transferReachable is the condition under which a request reaches a pending transfer by id: one its
+// own project offers, or any for an administrator (reachArgs binds the placeholders).
+var transferReachable = "accepted = false AND " + common.OwnerOrAdmin("source_project_id", "$2", "$3")
 
+// CreateVolumeTransfer handles POST /v3/os-volume-transfer: a transfer of a volume the caller
+// reaches, any project's for an administrator, offered from the volume's own project — upstream's
+// source_project_id (transfer/api.py create).
+func (svc *Service) CreateVolumeTransfer(c *gin.Context) {
 	var req struct {
 		Transfer struct {
 			VolumeID string  `json:"volume_id" binding:"required"`
@@ -72,20 +76,11 @@ func (svc *Service) CreateVolumeTransfer(c *gin.Context) {
 		return
 	}
 
-	// Verify volume exists and belongs to project
-	var volumeStatus string
-	err := svc.pool.QueryRow(c.Request.Context(),
-		"SELECT status FROM volumes WHERE id = $1 AND project_id = $2",
-		req.Transfer.VolumeID, projectID,
-	).Scan(&volumeStatus)
-
-	if errors.Is(err, database.ErrNoRows) {
-		common.SendError(c, common.NewNotFoundError("volume"))
-		return
-	}
-	if err != nil {
-		log.Error().Err(err).Str("operation", "create_transfer").Msg("failed to query volume")
-		common.SendError(c, common.NewInternalServerError("failed to create transfer"))
+	ref := req.Transfer.VolumeID
+	var volumeStatus, projectID string
+	if !svc.scanReachable(c, "SELECT status, project_id FROM volumes WHERE id = $1 AND "+ownerOrAdmin,
+		ref, volumeNotFound(ref), &volumeStatus, &projectID,
+	) || !svc.authorize(c) {
 		return
 	}
 
@@ -107,10 +102,10 @@ func (svc *Service) CreateVolumeTransfer(c *gin.Context) {
 	// The volume enters awaiting-transfer in the transaction that records the transfer, and only
 	// from available: the check above can race a concurrent create, and this conditional update is
 	// what lets one of them through.
-	err = database.WithTx(ctx, svc.pool, func(tx database.Tx) error {
+	err := database.WithTx(ctx, svc.pool, func(tx database.Tx) error {
 		tag, uerr := tx.Exec(ctx,
 			`UPDATE volumes SET status = $1, updated_at = $2 WHERE id = $3 AND project_id = $4 AND status = 'available'`,
-			statusAwaitingTransfer, now, req.Transfer.VolumeID, projectID)
+			statusAwaitingTransfer, now, ref, projectID)
 		if uerr != nil {
 			return fmt.Errorf("holding the volume for transfer: %w", uerr)
 		}
@@ -120,7 +115,7 @@ func (svc *Service) CreateVolumeTransfer(c *gin.Context) {
 		var notReady string
 		serr := tx.QueryRow(ctx,
 			`SELECT id::text FROM snapshots WHERE volume_id = $1 AND status <> 'available' ORDER BY created_at, id LIMIT 1`,
-			req.Transfer.VolumeID).Scan(&notReady)
+			ref).Scan(&notReady)
 		if serr == nil {
 			return &snapshotNotAvailableError{snapshotID: notReady}
 		}
@@ -130,7 +125,7 @@ func (svc *Service) CreateVolumeTransfer(c *gin.Context) {
 		if _, ierr := tx.Exec(ctx, `
 			INSERT INTO volume_transfers (id, volume_id, name, source_project_id, auth_key, created_at, updated_at)
 			VALUES ($1, $2, $3, $4, $5, $6, $7)
-		`, transferID, req.Transfer.VolumeID, req.Transfer.Name, projectID, authKey, now, now); ierr != nil {
+		`, transferID, ref, req.Transfer.Name, projectID, authKey, now, now); ierr != nil {
 			return fmt.Errorf("recording the transfer: %w", ierr)
 		}
 		return nil
@@ -155,10 +150,10 @@ func (svc *Service) CreateVolumeTransfer(c *gin.Context) {
 	c.JSON(http.StatusAccepted, gin.H{
 		"transfer": gin.H{
 			"id":         transferID,
-			"volume_id":  req.Transfer.VolumeID,
+			"volume_id":  ref,
 			"name":       req.Transfer.Name,
 			"auth_key":   authKey,
-			"created_at": now.Format(time.RFC3339),
+			"created_at": apiTime(now),
 		},
 	})
 }
@@ -195,7 +190,7 @@ func (svc *Service) ListVolumeTransfers(c *gin.Context) {
 			"id":         id,
 			"volume_id":  volumeID,
 			"name":       name,
-			"created_at": createdAt.Format(time.RFC3339),
+			"created_at": apiTime(createdAt),
 		})
 	}
 	if err := rows.Err(); err != nil {
@@ -212,28 +207,14 @@ func (svc *Service) ListVolumeTransfersNoProject(c *gin.Context) {
 	svc.ListVolumeTransfers(c)
 }
 
-// GetVolumeTransfer handles GET /v3/os-volume-transfer/:id
+// GetVolumeTransfer handles GET /v3/os-volume-transfer/:id: a pending transfer the caller reaches.
 func (svc *Service) GetVolumeTransfer(c *gin.Context) {
 	transferID := c.Param("id")
-	projectID := c.GetString("project_id")
-
 	var volumeID string
 	var name *string
 	var createdAt time.Time
-
-	err := svc.pool.QueryRow(c.Request.Context(), `
-		SELECT volume_id, name, created_at
-		FROM volume_transfers
-		WHERE id = $1 AND source_project_id = $2 AND accepted = false
-	`, transferID, projectID).Scan(&volumeID, &name, &createdAt)
-
-	if errors.Is(err, database.ErrNoRows) {
-		common.SendError(c, common.NewNotFoundError("transfer"))
-		return
-	}
-	if err != nil {
-		log.Error().Err(err).Str("operation", "get_transfer").Msg("failed to query transfer")
-		common.SendError(c, common.NewInternalServerError("failed to get transfer"))
+	if !svc.scanReachable(c, "SELECT volume_id, name, created_at FROM volume_transfers WHERE id = $1 AND "+transferReachable,
+		transferID, transferNotFound(transferID), &volumeID, &name, &createdAt) {
 		return
 	}
 
@@ -242,15 +223,20 @@ func (svc *Service) GetVolumeTransfer(c *gin.Context) {
 			"id":         transferID,
 			"volume_id":  volumeID,
 			"name":       name,
-			"created_at": createdAt.Format(time.RFC3339),
+			"created_at": apiTime(createdAt),
 		},
 	})
 }
 
-// DeleteVolumeTransfer handles DELETE /v3/os-volume-transfer/:id
+// DeleteVolumeTransfer handles DELETE /v3/os-volume-transfer/:id: a pending transfer the caller
+// reaches, looked up before delete_transfer is checked, so another project's answers 404.
 func (svc *Service) DeleteVolumeTransfer(c *gin.Context) {
 	transferID := c.Param("id")
-	projectID := c.GetString("project_id")
+	var one int
+	if !svc.scanReachable(c, "SELECT 1 FROM volume_transfers WHERE id = $1 AND "+transferReachable,
+		transferID, transferNotFound(transferID), &one) || !svc.authorize(c) {
+		return
+	}
 
 	// Cancelling gives the volume back as available, in the transaction that deletes the transfer —
 	// upstream's transfer_destroy. Only out of awaiting-transfer: a volume an administrator has
@@ -259,8 +245,8 @@ func (svc *Service) DeleteVolumeTransfer(c *gin.Context) {
 	err := database.WithTx(ctx, svc.pool, func(tx database.Tx) error {
 		var volumeID string
 		if derr := tx.QueryRow(ctx,
-			"DELETE FROM volume_transfers WHERE id = $1 AND source_project_id = $2 AND accepted = false RETURNING volume_id::text",
-			transferID, projectID,
+			"DELETE FROM volume_transfers WHERE id = $1 AND accepted = false RETURNING volume_id::text",
+			transferID,
 		).Scan(&volumeID); derr != nil {
 			return derr
 		}
@@ -270,7 +256,7 @@ func (svc *Service) DeleteVolumeTransfer(c *gin.Context) {
 		return uerr
 	})
 	if errors.Is(err, database.ErrNoRows) {
-		common.SendError(c, common.NewNotFoundError("transfer"))
+		common.SendError(c, transferNotFound(transferID))
 		return
 	}
 	if err != nil {
@@ -298,7 +284,12 @@ func (svc *Service) AcceptVolumeTransfer(c *gin.Context) {
 		return
 	}
 
-	// Get transfer details and verify auth key
+	// Get transfer details and verify auth key. Any project may accept a transfer, so its lookup is not
+	// scanReachable's; an id that is not one names nothing here too (isID).
+	if !isID(transferID) {
+		common.SendError(c, transferNotFound(transferID))
+		return
+	}
 	var volumeID, storedAuthKey, sourceProjectID string
 	var name *string
 
@@ -309,7 +300,7 @@ func (svc *Service) AcceptVolumeTransfer(c *gin.Context) {
 	`, transferID).Scan(&volumeID, &name, &storedAuthKey, &sourceProjectID)
 
 	if errors.Is(err, database.ErrNoRows) {
-		common.SendError(c, common.NewNotFoundError("transfer"))
+		common.SendError(c, transferNotFound(transferID))
 		return
 	}
 	if err != nil {

@@ -1,8 +1,14 @@
 package glance
 
 import (
+	"context"
+	"net/http"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/cobaltcore-dev/lightstack/internal/common"
+	"github.com/gin-gonic/gin"
 )
 
 // GetImage's cache was keyed on the image id alone, and the lookup runs BEFORE the
@@ -75,4 +81,32 @@ func matchesRedisGlob(pattern, key string) bool {
 	prefix, suffix := pattern[:star], pattern[star+1:]
 	return strings.HasPrefix(key, prefix) && strings.HasSuffix(key, suffix) &&
 		len(key) >= len(prefix)+len(suffix)
+}
+
+// TestCachedShowChecksGetImage: an image served from the cache is still checked against get_image,
+// as one read from the database: a caller of the project that cached it, holding no role of the
+// chain, gets the bare 404 of a refused get_image, not the cached image.
+func TestCachedShowChecksGetImage(t *testing.T) {
+	requireDB(t)
+	svc, r := newGlanceCacheService(t)
+	seedGlanceProject(t)
+	seedGlanceFixtures(t)
+	ctx := context.Background()
+	if err := svc.cache.Set(ctx, imageCacheKey(glP, false, glImage), gin.H{"id": glImage}, time.Minute); err != nil {
+		t.Fatalf("prime the cache: %v", err)
+	}
+	for _, c := range []struct {
+		roles  string
+		status int
+		text   string
+	}{
+		{common.RoleReader, http.StatusOK, glImage},
+		{"operator", http.StatusNotFound, bareNotFound},
+	} {
+		code, body := doReq(r, http.MethodGet, "/v2/images/"+glImage, map[string]string{
+			"X-Test-Project": glP, "X-Test-User": glU, "X-Test-Roles": c.roles})
+		if code != c.status || !strings.Contains(body, c.text) {
+			t.Errorf("cached show as %s: %d %s; want %d containing %q", c.roles, code, body, c.status, c.text)
+		}
+	}
 }

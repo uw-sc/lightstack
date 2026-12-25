@@ -51,6 +51,19 @@ var microversionDeletedInstanceActions = microversion{Major: 2, Minor: 21}
 // image is identified by the Location header alone.
 var microversionCreateImageID = microversion{Major: 2, Minor: 45}
 
+// microversionRemoteConsoles is the version from which upstream serves consoles through
+// POST /servers/{id}/remote-consoles and no longer the four legacy console actions
+// (legacyConsoleActions).
+var microversionRemoteConsoles = microversion{Major: 2, Minor: 6}
+
+// microversionConsoleMKS is the version from which upstream's remote-consoles schema allows the mks
+// protocol and the webmks type (schemas/remote_consoles.py create_v28).
+var microversionConsoleMKS = microversion{Major: 2, Minor: 8}
+
+// microversionMigrateHost is the version from which upstream's migrate reads a destination host
+// from its body (schema.migrate); below it the body is not read.
+var microversionMigrateHost = microversion{Major: 2, Minor: 56}
+
 // microversionUsagePaging is the version from which upstream pages os-simple-tenant-usage:
 // limit and marker are read and a full page carries a next link.
 var microversionUsagePaging = microversion{Major: 2, Minor: 40}

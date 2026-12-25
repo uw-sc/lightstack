@@ -159,7 +159,7 @@ ATTACH2_RESPONSE=$(curl -s -X POST "http://localhost:8774/v2.1/servers/$INSTANCE
     -d "{
         \"interfaceAttachment\": {
             \"net_id\": \"$NETWORK_ID\",
-            \"fixed_ip\": \"192.168.100.50\"
+            \"fixed_ips\": [{\"ip_address\": \"192.168.100.50\"}]
         }
     }")
 

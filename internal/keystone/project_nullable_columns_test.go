@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cobaltcore-dev/lightstack/internal/common"
 	"github.com/cobaltcore-dev/lightstack/internal/database/dbtest"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
@@ -49,9 +50,9 @@ func TestProjectReadsSurviveNullableColumns(t *testing.T) {
 	svc := NewService(testPool, testRelease, NewAuthService(testPool, "null-columns-test-secret", time.Hour))
 	svc.RegisterRoutes(&r.RouterGroup, func(c *gin.Context) {
 		c.Set("user_id", adminUserID)
-		c.Set("roles", []string{"admin"})
+		c.Set("roles", common.ImpliedRoles([]string{"admin"}))
 		c.Next()
-	})
+	}, passBody)
 	issued := postTokens(t, r, passwordAuthBody("00000000-0000-0000-0000-000000000002"))
 	token := issued.Header().Get("X-Subject-Token")
 	if token == "" {

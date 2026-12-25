@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/cobaltcore-dev/lightstack/internal/common"
+	"github.com/cobaltcore-dev/lightstack/internal/common/policytest"
 	"github.com/cobaltcore-dev/lightstack/internal/middleware"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
@@ -40,6 +41,7 @@ func newEnvelopeRouter() *gin.Engine {
 	r.Use(middleware.ErrorHandlingMiddleware())
 	r.Use(func(c *gin.Context) {
 		c.Set("project_id", seededProjectID)
+		c.Set("roles", policytest.HeaderRoles(c))
 		c.Next()
 	})
 	r.NoRoute(middleware.NotFoundHandler())

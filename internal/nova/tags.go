@@ -10,7 +10,7 @@ import (
 
 // ListServerTags returns all tags for a server
 func (svc *Service) ListServerTags(c *gin.Context) {
-	instanceID, _, authorized := resolveServerOr404(c, svc.pool, c.Param("id"))
+	instanceID, _, authorized := svc.resolveServerUnscoped(c, c.Param("id"))
 	if !authorized {
 		return
 	}
@@ -47,7 +47,7 @@ func (svc *Service) ListServerTags(c *gin.Context) {
 
 // ReplaceServerTags replaces all server tags
 func (svc *Service) ReplaceServerTags(c *gin.Context) {
-	instanceID, _, authorized := resolveServerOr404(c, svc.pool, c.Param("id"))
+	instanceID, _, authorized := svc.resolveServerUnscoped(c, c.Param("id"))
 	if !authorized {
 		return
 	}
@@ -90,7 +90,7 @@ func (svc *Service) ReplaceServerTags(c *gin.Context) {
 
 // AddServerTag adds a single tag to a server
 func (svc *Service) AddServerTag(c *gin.Context) {
-	instanceID, _, authorized := resolveServerOr404(c, svc.pool, c.Param("id"))
+	instanceID, _, authorized := svc.resolveServerUnscoped(c, c.Param("id"))
 	if !authorized {
 		return
 	}
@@ -112,7 +112,7 @@ func (svc *Service) AddServerTag(c *gin.Context) {
 
 // DeleteServerTag removes a single tag from a server
 func (svc *Service) DeleteServerTag(c *gin.Context) {
-	instanceID, _, authorized := resolveServerOr404(c, svc.pool, c.Param("id"))
+	instanceID, _, authorized := svc.resolveServerUnscoped(c, c.Param("id"))
 	if !authorized {
 		return
 	}
@@ -139,7 +139,7 @@ func (svc *Service) DeleteServerTag(c *gin.Context) {
 
 // DeleteAllServerTags removes all tags from a server
 func (svc *Service) DeleteAllServerTags(c *gin.Context) {
-	instanceID, _, authorized := resolveServerOr404(c, svc.pool, c.Param("id"))
+	instanceID, _, authorized := svc.resolveServerUnscoped(c, c.Param("id"))
 	if !authorized {
 		return
 	}

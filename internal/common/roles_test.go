@@ -49,3 +49,40 @@ func TestHasRole_MalformedClaim(t *testing.T) {
 		}
 	}
 }
+
+// TestImpliedRoles: a token's roles are its assigned roles plus every role the fixed chain
+// admin → manager → member → reader implies, each once, assigned first, then implied in chain order
+// (SPEC-039 R1, data-model.md *Role chain*). No DB required.
+func TestImpliedRoles(t *testing.T) {
+	if RoleMember != "member" || RoleReader != "reader" {
+		t.Fatalf("RoleMember, RoleReader = %q, %q; want member, reader", RoleMember, RoleReader)
+	}
+	cases := []struct {
+		name     string
+		assigned []string
+		want     []string
+	}{
+		{"reader", []string{"reader"}, []string{"reader"}},
+		{"member", []string{"member"}, []string{"member", "reader"}},
+		{"manager", []string{"manager"}, []string{"manager", "member", "reader"}},
+		{"admin", []string{"admin"}, []string{"admin", "manager", "member", "reader"}},
+		{"operator role alone", []string{"heat_stack_owner"}, []string{"heat_stack_owner"}},
+		{"operator role and member", []string{"heat_stack_owner", "member"}, []string{"heat_stack_owner", "member", "reader"}},
+		{"nil", nil, []string{}},
+		{"duplicates once", []string{"member", "member", "reader"}, []string{"member", "reader"}},
+		{"assigned first, then implied in chain order", []string{"reader", "admin"}, []string{"reader", "admin", "manager", "member"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := ImpliedRoles(tc.assigned)
+			if len(got) != len(tc.want) {
+				t.Fatalf("ImpliedRoles(%v) = %v; want %v", tc.assigned, got, tc.want)
+			}
+			for i := range got {
+				if got[i] != tc.want[i] {
+					t.Fatalf("ImpliedRoles(%v) = %v; want %v", tc.assigned, got, tc.want)
+				}
+			}
+		})
+	}
+}

@@ -99,7 +99,7 @@ func (rig *dhcpRig) port(t *testing.T, network string) (id, address, mac string)
 // allocate allocates a server's port on network, as Nova's boot does.
 func (rig *dhcpRig) allocate(t *testing.T, network, instance string) *PortInfo {
 	t.Helper()
-	res, err := rig.api.AllocatePortForInstance(context.Background(), InstancePort{NetworkID: network, ProjectID: seededProjectID, InstanceID: instance, SecurityGroupIDs: nil, CopyGroupsFrom: "", Admin: false})
+	res, err := rig.api.AllocatePortForInstance(context.Background(), InstancePort{NetworkID: network, ProjectID: seededProjectID, InstanceID: instance, SecurityGroupIDs: nil, CopyGroupsFrom: "", MayAttachExternal: false})
 	if err != nil {
 		t.Fatalf("allocate a port for server %s: %v", instance, err)
 	}
@@ -463,7 +463,7 @@ func TestDHCPUnitFailuresUndoOrReapply(t *testing.T) {
 		rig, network, _ := setup(t)
 		instance := uuid.NewString()
 		rig.dhcp.failFirst(1, errUnit)
-		if _, err := rig.api.AllocatePortForInstance(context.Background(), InstancePort{NetworkID: network, ProjectID: seededProjectID, InstanceID: instance, SecurityGroupIDs: nil, CopyGroupsFrom: "", Admin: false}); err == nil {
+		if _, err := rig.api.AllocatePortForInstance(context.Background(), InstancePort{NetworkID: network, ProjectID: seededProjectID, InstanceID: instance, SecurityGroupIDs: nil, CopyGroupsFrom: "", MayAttachExternal: false}); err == nil {
 			t.Fatal("a failing DHCP unit: the server's port was allocated")
 		}
 		if n := count(t, "SELECT count(*) FROM ports WHERE device_id = $1", instance); n != 0 {

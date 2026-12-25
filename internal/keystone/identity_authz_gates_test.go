@@ -30,7 +30,9 @@ func TestIdentityManagementAuthz_Gates(t *testing.T) {
 	}{
 		{"member cannot reset another user's password (C-1)", "PATCH", "/v3/users/" + adminUID, takeover},
 		{"member cannot disable another user (C-1)", "PATCH", "/v3/users/" + adminUID, `{"user":{"enabled":false}}`},
-		{"member cannot self-grant a role (C-2)", "PUT", "/v3/projects/" + projectID + "/users/" + memberUID + "/roles/00000000-0000-0000-0000-000000000003", ""},
+		// The grant routes look their project, user and role up before the rule (SPEC-039), so the
+		// grant names an existing user.
+		{"member cannot grant a role (C-2)", "PUT", "/v3/projects/" + projectID + "/users/" + adminUID + "/roles/00000000-0000-0000-0000-000000000003", ""},
 		{"member cannot revoke a role (C-2)", "DELETE", "/v3/projects/" + projectID + "/users/" + adminUID + "/roles/00000000-0000-0000-0000-000000000003", ""},
 		{"member cannot create users", "POST", "/v3/users", `{"user":{"name":"x"}}`},
 		{"member cannot enumerate users (M-5)", "GET", "/v3/users", ""},
@@ -65,17 +67,17 @@ func TestIdentityManagementAuthz_Gates(t *testing.T) {
 	}
 }
 
-// TestSelfOrAdminRefusalIsNeutral pins the 403 every user sub-resource guarded by
-// denyIfNotSelfOrAdmin answers — EC2 credentials, application credentials, user tokens — with one
-// message that names none of them (SPEC-037 R7).
-func TestSelfOrAdminRefusalIsNeutral(t *testing.T) {
+// TestSelfOrAdminRefusalNamesTheRule pins the 403 every user sub-resource bound to its user answers —
+// EC2 credentials, application credentials, user tokens — as upstream's: each names its own rule
+// (SPEC-039 FR-005; it was one neutral Lightstack text, SPEC-037 R7).
+func TestSelfOrAdminRefusalNamesTheRule(t *testing.T) {
 	requireDB(t)
 	r := newTokenRouter(testRelease, nil)
 	const adminUID = "00000000-0000-0000-0000-000000000001"
-	for _, tc := range []struct{ method, path, body string }{
-		{"GET", "/v3/users/" + adminUID + "/credentials/OS-EC2", ""},
-		{"POST", "/v3/users/" + adminUID + "/application_credentials", `{"application_credential":{"name":"x"}}`},
-		{"DELETE", "/v3/users/" + adminUID + "/tokens", ""},
+	for _, tc := range []struct{ method, path, body, rule string }{
+		{"GET", "/v3/users/" + adminUID + "/credentials/OS-EC2", "", "identity:ec2_list_credentials"},
+		{"POST", "/v3/users/" + adminUID + "/application_credentials", `{"application_credential":{"name":"x"}}`, "identity:create_application_credential"},
+		{"DELETE", "/v3/users/" + adminUID + "/tokens", "", "identity:revoke_tokens_for_user"},
 	} {
 		req := httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body))
 		if tc.body != "" {
@@ -91,17 +93,16 @@ func TestSelfOrAdminRefusalIsNeutral(t *testing.T) {
 			} `json:"error"`
 		}
 		_ = json.Unmarshal(w.Body.Bytes(), &env)
-		if w.Code != http.StatusForbidden || env.Error.Message != "cannot manage another user's resources" {
-			t.Errorf("%s %s: code=%d message=%q; want 403 \"cannot manage another user's resources\"",
-				tc.method, tc.path, w.Code, env.Error.Message)
+		if want := notAuthorized(tc.rule); w.Code != http.StatusForbidden || env.Error.Message != want {
+			t.Errorf("%s %s: code=%d message=%q; want 403 %q", tc.method, tc.path, w.Code, env.Error.Message, want)
 		}
 	}
 }
 
 // TestIdentitySelfServiceStillWorks is the complement: the gates must not lock
-// a member out of their own record — PATCH of one's own profile fields (name,
-// email) stays allowed, while the admin-only fields on the same route
-// (password, enabled) stay denied even for self.
+// a member out of their own record — reading it and its application credentials
+// stays allowed — while PATCH of it is the administrator's alone, profile fields
+// included, as upstream's identity:update_user (SPEC-039).
 func TestIdentitySelfServiceStillWorks(t *testing.T) {
 	requireDB(t)
 	r := newIdentityTestRouter()
@@ -141,7 +142,6 @@ func TestIdentitySelfServiceStillWorks(t *testing.T) {
 		for _, tc := range []struct{ method, suffix, body string }{
 			{"GET", "", ""},
 			{"GET", "/application_credentials", ""},
-			{"PATCH", "", `{"user":{"email":"self@example.com"}}`},
 		} {
 			req := httptest.NewRequest(tc.method, "/v3/users/"+alias+tc.suffix, strings.NewReader(tc.body))
 			req.Header.Set("Content-Type", "application/json")
@@ -167,14 +167,14 @@ func TestIdentitySelfServiceStillWorks(t *testing.T) {
 		return w.Code
 	}
 
-	if code := doPatch(`{"user":{"email":"member@example.com"}}`); code != http.StatusOK {
-		t.Errorf("self PATCH of profile fields: code=%d; want 200", code)
-	}
-	if code := doPatch(`{"user":{"password":"new-password"}}`); code != http.StatusForbidden {
-		t.Errorf("self PATCH of password: code=%d; want 403 (use ChangePassword, which requires the original)", code)
-	}
-	if code := doPatch(`{"user":{"enabled":false}}`); code != http.StatusForbidden {
-		t.Errorf("self PATCH of enabled: code=%d; want 403", code)
+	for _, body := range []string{
+		`{"user":{"email":"member@example.com"}}`,
+		`{"user":{"password":"new-password"}}`, // ChangePassword, which requires the original, is the user's
+		`{"user":{"enabled":false}}`,
+	} {
+		if code := doPatch(body); code != http.StatusForbidden {
+			t.Errorf("self PATCH %s: code=%d; want 403 identity:update_user", body, code)
+		}
 	}
 }
 

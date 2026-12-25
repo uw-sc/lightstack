@@ -180,10 +180,12 @@ func TestRevocationSeenByAnotherNode(t *testing.T) {
 	assertRefused(t, nodeA, "the user's token after node B's user revocation, on node A", other)
 }
 
-// revokeVia is DELETE /v3/auth/tokens for tok, with query appended verbatim ("" for none).
+// revokeVia is DELETE /v3/auth/tokens for tok, with query appended verbatim ("" for none), as an
+// administrator (identity:revoke_token, SPEC-039).
 func revokeVia(r *gin.Engine, tok, query string) int {
 	req := httptest.NewRequest(http.MethodDelete, "/v3/auth/tokens"+query, nil)
 	req.Header.Set("X-Subject-Token", tok)
+	req.Header.Set("X-Test-Roles", common.RoleAdmin)
 	w := httptest.NewRecorder()
 	r.ServeHTTP(w, req)
 	return w.Code
@@ -210,8 +212,10 @@ func assertCodes(t *testing.T, r *gin.Engine, label string, toks []string, want 
 	}
 }
 
+// What GET /v3/auth/tokens answers a subject token: one that no longer validates is one upstream
+// cannot find (TokenNotFound, 404).
 const (
-	refused = http.StatusUnauthorized
+	refused = http.StatusNotFound
 	valid   = http.StatusOK
 )
 

@@ -40,22 +40,22 @@ func TestDownloadPrefer(t *testing.T) {
 		r := newGlanceTestRouterForService(t, svc)
 		active := downloadableImage(t, svc, "active")
 		for _, prefer := range []string{"local", "%20local%20,", ","} {
-			if code, body := doReq(r, http.MethodGet, "/images/"+active+"/file?prefer="+prefer, memberHdr()); code != http.StatusOK || len(body) != 3 {
+			if code, body := doReq(r, http.MethodGet, "/v2/images/"+active+"/file?prefer="+prefer, memberHdr()); code != http.StatusOK || len(body) != 3 {
 				t.Errorf("prefer=%s = %d (%d bytes); want 200 with the image's 3 bytes", prefer, code, len(body))
 			}
 		}
-		code, body := doReq(r, http.MethodGet, "/images/"+active+"/file?prefer=s3", memberHdr())
+		code, body := doReq(r, http.MethodGet, "/v2/images/"+active+"/file?prefer=s3", memberHdr())
 		if code != http.StatusBadRequest || !strings.Contains(body, "Store 's3' is not configured.") {
 			t.Errorf("prefer=s3 = %d %s; want 400 naming the store", code, body)
 		}
-		if code, _ := doReq(r, http.MethodGet, "/images/"+active+"/file?prefer=s3", hdr(otherCacheProject, "member")); code != http.StatusNotFound {
+		if code, _ := doReq(r, http.MethodGet, "/v2/images/"+active+"/file?prefer=s3", hdr(otherCacheProject, "member")); code != http.StatusNotFound {
 			t.Errorf("an invisible image with prefer=s3 = %d; want 404 (lookup first)", code)
 		}
 		queued := downloadableImage(t, svc, "queued")
-		if code, _ := doReq(r, http.MethodGet, "/images/"+queued+"/file?prefer=s3", memberHdr()); code != http.StatusBadRequest {
+		if code, _ := doReq(r, http.MethodGet, "/v2/images/"+queued+"/file?prefer=s3", memberHdr()); code != http.StatusBadRequest {
 			t.Errorf("a queued image with prefer=s3 = %d; want 400 (stores before state)", code)
 		}
-		if code, _ := doReq(r, http.MethodGet, "/images/"+queued+"/file?prefer=local", memberHdr()); code != http.StatusConflict {
+		if code, _ := doReq(r, http.MethodGet, "/v2/images/"+queued+"/file?prefer=local", memberHdr()); code != http.StatusConflict {
 			t.Errorf("a queued image with prefer=local = %d; want 409", code)
 		}
 	})
@@ -64,11 +64,11 @@ func TestDownloadPrefer(t *testing.T) {
 		svc := newGlanceTestServiceFor(t, previous, "stub")
 		r := newGlanceTestRouterForService(t, svc)
 		active := downloadableImage(t, svc, "active")
-		if code, body := doReq(r, http.MethodGet, "/images/"+active+"/file?prefer=s3", memberHdr()); code != http.StatusOK || len(body) != 3 {
+		if code, body := doReq(r, http.MethodGet, "/v2/images/"+active+"/file?prefer=s3", memberHdr()); code != http.StatusOK || len(body) != 3 {
 			t.Errorf("prefer=s3 under previous = %d (%d bytes); want 200, prefer ignored", code, len(body))
 		}
 		queued := downloadableImage(t, svc, "queued")
-		if code, _ := doReq(r, http.MethodGet, "/images/"+queued+"/file?prefer=s3", memberHdr()); code != http.StatusConflict {
+		if code, _ := doReq(r, http.MethodGet, "/v2/images/"+queued+"/file?prefer=s3", memberHdr()); code != http.StatusConflict {
 			t.Errorf("a queued image with prefer=s3 under previous = %d; want 409", code)
 		}
 	})

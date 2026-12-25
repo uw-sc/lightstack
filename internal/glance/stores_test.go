@@ -46,9 +46,9 @@ func TestStoreDiscovery(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			r := newGlanceTestRouterForService(t, newGlanceTestServiceFor(t, rel, mode))
 
-			code, body := doReq(r, http.MethodGet, "/info/stores", memberHdr())
+			code, body := doReq(r, http.MethodGet, "/v2/info/stores", memberHdr())
 			if code != http.StatusOK {
-				t.Fatalf("GET /info/stores = %d %s", code, body)
+				t.Fatalf("GET /v2/info/stores = %d %s", code, body)
 			}
 			stores := storesOf(t, body)
 			if len(stores) != len(ids) {
@@ -64,7 +64,7 @@ func TestStoreDiscovery(t *testing.T) {
 			}
 
 			for _, role := range []string{"admin", "service"} {
-				code, body = doReq(r, http.MethodGet, "/info/stores/detail", hdr(seededProjectID, role))
+				code, body = doReq(r, http.MethodGet, "/v2/info/stores/detail", hdr(seededProjectID, role))
 				if code != http.StatusOK {
 					t.Fatalf("detail as %s = %d %s", role, code, body)
 				}
@@ -79,7 +79,7 @@ func TestStoreDiscovery(t *testing.T) {
 					}
 				}
 			}
-			if code, _ := doReq(r, http.MethodGet, "/info/stores/detail", memberHdr()); code != http.StatusForbidden {
+			if code, _ := doReq(r, http.MethodGet, "/v2/info/stores/detail", memberHdr()); code != http.StatusForbidden {
 				t.Errorf("detail as member = %d; want 403", code)
 			}
 		})
@@ -90,9 +90,9 @@ func TestStoreDiscovery(t *testing.T) {
 func TestImportMethodsDiscovery(t *testing.T) {
 	rel, _ := apiversion.Select(apiversion.Previous)
 	r := newGlanceTestRouterForService(t, newGlanceTestServiceFor(t, rel, "stub"))
-	code, body := doReq(r, http.MethodGet, "/info/import", memberHdr())
+	code, body := doReq(r, http.MethodGet, "/v2/info/import", memberHdr())
 	want := `{"import-methods":{"description":"Import methods available.","type":"array","value":["glance-direct","web-download"]}}`
 	if code != http.StatusOK || !jsonEqual(body, want) {
-		t.Errorf("GET /info/import = %d %s; want 200 %s", code, body, want)
+		t.Errorf("GET /v2/info/import = %d %s; want 200 %s", code, body, want)
 	}
 }

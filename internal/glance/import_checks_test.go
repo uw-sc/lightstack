@@ -20,7 +20,7 @@ func TestImportChecks(t *testing.T) {
 			rel, _ := apiversion.Select(name)
 			r := newGlanceTestRouterForService(t, newGlanceTestServiceFor(t, rel, "stub"))
 			post := func(id, body string) (int, string) {
-				return doReqBody(r, http.MethodPost, "/images/"+id+"/import", body, memberHdr())
+				return doReqBody(r, http.MethodPost, "/v2/images/"+id+"/import", body, memberHdr())
 			}
 
 			t.Run("body before the image", func(t *testing.T) {
@@ -79,7 +79,7 @@ func TestImportChecks(t *testing.T) {
 
 			t.Run("another project's image", func(t *testing.T) {
 				id := importImage(t, "uploading", "raw", "bare")
-				if code, _ := doReqBody(r, http.MethodPost, "/images/"+id+"/import",
+				if code, _ := doReqBody(r, http.MethodPost, "/v2/images/"+id+"/import",
 					importBody("glance-direct", ""), hdr(otherCacheProject, "member")); code != http.StatusNotFound {
 					t.Errorf("glance-direct on another project's image = %d; want 404", code)
 				}

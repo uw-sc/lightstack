@@ -17,7 +17,7 @@ import (
 // administrator, narrowed by project_id/tenant_id (SPEC-033 FR-057).
 func (svc *Service) ListTrunks(c *gin.Context) {
 	f := &common.SQLFilter{}
-	projectScope(c, f, "project_id", ownedBy("project_id"))
+	projectScope(c, f, "project_id", ruleGetTrunk, ownedBy("project_id"))
 	rows, err := svc.pool.Query(c.Request.Context(), `
 		SELECT id, name, description, project_id, port_id, admin_state_up, status, created_at, updated_at
 		FROM trunks`+f.Where(), f.Args()...)
@@ -101,7 +101,7 @@ func trunkPort(ctx context.Context, q subnetQuerier, portID string, caller calle
 	}
 	var id string
 	err := q.QueryRow(ctx, "SELECT id::text FROM ports WHERE id::text = $1 AND "+common.OwnerOrAdmin("project_id", "$2", "$3"),
-		portID, caller.project, caller.admin).Scan(&id)
+		portID, caller.project, caller.global).Scan(&id)
 	if errors.Is(err, database.ErrNoRows) {
 		return "", common.NewNotFoundError("port")
 	}
@@ -127,7 +127,7 @@ func (svc *Service) CreateTrunk(c *gin.Context) {
 		return
 	}
 	projectID, ok := svc.ownerOf(c, req.Trunk.ProjectID, req.Trunk.TenantID)
-	if !ok {
+	if !ok || !svc.authorize(c, targetOf(projectID)) {
 		return
 	}
 
@@ -186,10 +186,13 @@ func (svc *Service) GetTrunk(c *gin.Context) {
 		SELECT id, name, description, project_id, port_id, admin_state_up, status, created_at, updated_at
 		FROM trunks
 		WHERE id = $1 AND `+common.OwnerOrAdmin("project_id", "$2", "$3")+`
-	`, trunkID, projectID, isAdmin(c)).Scan(&id, &name, &description, &projectIDStr, &portID, &adminStateUp, &status, &createdAt, &updatedAt)
+	`, trunkID, projectID, globalScope(c)).Scan(&id, &name, &description, &projectIDStr, &portID, &adminStateUp, &status, &createdAt, &updatedAt)
 
 	if err != nil {
 		common.SendError(c, common.NewNotFoundError("trunk"))
+		return
+	}
+	if !svc.authorize(c, targetOf(projectIDStr.String())) {
 		return
 	}
 
@@ -251,15 +254,8 @@ func (svc *Service) UpdateTrunk(c *gin.Context) {
 		return
 	}
 
-	// Verify trunk exists
-	var exists bool
-	err := svc.pool.QueryRow(c.Request.Context(),
-		"SELECT EXISTS(SELECT 1 FROM trunks WHERE id = $1 AND "+common.OwnerOrAdmin("project_id", "$2", "$3")+")",
-		trunkID, projectID, isAdmin(c),
-	).Scan(&exists)
-
-	if err != nil || !exists {
-		common.SendError(c, common.NewNotFoundError("trunk"))
+	// The trunk, the caller's or any project's for an administrator; the route's rule on its project.
+	if !svc.authorizeResource(c, trunkKind, trunkID) {
 		return
 	}
 
@@ -282,10 +278,9 @@ func (svc *Service) UpdateTrunk(c *gin.Context) {
 		u.Set("updated_at", time.Now())
 
 		query := "UPDATE trunks SET " + u.Assignments() +
-			" WHERE id = " + u.Arg(trunkID) + " AND " + common.OwnerOrAdmin("project_id", u.Arg(projectID), u.Arg(isAdmin(c)))
+			" WHERE id = " + u.Arg(trunkID) + " AND " + common.OwnerOrAdmin("project_id", u.Arg(projectID), u.Arg(globalScope(c)))
 
-		_, err = svc.pool.Exec(c.Request.Context(), query, u.Args()...)
-		if err != nil {
+		if _, err := svc.pool.Exec(c.Request.Context(), query, u.Args()...); err != nil {
 			log.Error().Err(err).Str("operation", "update_trunk").Msg("failed to update trunk")
 			common.SendError(c, common.NewInternalServerError("failed to update trunk"))
 			return
@@ -299,11 +294,11 @@ func (svc *Service) UpdateTrunk(c *gin.Context) {
 	var adminStateUp bool
 	var createdAt, updatedAt time.Time
 
-	err = svc.pool.QueryRow(c.Request.Context(), `
+	err := svc.pool.QueryRow(c.Request.Context(), `
 		SELECT id, name, description, project_id, port_id, admin_state_up, status, created_at, updated_at
 		FROM trunks
 		WHERE id = $1 AND `+common.OwnerOrAdmin("project_id", "$2", "$3")+`
-	`, trunkID, projectID, isAdmin(c)).Scan(&id, &name, &description, &projectIDStr, &portID, &adminStateUp, &status, &createdAt, &updatedAt)
+	`, trunkID, projectID, globalScope(c)).Scan(&id, &name, &description, &projectIDStr, &portID, &adminStateUp, &status, &createdAt, &updatedAt)
 
 	if err != nil {
 		log.Error().Err(err).Str("operation", "update_trunk_fetch").Msg("failed to fetch updated trunk")
@@ -358,12 +353,11 @@ func (svc *Service) UpdateTrunk(c *gin.Context) {
 // DeleteTrunk handles DELETE /v2.0/trunks/:id
 func (svc *Service) DeleteTrunk(c *gin.Context) {
 	trunkID := c.Param("id")
-	projectID := c.GetString("project_id")
 
-	result, err := svc.pool.Exec(c.Request.Context(),
-		"DELETE FROM trunks WHERE id = $1 AND "+common.OwnerOrAdmin("project_id", "$2", "$3"),
-		trunkID, projectID, isAdmin(c),
-	)
+	if !svc.authorizeResource(c, trunkKind, trunkID) {
+		return
+	}
+	result, err := svc.pool.Exec(c.Request.Context(), "DELETE FROM trunks WHERE id::text = $1", trunkID)
 
 	if err != nil {
 		log.Error().Err(err).Str("operation", "delete_trunk").Msg("failed to delete trunk")
@@ -398,29 +392,24 @@ func (svc *Service) AddSubports(c *gin.Context) {
 		return
 	}
 
-	// Verify trunk exists
-	var exists bool
-	err := svc.pool.QueryRow(c.Request.Context(),
-		"SELECT EXISTS(SELECT 1 FROM trunks WHERE id = $1 AND "+common.OwnerOrAdmin("project_id", "$2", "$3")+")",
-		trunkID, projectID, isAdmin(c),
-	).Scan(&exists)
-
-	if err != nil || !exists {
-		common.SendError(c, common.NewNotFoundError("trunk"))
+	// The trunk, the caller's or any project's for an administrator; the route's rule on its project.
+	if !svc.authorizeResource(c, trunkKind, trunkID) {
 		return
 	}
 
 	// Every subport is a port the caller can see, all checked before any is added.
 	ports := make([]string, len(req.SubPorts))
 	for i, subPort := range req.SubPorts {
-		if ports[i], err = trunkPort(c.Request.Context(), svc.pool, subPort.PortID, scopeOf(c)); err != nil {
+		port, err := trunkPort(c.Request.Context(), svc.pool, subPort.PortID, scopeOf(c))
+		if err != nil {
 			sendChangeError(c, err, "add a subport to", "trunk")
 			return
 		}
+		ports[i] = port
 	}
 	for i, subPort := range req.SubPorts {
 		portID := ports[i]
-		_, err = svc.pool.Exec(c.Request.Context(), `
+		_, err := svc.pool.Exec(c.Request.Context(), `
 			INSERT INTO trunk_subports (trunk_id, port_id, segmentation_type, segmentation_id, created_at)
 			VALUES ($1, $2, $3, $4, $5)
 			ON CONFLICT (trunk_id, port_id) DO NOTHING
@@ -446,11 +435,11 @@ func (svc *Service) AddSubports(c *gin.Context) {
 	var adminStateUp bool
 	var createdAt, updatedAt time.Time
 
-	err = svc.pool.QueryRow(c.Request.Context(), `
+	err := svc.pool.QueryRow(c.Request.Context(), `
 		SELECT id, name, description, project_id, port_id, admin_state_up, status, created_at, updated_at
 		FROM trunks
 		WHERE id = $1 AND `+common.OwnerOrAdmin("project_id", "$2", "$3")+`
-	`, trunkID, projectID, isAdmin(c)).Scan(&id, &name, &description, &projectIDStr, &portID, &adminStateUp, &status, &createdAt, &updatedAt)
+	`, trunkID, projectID, globalScope(c)).Scan(&id, &name, &description, &projectIDStr, &portID, &adminStateUp, &status, &createdAt, &updatedAt)
 
 	if err != nil {
 		log.Error().Err(err).Str("operation", "add_subports_fetch").Msg("failed to fetch trunk after adding subports")
@@ -518,21 +507,14 @@ func (svc *Service) RemoveSubports(c *gin.Context) {
 		return
 	}
 
-	// Verify trunk exists
-	var exists bool
-	err := svc.pool.QueryRow(c.Request.Context(),
-		"SELECT EXISTS(SELECT 1 FROM trunks WHERE id = $1 AND "+common.OwnerOrAdmin("project_id", "$2", "$3")+")",
-		trunkID, projectID, isAdmin(c),
-	).Scan(&exists)
-
-	if err != nil || !exists {
-		common.SendError(c, common.NewNotFoundError("trunk"))
+	// The trunk, the caller's or any project's for an administrator; the route's rule on its project.
+	if !svc.authorizeResource(c, trunkKind, trunkID) {
 		return
 	}
 
 	// Remove subports
 	for _, subPort := range req.SubPorts {
-		_, err = svc.pool.Exec(c.Request.Context(),
+		_, err := svc.pool.Exec(c.Request.Context(),
 			"DELETE FROM trunk_subports WHERE trunk_id = $1 AND port_id = $2",
 			trunkID, subPort.PortID,
 		)
@@ -557,11 +539,11 @@ func (svc *Service) RemoveSubports(c *gin.Context) {
 	var adminStateUp bool
 	var createdAt, updatedAt time.Time
 
-	err = svc.pool.QueryRow(c.Request.Context(), `
+	err := svc.pool.QueryRow(c.Request.Context(), `
 		SELECT id, name, description, project_id, port_id, admin_state_up, status, created_at, updated_at
 		FROM trunks
 		WHERE id = $1 AND `+common.OwnerOrAdmin("project_id", "$2", "$3")+`
-	`, trunkID, projectID, isAdmin(c)).Scan(&id, &name, &description, &projectIDStr, &portID, &adminStateUp, &status, &createdAt, &updatedAt)
+	`, trunkID, projectID, globalScope(c)).Scan(&id, &name, &description, &projectIDStr, &portID, &adminStateUp, &status, &createdAt, &updatedAt)
 
 	if err != nil {
 		log.Error().Err(err).Str("operation", "remove_subports_fetch").Msg("failed to fetch trunk after removing subports")

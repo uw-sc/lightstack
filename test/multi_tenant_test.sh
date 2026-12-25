@@ -612,25 +612,21 @@ else
     log_fail "Admin's ?all_tenants listing did not include another project's server"
 fi
 
-# A non-admin passing all_tenants is IGNORED, not refused: the answer must be
-# byte-identical to the same request without it, or the parameter's existence
-# leaks (FR-005b).
-#
-# Both halves are anchored on 200 first. Comparing two responses to each other
-# and to nothing else is a check that passes when BOTH fail: an expired or
-# unprivileged token makes the two error bodies identical, and the assertion
-# reports success for a request that never listed anything.
+# A non-admin passing all_tenants is REFUSED, as upstream: 403 naming the listing's
+# get_all_tenants rule (SPEC-039). The plain list still answers 200, so the refusal is
+# the parameter's and not a token that lists nothing.
 U2_WITH=$(curl -s -w '\n%{http_code}' "http://localhost:8774/v2.1/servers?all_tenants=1" -H "X-Auth-Token: $USER2_TOKEN")
-U2_WITHOUT=$(curl -s -w '\n%{http_code}' "http://localhost:8774/v2.1/servers" -H "X-Auth-Token: $USER2_TOKEN")
+U2_WITHOUT_CODE=$(curl -s -o /dev/null -w '%{http_code}' "http://localhost:8774/v2.1/servers" -H "X-Auth-Token: $USER2_TOKEN")
 U2_WITH_CODE=$(printf '%s' "$U2_WITH" | tail -n1)
-U2_WITHOUT_CODE=$(printf '%s' "$U2_WITHOUT" | tail -n1)
+U2_WITH_BODY=$(printf '%s' "$U2_WITH" | sed '$d')
+ALL_TENANTS_RULE="os_compute_api:servers:index:get_all_tenants"
 
-if [ "$U2_WITH_CODE" != "200" ] || [ "$U2_WITHOUT_CODE" != "200" ]; then
-    log_fail "Non-admin listing returned HTTP $U2_WITH_CODE / $U2_WITHOUT_CODE; expected 200 for both, so the comparison below would be vacuous"
-elif [ "$(printf '%s' "$U2_WITH" | sed '$d')" = "$(printf '%s' "$U2_WITHOUT" | sed '$d')" ]; then
-    log_pass "Non-admin's all_tenants is silently ignored, not refused"
+if [ "$U2_WITHOUT_CODE" != "200" ]; then
+    log_fail "Non-admin's plain listing returned HTTP $U2_WITHOUT_CODE; expected 200, so the refusal below would be vacuous"
+elif [ "$U2_WITH_CODE" = "403" ] && printf '%s' "$U2_WITH_BODY" | grep -qF "$ALL_TENANTS_RULE"; then
+    log_pass "Non-admin's all_tenants is refused 403 naming $ALL_TENANTS_RULE"
 else
-    log_fail "Non-admin's answer changed with all_tenants — the gate is observable"
+    log_fail "Non-admin's all_tenants answered HTTP $U2_WITH_CODE ($U2_WITH_BODY); want 403 naming $ALL_TENANTS_RULE"
 fi
 
 # =============================================================================

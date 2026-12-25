@@ -39,7 +39,7 @@ func TestUsageFailureIs500(t *testing.T) {
 	r := newCinderTestRouter()
 	hdr := cinderAuthHdr(seededProjectID, seededUserID)
 	for _, path := range []string{
-		"/v3/quota-sets/" + seededProjectID + "?usage=true",
+		"/v3/os-quota-sets/" + seededProjectID + "?usage=true",
 		"/v3/limits",
 	} {
 		if code, body := serveWithTableLocked(t, r, "volumes", http.MethodGet, path, hdr); code != http.StatusInternalServerError {

@@ -10,7 +10,7 @@ import (
 	"github.com/google/uuid"
 )
 
-func TestFlavorOperatorHandlersRequireAdmin(t *testing.T) {
+func TestFlavorOperatorHandlersAreAdminOnly(t *testing.T) {
 	requireDB(t)
 	r := newNovaTestRouter()
 	flavorID := uuid.NewString()

@@ -1,17 +1,42 @@
 package cinder
 
 import (
-	"errors"
 	"net/http"
 	"time"
-
-	"github.com/cobaltcore-dev/lightstack/internal/database"
 
 	"github.com/cobaltcore-dev/lightstack/internal/common"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	"github.com/rs/zerolog/log"
 )
+
+// groupRow is a volume group as its views render it.
+type groupRow struct {
+	ID                   string
+	Name, Description    *string
+	Status, GroupType    string
+	CreatedAt, UpdatedAt time.Time
+}
+
+// groupColumns are the columns groupRow.fields scans, in order.
+const groupColumns = "id, name, description, status, group_type, created_at, updated_at"
+
+func (g *groupRow) fields() []any {
+	return []any{&g.ID, &g.Name, &g.Description, &g.Status, &g.GroupType, &g.CreatedAt, &g.UpdatedAt}
+}
+
+// view is the group's body.
+func (g groupRow) view() gin.H {
+	return gin.H{
+		"id":          g.ID,
+		"name":        g.Name,
+		"description": g.Description,
+		"status":      g.Status,
+		"group_type":  g.GroupType,
+		"created_at":  apiTime(g.CreatedAt),
+		"updated_at":  apiTime(g.UpdatedAt),
+	}
+}
 
 // ListGroups lists all volume groups. Serves both `groups` and `groups/detail` —
 // Lightstack's group objects already carry every field it models, so the detailed view has
@@ -20,11 +45,8 @@ import (
 func (svc *Service) ListGroups(c *gin.Context) {
 	f := &common.SQLFilter{}
 	listScope(c, f, "project_id")
-	rows, err := svc.pool.Query(c.Request.Context(), `
-		SELECT id, project_id, name, description, status, group_type, created_at, updated_at
-		FROM volume_groups`+f.Where()+`
-		ORDER BY created_at DESC
-	`, f.Args()...)
+	rows, err := svc.pool.Query(c.Request.Context(),
+		"SELECT "+groupColumns+" FROM volume_groups"+f.Where()+" ORDER BY created_at DESC", f.Args()...)
 	if err != nil {
 		log.Error().Err(err).Str("operation", "list_groups").Msg("failed to query volume groups")
 		common.SendError(c, common.NewInternalServerError("failed to list groups"))
@@ -32,36 +54,15 @@ func (svc *Service) ListGroups(c *gin.Context) {
 	}
 	defer rows.Close()
 
-	groups := []map[string]any{}
+	groups := []gin.H{}
 	for rows.Next() {
-		var (
-			id          string
-			projectID   string
-			name        *string
-			description *string
-			status      string
-			groupType   string
-			createdAt   time.Time
-			updatedAt   time.Time
-		)
-
-		err := rows.Scan(&id, &projectID, &name, &description, &status, &groupType, &createdAt, &updatedAt)
-		if err != nil {
+		var g groupRow
+		if err := rows.Scan(g.fields()...); err != nil {
 			log.Error().Err(err).Str("operation", "scan_group").Msg("failed to scan group row")
 			common.SendError(c, common.NewInternalServerError("failed to read group data"))
 			return
 		}
-
-		group := map[string]any{
-			"id":          id,
-			"name":        name,
-			"description": description,
-			"status":      status,
-			"group_type":  groupType,
-			"created_at":  createdAt.Format(time.RFC3339),
-			"updated_at":  updatedAt.Format(time.RFC3339),
-		}
-		groups = append(groups, group)
+		groups = append(groups, g.view())
 	}
 	if err := rows.Err(); err != nil {
 		log.Error().Err(err).Msg("rows iteration error")
@@ -89,13 +90,15 @@ func (svc *Service) CreateGroup(c *gin.Context) {
 		return
 	}
 
-	groupID := uuid.New().String()
 	now := time.Now()
-
+	g := groupRow{
+		ID: uuid.New().String(), Name: req.Group.Name, Description: req.Group.Description,
+		Status: "available", GroupType: req.Group.GroupType, CreatedAt: now, UpdatedAt: now,
+	}
 	_, err := svc.pool.Exec(c.Request.Context(), `
 		INSERT INTO volume_groups (id, project_id, name, description, status, group_type, created_at, updated_at)
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-	`, groupID, projectID, req.Group.Name, req.Group.Description, "available", req.Group.GroupType, now, now)
+	`, g.ID, projectID, g.Name, g.Description, g.Status, g.GroupType, now, now)
 
 	if err != nil {
 		log.Error().Err(err).Str("operation", "create_group").Msg("failed to insert volume group")
@@ -103,68 +106,31 @@ func (svc *Service) CreateGroup(c *gin.Context) {
 		return
 	}
 
-	c.JSON(http.StatusAccepted, gin.H{
-		"group": map[string]any{
-			"id":          groupID,
-			"name":        req.Group.Name,
-			"description": req.Group.Description,
-			"status":      "available",
-			"group_type":  req.Group.GroupType,
-			"created_at":  now.Format(time.RFC3339),
-			"updated_at":  now.Format(time.RFC3339),
-		},
-	})
+	c.JSON(http.StatusAccepted, gin.H{"group": g.view()})
 }
 
-// GetGroup retrieves a group: the caller's own, or any project's for an administrator, a deleted
-// project's included (SPEC-035 FR-027), so a client can look up the group it is about to delete.
+// lookupGroup reads the group id the caller reaches: its own project's, or any project's for an
+// administrator, a deleted project's included (SPEC-035 FR-027); otherwise it answers 404.
+func (svc *Service) lookupGroup(c *gin.Context, id string) (groupRow, bool) {
+	var g groupRow
+	ok := svc.scanReachable(c, "SELECT "+groupColumns+" FROM volume_groups WHERE id = $1 AND "+ownerOrAdmin,
+		id, groupNotFound(id), g.fields()...)
+	return g, ok
+}
+
+// GetGroup retrieves a group the caller reaches, so a client can look up the group it is about to
+// delete.
 func (svc *Service) GetGroup(c *gin.Context) {
-	groupID := c.Param("id")
-	projectID := c.GetString("project_id")
-
-	var (
-		name        *string
-		description *string
-		status      string
-		groupType   string
-		createdAt   time.Time
-		updatedAt   time.Time
-	)
-
-	err := svc.pool.QueryRow(c.Request.Context(), `
-		SELECT name, description, status, group_type, created_at, updated_at
-		FROM volume_groups
-		WHERE id = $1 AND `+common.OwnerOrAdmin("project_id", "$2", "$3"),
-		groupID, projectID, common.HasRole(c, common.RoleAdmin),
-	).Scan(&name, &description, &status, &groupType, &createdAt, &updatedAt)
-
-	if errors.Is(err, database.ErrNoRows) {
-		common.SendError(c, common.NewNotFoundError("group"))
+	g, ok := svc.lookupGroup(c, c.Param("id"))
+	if !ok || !svc.authorize(c) {
 		return
 	}
-	if err != nil {
-		log.Error().Err(err).Str("operation", "get_group").Msg("failed to query volume group")
-		common.SendError(c, common.NewInternalServerError("failed to get group"))
-		return
-	}
-
-	c.JSON(http.StatusOK, gin.H{
-		"group": map[string]any{
-			"id":          groupID,
-			"name":        name,
-			"description": description,
-			"status":      status,
-			"group_type":  groupType,
-			"created_at":  createdAt.Format(time.RFC3339),
-			"updated_at":  updatedAt.Format(time.RFC3339),
-		},
-	})
+	c.JSON(http.StatusOK, gin.H{"group": g.view()})
 }
 
-// UpdateGroup updates a group
+// UpdateGroup updates a group the caller reaches, answering it as stored.
 func (svc *Service) UpdateGroup(c *gin.Context) {
 	groupID := c.Param("id")
-	projectID := c.GetString("project_id")
 
 	var req struct {
 		Group struct {
@@ -178,79 +144,38 @@ func (svc *Service) UpdateGroup(c *gin.Context) {
 		return
 	}
 
-	// Check if group exists
-	var exists bool
-	err := svc.pool.QueryRow(c.Request.Context(),
-		"SELECT EXISTS(SELECT 1 FROM volume_groups WHERE id = $1 AND project_id = $2)",
-		groupID, projectID,
-	).Scan(&exists)
-
-	if err != nil || !exists {
-		common.SendError(c, common.NewNotFoundError("group"))
+	if !svc.ownRow(c, "volume_groups", groupID, groupNotFound(groupID)) || !svc.authorize(c, ruleGroupGet) {
 		return
 	}
 
-	// Update group
-	_, err = svc.pool.Exec(c.Request.Context(), `
+	var g groupRow
+	err := svc.pool.QueryRow(c.Request.Context(), `
 		UPDATE volume_groups
 		SET name = COALESCE($1, name),
 		    description = COALESCE($2, description),
 		    updated_at = $3
-		WHERE id = $4 AND project_id = $5
-	`, req.Group.Name, req.Group.Description, time.Now(), groupID, projectID)
-
+		WHERE id = $4
+		RETURNING `+groupColumns,
+		req.Group.Name, req.Group.Description, time.Now(), groupID,
+	).Scan(g.fields()...)
 	if err != nil {
 		log.Error().Err(err).Str("operation", "update_group").Msg("failed to update volume group")
 		common.SendError(c, common.NewInternalServerError("failed to update group"))
 		return
 	}
 
-	// Fetch updated group
-	var (
-		name        *string
-		description *string
-		status      string
-		groupType   string
-		createdAt   time.Time
-		updatedAt   time.Time
-	)
+	c.JSON(http.StatusOK, gin.H{"group": g.view()})
+}
 
-	err = svc.pool.QueryRow(c.Request.Context(), `
-		SELECT name, description, status, group_type, created_at, updated_at
-		FROM volume_groups
-		WHERE id = $1 AND project_id = $2
-	`, groupID, projectID).Scan(&name, &description, &status, &groupType, &createdAt, &updatedAt)
-
-	if err != nil {
-		log.Error().Err(err).Str("operation", "fetch_updated_group").Msg("failed to fetch updated group")
-		common.SendError(c, common.NewInternalServerError("failed to fetch updated group"))
+// DeleteGroup deletes a group the caller reaches. The group is looked up before group:get and
+// group:delete are checked, so another project's answers 404.
+func (svc *Service) DeleteGroup(c *gin.Context) {
+	groupID := c.Param("id")
+	if !svc.ownRow(c, "volume_groups", groupID, groupNotFound(groupID)) || !svc.authorize(c, ruleGroupGet) {
 		return
 	}
 
-	c.JSON(http.StatusOK, gin.H{
-		"group": map[string]any{
-			"id":          groupID,
-			"name":        name,
-			"description": description,
-			"status":      status,
-			"group_type":  groupType,
-			"created_at":  createdAt.Format(time.RFC3339),
-			"updated_at":  updatedAt.Format(time.RFC3339),
-		},
-	})
-}
-
-// DeleteGroup deletes a group: the caller's own, or any project's for an administrator, a deleted
-// project's included (SPEC-035 FR-027).
-func (svc *Service) DeleteGroup(c *gin.Context) {
-	groupID := c.Param("id")
-	projectID := c.GetString("project_id")
-
-	result, err := svc.pool.Exec(c.Request.Context(),
-		"DELETE FROM volume_groups WHERE id = $1 AND "+common.OwnerOrAdmin("project_id", "$2", "$3"),
-		groupID, projectID, common.HasRole(c, common.RoleAdmin),
-	)
-
+	result, err := svc.pool.Exec(c.Request.Context(), "DELETE FROM volume_groups WHERE id = $1", groupID)
 	if err != nil {
 		log.Error().Err(err).Str("operation", "delete_group").Msg("failed to delete volume group")
 		common.SendError(c, common.NewInternalServerError("failed to delete group"))
@@ -258,7 +183,7 @@ func (svc *Service) DeleteGroup(c *gin.Context) {
 	}
 
 	if result.RowsAffected() == 0 {
-		common.SendError(c, common.NewNotFoundError("group"))
+		common.SendError(c, groupNotFound(groupID))
 		return
 	}
 

@@ -559,25 +559,30 @@ func sortedKeysOf(m map[string][]string) []string {
 }
 
 // applyPortCreate applies a new port before the answer (SPEC-033 FR-008): its DHCP reservation on the
-// network node when its addresses are DHCP's, and the firewall of every bound port whose rules expand
-// one of its groups, which it joins with its addresses (R29, R32). A new port is bound to no node yet:
-// Nova binds it when its guest boots.
-func (svc *Service) applyPortCreate(ctx context.Context, networkID string, dhcp bool, groups []string) error {
+// network node when its addresses are DHCP's, its own chains on its node when the create binds it
+// (binding:host_id), and the firewall of every bound port whose rules expand one of its groups, which
+// it joins with its addresses (R29, R32). A port created unbound is bound by Nova when its guest boots.
+func (svc *Service) applyPortCreate(ctx context.Context, portID, networkID string, dhcp bool, groups []string) error {
 	if dhcp {
 		if err := svc.convergeDHCPUnit(ctx, networkID); err != nil {
 			return err
 		}
 	}
-	return svc.convergePorts(ctx, portChange{members: groups})
+	return svc.convergePorts(ctx, portChange{ports: []string{portID}, members: groups})
 }
 
-// reapplyPortCreate converges what a port create touched from the records again, after its undo. What
-// it cannot apply, the reconciliation pass converges.
-func (svc *Service) reapplyPortCreate(ctx context.Context, networkID string, dhcp bool, groups []string) {
+// reapplyPortCreate converges what a port create touched from the records again, after its undo: the
+// node a bound create gave the port's chains (host, "" for none), as a binding that left it, and the ports
+// whose rules expand its groups. What it cannot apply, the reconciliation pass converges.
+func (svc *Service) reapplyPortCreate(ctx context.Context, portID, networkID, host string, dhcp bool, groups []string) {
 	if dhcp {
 		svc.reapplyDHCP(ctx, networkID)
 	}
-	if err := svc.convergePorts(context.WithoutCancel(ctx), portChange{members: groups}); err != nil {
+	ctx = context.WithoutCancel(ctx)
+	if err := svc.convergeBinding(ctx, portID, host, ""); err != nil {
+		log.Error().Err(err).Str("port_id", portID).Msg("converge the node of an undone port again; the reconciliation pass converges it")
+	}
+	if err := svc.convergePorts(ctx, portChange{members: groups}); err != nil {
 		log.Error().Err(err).Strs("groups", groups).Msg("converge the ports of a port's groups again; the reconciliation pass converges them")
 	}
 }

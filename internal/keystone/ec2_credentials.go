@@ -1,7 +1,9 @@
 package keystone
 
 import (
+	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -34,7 +36,9 @@ func randHex(n int) (string, error) {
 	return hex.EncodeToString(b), nil
 }
 
-func ec2CredentialView(userID, tenantID, access, secret string) gin.H {
+// ec2CredentialView renders an EC2 credential, its self link absolute on Identity's base URL as
+// upstream's (users.py _add_self_referential_link).
+func ec2CredentialView(c *gin.Context, userID, tenantID, access, secret string) gin.H {
 	return gin.H{
 		"user_id":   userID,
 		"tenant_id": tenantID,
@@ -42,53 +46,80 @@ func ec2CredentialView(userID, tenantID, access, secret string) gin.H {
 		"secret":    secret,
 		"trust_id":  nil,
 		"links": gin.H{
-			"self": "/v3/users/" + userID + "/credentials/OS-EC2/" + access,
+			"self": identityBaseURL(c) + "/v3/users/" + userID + "/credentials/OS-EC2/" + access,
 		},
 	}
 }
 
-// denyIfNotSelfOrAdmin writes a 403/404 and returns denied=true when the caller is
-// neither the target user nor an admin, or when the id is malformed. The EC2-credential
-// API returns the secret, so every handler must be owner-or-admin only — otherwise any
-// authenticated tenant could read or mint another user's S3 credential and reach that
-// tenant's RGW namespace (SPEC-014 FR-007; mirrors the self-or-admin check in
-// ChangePassword). Application credentials and user tokens use it too, so its 403 names
-// none of them (SPEC-037 R7). The management group's canonicalization middleware puts valid
-// ids in canonical form so the caller's queries match on SQLite's text ids.
-func denyIfNotSelfOrAdmin(c *gin.Context, userID string) (string, bool) {
-	if !sameUser(c.GetString("user_id"), userID) && !common.HasRole(c, common.RoleAdmin) {
-		common.SendError(c, common.NewForbiddenError("cannot manage another user's resources"))
-		return "", true
+// ec2CredentialID is the id upstream gives an EC2 credential and names in its 404: the SHA-256 of
+// the access key (keystone/api/users.py _get_credential_id).
+func ec2CredentialID(access string) string {
+	sum := sha256.Sum256([]byte(access))
+	return hex.EncodeToString(sum[:])
+}
+
+// ec2Credential is one stored EC2 credential, as the show and delete routes look it up.
+type ec2Credential struct {
+	userID    string
+	projectID *string
+	blob      string
+}
+
+// lookupEC2Credential finds the EC2 credential of an access key, whoever owns it, and checks the
+// route's rule on its owner: upstream looks the credential up first (404 "Could not find credential:
+// <sha256>.") and binds the rule to the credential's user, not the URL's (users.py:170-179); then the
+// URL's user must exist (404, users.py get and delete). It answers the request and returns false when
+// the credential is missing, the rule refuses or the URL's user is missing.
+func (svc *Service) lookupEC2Credential(c *gin.Context, access string) (ec2Credential, bool) {
+	cred, apiErr := svc.ec2CredentialByAccess(c.Request.Context(), access)
+	if apiErr != nil {
+		common.SendError(c, apiErr)
+		return cred, false
 	}
-	// Authorization passed; the path id must still be a well-formed user id or no
-	// such user exists (cloud-storage#515). Checked after authz so a 403 always
-	// precedes this 404 (FR-009), and so a malformed id never reaches the query.
-	if uuid.Validate(userID) != nil {
-		common.SendError(c, common.NewIdentityNotFoundError("user", userID))
-		return "", true
+	if !svc.authorize(c, userTarget(cred.userID)) {
+		return cred, false
 	}
-	return userID, false
+	userID := c.Param("id")
+	return cred, !denyIfMalformedID(c, "user", userID) && !svc.rowExistsOr404(c, userExistsQuery, "user", userID)
+}
+
+// ec2CredentialByAccess reads the EC2 credential of an access key, whoever owns it: 404 "Could not
+// find credential: <sha256>." when there is none.
+func (svc *Service) ec2CredentialByAccess(ctx context.Context, access string) (ec2Credential, *common.OpenStackError) {
+	var cred ec2Credential
+	err := svc.pool.QueryRow(ctx,
+		`SELECT user_id, project_id, blob FROM credentials WHERE access_key = $1 AND type = 'ec2'`,
+		access).Scan(&cred.userID, &cred.projectID, &cred.blob)
+	switch {
+	case errors.Is(err, database.ErrNoRows):
+		return cred, common.NewIdentityNotFoundError("credential", ec2CredentialID(access))
+	case err != nil:
+		log.Error().Err(err).Str("operation", "lookup_ec2_credential").Msg("failed to look up EC2 credential")
+		return cred, common.NewInternalServerError("failed to look up EC2 credential")
+	}
+	return cred, nil
 }
 
 // CreateEC2Credential mints a long-lived, project-scoped S3 access/secret pair
 // for a user (OpenStack EC2-credentials API; SPEC-014 FR-005).
-// POST /v3/users/:id/credentials/OS-EC2
+// POST /v3/users/:id/credentials/OS-EC2. The route's rule (the user with member, or an
+// administrator) comes first, then the user's existence (404), then the project's.
+//
+// tenant_id may name any existing project, as upstream's (users.py post: get_project alone, no role
+// required); without one, the token's project. A credential for a project its user holds no role on
+// authenticates nothing: /v3/s3tokens and /v3/ec2tokens refuse it (validateSignedRequest).
 func (svc *Service) CreateEC2Credential(c *gin.Context) {
-	userID, denied := denyIfNotSelfOrAdmin(c, c.Param("id"))
-	if denied {
+	userID := c.Param("id")
+	if denyIfMalformedID(c, "user", userID) || svc.rowExistsOr404(c, userExistsQuery, "user", userID) {
 		return
 	}
-	isAdmin := common.HasRole(c, common.RoleAdmin)
 
 	var req struct {
 		TenantID string `json:"tenant_id"`
 	}
 	_ = c.ShouldBindJSON(&req)
-	// Admins may scope the credential to any project; a self-service caller is
-	// bound to its own currently-scoped project so it can't mint a credential into
-	// a project it has no role in.
 	projectID := req.TenantID
-	if projectID == "" || !isAdmin {
+	if projectID == "" {
 		projectID = c.GetString("project_id")
 	}
 	if projectID == "" {
@@ -149,14 +180,15 @@ func (svc *Service) CreateEC2Credential(c *gin.Context) {
 		return
 	}
 
-	c.JSON(201, gin.H{"credential": ec2CredentialView(userID, projectID, access, secret)})
+	c.JSON(201, gin.H{"credential": ec2CredentialView(c, userID, projectID, access, secret)})
 }
 
 // ListEC2Credentials lists a user's EC2 credentials.
 // GET /v3/users/:id/credentials/OS-EC2
 func (svc *Service) ListEC2Credentials(c *gin.Context) {
-	userID, denied := denyIfNotSelfOrAdmin(c, c.Param("id"))
-	if denied {
+	// The route's rule (self or admin) has passed; then the user's existence.
+	userID := c.Param("id")
+	if denyIfMalformedID(c, "user", userID) || svc.rowExistsOr404(c, userExistsQuery, "user", userID) {
 		return
 	}
 	rows, err := svc.pool.Query(c.Request.Context(),
@@ -184,7 +216,7 @@ func (svc *Service) ListEC2Credentials(c *gin.Context) {
 		if projectID != nil {
 			tid = *projectID
 		}
-		creds = append(creds, ec2CredentialView(userID, tid, b.Access, b.Secret))
+		creds = append(creds, ec2CredentialView(c, userID, tid, b.Access, b.Secret))
 	}
 	if err := rows.Err(); err != nil {
 		log.Error().Err(err).Msg("ec2 cred list: rows iteration error")
@@ -198,54 +230,37 @@ func (svc *Service) ListEC2Credentials(c *gin.Context) {
 // GetEC2Credential returns one EC2 credential by access key.
 // GET /v3/users/:id/credentials/OS-EC2/:access
 func (svc *Service) GetEC2Credential(c *gin.Context) {
-	userID, denied := denyIfNotSelfOrAdmin(c, c.Param("id"))
-	access := c.Param("access")
-	if denied {
+	cred, ok := svc.lookupEC2Credential(c, c.Param("access"))
+	if !ok {
 		return
 	}
-
-	var projectID *string
-	var blob string
-	err := svc.pool.QueryRow(c.Request.Context(),
-		`SELECT project_id, blob FROM credentials WHERE user_id = $1 AND access_key = $2 AND type = 'ec2'`,
-		userID, access).Scan(&projectID, &blob)
-	if errors.Is(err, database.ErrNoRows) {
-		common.SendError(c, common.NewNotFoundError("credential"))
-		return
-	}
-	if err != nil {
-		log.Error().Err(err).Str("operation", "get_ec2_credential").Msg("failed to get EC2 credential")
-		common.SendError(c, common.NewInternalServerError("failed to get EC2 credential"))
-		return
-	}
-
 	var b ec2Blob
-	_ = json.Unmarshal([]byte(blob), &b)
+	_ = json.Unmarshal([]byte(cred.blob), &b)
 	tid := b.TenantID
-	if projectID != nil {
-		tid = *projectID
+	if cred.projectID != nil {
+		tid = *cred.projectID
 	}
-	c.JSON(200, gin.H{"credential": ec2CredentialView(userID, tid, b.Access, b.Secret)})
+	c.JSON(200, gin.H{"credential": ec2CredentialView(c, cred.userID, tid, b.Access, b.Secret)})
 }
 
 // DeleteEC2Credential revokes an EC2 credential (deletes the row).
 // DELETE /v3/users/:id/credentials/OS-EC2/:access
 func (svc *Service) DeleteEC2Credential(c *gin.Context) {
-	userID, denied := denyIfNotSelfOrAdmin(c, c.Param("id"))
 	access := c.Param("access")
-	if denied {
+	cred, ok := svc.lookupEC2Credential(c, access)
+	if !ok {
 		return
 	}
 
 	res, err := svc.pool.Exec(c.Request.Context(),
-		`DELETE FROM credentials WHERE user_id = $1 AND access_key = $2 AND type = 'ec2'`, userID, access)
+		`DELETE FROM credentials WHERE user_id = $1 AND access_key = $2 AND type = 'ec2'`, cred.userID, access)
 	if err != nil {
 		log.Error().Err(err).Str("operation", "delete_ec2_credential").Msg("failed to delete EC2 credential")
 		common.SendError(c, common.NewInternalServerError("failed to delete EC2 credential"))
 		return
 	}
 	if res.RowsAffected() == 0 {
-		common.SendError(c, common.NewNotFoundError("credential"))
+		common.SendError(c, common.NewIdentityNotFoundError("credential", ec2CredentialID(access)))
 		return
 	}
 	c.Status(204)

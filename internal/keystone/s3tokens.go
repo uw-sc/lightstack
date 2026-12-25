@@ -29,13 +29,16 @@ type s3TokenRequest struct {
 }
 
 // S3Tokens validates an S3-signed request on behalf of Ceph RGW
-// (rgw s3 auth use keystone). Public + self-validating: the S3 signature IS the
-// credential — Lightstack resolves the EC2 credential by access key and recomputes the
-// signature from the stored secret (SPEC-014 FR-006). POST /v3/s3tokens.
+// (rgw s3 auth use keystone). The caller is RGW with its own token, which
+// identity:s3tokens_validate requires to be an administrator's or a service's —
+// checked by the route before this handler, as upstream does. The S3 signature
+// is the end user's credential: Lightstack resolves the EC2 credential by access
+// key and recomputes the signature from the stored secret (SPEC-014 FR-006).
+// POST /v3/s3tokens.
 func (svc *Service) S3Tokens(c *gin.Context) { svc.validateSignedRequest(c) }
 
 // authFailed is Keystone's generic auth-failure message. Every 401 from the
-// s3tokens/ec2tokens endpoints (and renderS3Token) returns it, never the
+// s3tokens/ec2tokens endpoints (and renderS3Token) and the password change returns it, never the
 // specific reason — real Keystone masks Unauthorized reasons this way
 // (SecurityError with insecure_debug off) so it never confirms *why* a request
 // failed: a valid key with a bad signature returns exactly this string, not
@@ -59,8 +62,8 @@ func (svc *Service) validateSignedRequest(c *gin.Context) {
 	// authFailed is declared at package level so renderS3Token denies with the
 	// same masked message.
 	// The response stays masked (above), but every rejection is logged with its
-	// specific reason server-side: these endpoints are public by design, so the log
-	// is the only signal that someone is probing them (Constitution Art. V; PR #73
+	// specific reason server-side: the log is the only signal that someone is
+	// probing them (Constitution Art. V; PR #73
 	// review r3710749072). The access key is an identifier, not a secret — the stored
 	// secret and the client signature are never logged.
 	denied := func(reason string) {
@@ -212,43 +215,19 @@ func (svc *Service) renderS3Token(c *gin.Context, userID, projectID string) {
 	if id, err := uuid.Parse(projectID); err == nil {
 		projectID = id.String()
 	}
-	var projectName string
-	var projectEnabled bool
-	if err := svc.pool.QueryRow(c.Request.Context(),
-		"SELECT id, name, enabled FROM projects WHERE id = $1", projectID,
-	).Scan(&projectID, &projectName, &projectEnabled); err != nil || !projectEnabled {
-		log.Warn().Err(err).Str("project_id", projectID).
-			Msg("s3tokens: project is missing or disabled")
-		common.SendError(c, common.NewUnauthorizedError(authFailed))
-		return
-	}
-
-	roles := []gin.H{}
-	rows, err := svc.pool.Query(c.Request.Context(), `
-		SELECT DISTINCT r.name FROM roles r
-		JOIN role_assignments ra ON ra.role_id = r.id
-		WHERE ra.user_id = $1 AND ra.project_id = $2`, userID, projectID)
+	// The project and its domain must be live, as for any token. Credentials survive role removal:
+	// a valid signature alone no longer authorizes a project after that membership has been revoked.
+	scope, err := readProjectScope(c.Request.Context(), svc.pool, userID, projectID)
 	if err != nil {
-		log.Warn().Err(err).Msg("s3tokens: role lookup failed")
+		log.Warn().Err(err).Str("user_id", userID).Str("project_id", projectID).
+			Msg("s3tokens: project is missing or disabled, or no verified project role")
 		common.SendError(c, common.NewUnauthorizedError(authFailed))
 		return
 	}
-	defer rows.Close()
-	for rows.Next() {
-		var name string
-		if err := rows.Scan(&name); err != nil {
-			log.Warn().Err(err).Msg("s3tokens: role scan failed")
-			common.SendError(c, common.NewUnauthorizedError(authFailed))
-			return
-		}
+	projectName := scope.Name
+	roles := make([]gin.H, 0, len(scope.Roles))
+	for _, name := range scope.Roles {
 		roles = append(roles, gin.H{"name": name})
-	}
-	// Credentials survive role removal. A valid signature alone no longer
-	// authorizes a project after that membership has been revoked.
-	if err := rows.Err(); err != nil || len(roles) == 0 {
-		log.Warn().Err(err).Str("user_id", userID).Msg("s3tokens: no verified project role")
-		common.SendError(c, common.NewUnauthorizedError(authFailed))
-		return
 	}
 
 	// RGW parses the response as a full Keystone token and requires expires_at

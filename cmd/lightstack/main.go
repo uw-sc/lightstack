@@ -17,7 +17,6 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/cobaltcore-dev/lightstack/internal/apiversion"
 	"github.com/cobaltcore-dev/lightstack/internal/cinder"
 	"github.com/cobaltcore-dev/lightstack/internal/common"
 	"github.com/cobaltcore-dev/lightstack/internal/compute"
@@ -419,7 +418,7 @@ func main() {
 
 	// Create HTTP servers for each service
 	servers := []*http.Server{
-		createKeystoneServer(cfg, keystoneService, authService, healthChecker, release),
+		createKeystoneServer(cfg, keystoneService, authService, healthChecker),
 		createNovaServer(cfg, novaService, authService),
 		createNeutronServer(cfg, neutronService, authService),
 		createCinderServer(cfg, cinderService, authService),
@@ -809,8 +808,8 @@ func newEngine() *gin.Engine {
 	return r
 }
 
-// release supplies the root version document, which this server builds itself (SPEC-036).
-func createKeystoneServer(cfg *common.Config, svc *keystone.Service, authService *keystone.AuthService, checker *health.Checker, release apiversion.Release) *http.Server {
+// createKeystoneServer serves Identity; its root version document comes from svc.RegisterRoutes.
+func createKeystoneServer(cfg *common.Config, svc *keystone.Service, authService *keystone.AuthService, checker *health.Checker) *http.Server {
 	r := newEngine()
 	// FIRST, and on the engine rather than only the /v3 group (which keeps
 	// its own copy for the test routers): keystone answers in its own error
@@ -823,32 +822,19 @@ func createKeystoneServer(cfg *common.Config, svc *keystone.Service, authService
 	r.Use(middleware.LoggingMiddleware())
 	r.Use(middleware.RecoveryMiddleware())
 	r.Use(middleware.CORSMiddlewareWithConfig(cfg.Server.CORSAllowedOrigins))
+	// oslo's sizelimit, after CORS as keystone/server/flask/core.py lists it: a Content-Length over
+	// the limit is refused before authentication; a body without one is read after it, which
+	// RegisterRoutes places.
+	r.Use(middleware.ContentLengthLimitMiddleware())
 	r.NoRoute(middleware.NotFoundHandler())
 	r.HandleMethodNotAllowed = true
 	r.NoMethod(middleware.MethodNotAllowedHandler())
 
 	// Unauthenticated k8s health probes + OpenStack /healthcheck alias (SPEC-013),
-	// mounted on the identity engine beside the root version route (no auth group).
+	// mounted on the identity engine beside the version routes (no auth group).
 	checker.Register(r)
 
-	// Root version discovery
-	r.GET("/", func(c *gin.Context) {
-		c.JSON(200, gin.H{
-			"versions": gin.H{
-				"values": []gin.H{
-					{
-						"id":     release.Identity.ID,
-						"status": release.Identity.Status,
-						"links": []gin.H{
-							{"rel": "self", "href": fmt.Sprintf("http://localhost:%d/v3", cfg.Keystone.Port)},
-						},
-					},
-				},
-			},
-		})
-	})
-
-	svc.RegisterRoutes(r.Group(""), middleware.AuthMiddleware(authService))
+	svc.RegisterRoutes(r.Group(""), middleware.AuthMiddleware(authService), middleware.RequestBodyLimitMiddleware())
 
 	return &http.Server{
 		Addr:              fmt.Sprintf(":%d", cfg.Keystone.Port),
@@ -866,7 +852,11 @@ func createNovaServer(cfg *common.Config, svc *nova.Service, authService *keysto
 	r.Use(middleware.LoggingMiddleware())
 	r.Use(middleware.RecoveryMiddleware())
 	r.Use(middleware.CORSMiddlewareWithConfig(cfg.Server.CORSAllowedOrigins))
+	// oslo's sizelimit: a Content-Length over the limit is refused before authentication, a body
+	// without one when it is read, after it.
+	r.Use(middleware.ContentLengthLimitMiddleware())
 	r.Use(middleware.AuthMiddleware(authService))
+	r.Use(middleware.RequestBodyLimitMiddleware())
 	r.NoRoute(middleware.NotFoundHandler())
 	r.HandleMethodNotAllowed = true
 	r.NoMethod(middleware.MethodNotAllowedHandler())
@@ -920,10 +910,15 @@ func createCinderServer(cfg *common.Config, svc *cinder.Service, authService *ke
 	r.Use(middleware.LoggingMiddleware())
 	r.Use(middleware.RecoveryMiddleware())
 	r.Use(middleware.CORSMiddlewareWithConfig(cfg.Server.CORSAllowedOrigins))
+	// oslo's sizelimit: a Content-Length over the limit is refused before authentication, a body
+	// without one when it is read, after it.
+	r.Use(middleware.ContentLengthLimitMiddleware())
 	r.Use(middleware.AuthMiddleware(authService))
+	r.Use(middleware.RequestBodyLimitMiddleware())
 	r.NoRoute(middleware.NotFoundHandler())
-	r.HandleMethodNotAllowed = true
-	r.NoMethod(middleware.MethodNotAllowedHandler())
+	// Upstream Block Storage answers no 405: its routes mapper answers 404 for a method a path does
+	// not serve, so here a method gin routes nowhere answers the not-found envelope (SPEC-039 R7).
+	r.HandleMethodNotAllowed = false
 
 	svc.RegisterRoutes(r.Group(""))
 
@@ -947,15 +942,8 @@ func createGlanceServer(cfg *common.Config, svc *glance.Service, authService *ke
 	r.HandleMethodNotAllowed = true
 	r.NoMethod(middleware.MethodNotAllowedHandler())
 
-	// Version discovery endpoints (no auth required per OpenStack spec)
-	root := r.Group("")
-	root.GET("/", svc.GetVersions)
-	root.GET("/v2", svc.GetVersionV2)
-
-	// All other routes require authentication and are under /v2
-	authGroup := r.Group("/v2")
-	authGroup.Use(middleware.AuthMiddleware(authService))
-	svc.RegisterRoutes(authGroup)
+	// The version documents without authentication, the API under /v2 behind it (RegisterRoutes).
+	svc.RegisterRoutes(r.Group(""), middleware.AuthMiddleware(authService))
 
 	return &http.Server{
 		Addr:              fmt.Sprintf(":%d", cfg.Glance.Port),

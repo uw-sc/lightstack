@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cobaltcore-dev/lightstack/internal/common/policytest"
 	"github.com/cobaltcore-dev/lightstack/internal/database"
 	"github.com/cobaltcore-dev/lightstack/internal/database/dbtest"
 	"github.com/gin-gonic/gin"
@@ -52,11 +53,9 @@ func TestServiceRunsOnItsOwnPool(t *testing.T) {
 	r := gin.New()
 	auth := NewAuthService(pool, "pool-injection-test-secret", time.Hour)
 	NewService(pool, testRelease, auth).RegisterRoutes(&r.RouterGroup, func(c *gin.Context) {
-		if roles := c.GetHeader("X-Test-Roles"); roles != "" {
-			c.Set("roles", strings.Split(roles, ","))
-		}
+		c.Set("roles", policytest.HeaderRoles(c))
 		c.Next()
-	})
+	}, passBody)
 
 	w := postTokens(t, r, passwordAuthBody(seededDefaultProjectID))
 	if w.Code != http.StatusCreated || w.Header().Get("X-Subject-Token") == "" {

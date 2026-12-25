@@ -9,7 +9,7 @@ import (
 	"github.com/google/uuid"
 )
 
-func TestOperatorUpdateDeleteAndUnmanageRoutesRequireAdmin(t *testing.T) {
+func TestOperatorUpdateDeleteAndUnmanageRoutesAreAdminOnly(t *testing.T) {
 	requireDB(t)
 	r := newCinderTestRouter()
 	member := map[string]string{"X-Test-Project": seededProjectID, "X-Test-User": seededUserID, "X-Test-Roles": "member"}
@@ -19,6 +19,11 @@ func TestOperatorUpdateDeleteAndUnmanageRoutesRequireAdmin(t *testing.T) {
 	volumeID, unmanageVolumeID, resetVolumeID, snapshotID := uuid.NewString(), uuid.NewString(), uuid.NewString(), uuid.NewString()
 	if _, err := testPool.Exec(t.Context(), "INSERT INTO volume_types (id, name, description, is_public) VALUES ($1, $2, '', false)", typeID, "review-type-"+typeID[:8]); err != nil {
 		t.Fatalf("seed volume type: %v", err)
+	}
+	// Granted to the callers' project, so the member sees the private type and meets the policy: a
+	// type it cannot see answers 404 before the extra-spec delete's rule, as upstream (_check_type).
+	if _, err := testPool.Exec(t.Context(), "INSERT INTO volume_type_access (volume_type_id, project_id) VALUES ($1, $2)", typeID, seededProjectID); err != nil {
+		t.Fatalf("grant volume type: %v", err)
 	}
 	if _, err := testPool.Exec(t.Context(), "INSERT INTO qos_specs (id, name, consumer, specs, project_id) VALUES ($1, $2, 'back-end', '{}', $3)", qosID, "review-qos-"+qosID[:8], seededProjectID); err != nil {
 		t.Fatalf("seed QoS spec: %v", err)
@@ -49,7 +54,7 @@ func TestOperatorUpdateDeleteAndUnmanageRoutesRequireAdmin(t *testing.T) {
 		{"extra specs create", http.MethodPost, "/v3/types/" + typeID + "/extra_specs", "{}"},
 		{"extra spec update", http.MethodPut, "/v3/types/" + typeID + "/extra_specs/review", "{}"},
 		{"extra spec delete", http.MethodDelete, "/v3/types/" + typeID + "/extra_specs/review", ""},
-		{"type access grant", http.MethodPost, "/v3/types/" + typeID + "/action", "{}"},
+		{"type access grant", http.MethodPost, "/v3/types/" + typeID + "/action", `{"addProjectAccess":{"project":"` + seededProjectID + `"}}`},
 		{"QoS create", http.MethodPost, "/v3/qos-specs", "{}"},
 		{"QoS update", http.MethodPut, "/v3/qos-specs/" + qosID, "{}"},
 		{"QoS delete", http.MethodDelete, "/v3/qos-specs/" + qosID, ""},
@@ -77,7 +82,7 @@ func TestOperatorUpdateDeleteAndUnmanageRoutesRequireAdmin(t *testing.T) {
 	checkAdmin(http.MethodPut, "/v3/types/"+typeID, "{\"volume_type\":{\"description\":\"admin\"}}", http.StatusOK)
 	checkAdmin(http.MethodPost, "/v3/types/"+typeID+"/extra_specs", "{\"extra_specs\":{\"review\":\"admin\"}}", http.StatusOK)
 	checkAdmin(http.MethodPut, "/v3/types/"+typeID+"/extra_specs/review", "{\"review\":\"updated\"}", http.StatusOK)
-	checkAdmin(http.MethodDelete, "/v3/types/"+typeID+"/extra_specs/review", "", http.StatusNoContent)
+	checkAdmin(http.MethodDelete, "/v3/types/"+typeID+"/extra_specs/review", "", http.StatusAccepted) // upstream: 202 (types_extra_specs.py delete)
 	checkAdmin(http.MethodPost, "/v3/types/"+typeID+"/action", fmt.Sprintf("{\"addProjectAccess\":{\"project\":%q}}", seededProjectID), http.StatusAccepted)
 	checkAdmin(http.MethodPost, "/v3/types/"+typeID+"/action", fmt.Sprintf("{\"removeProjectAccess\":{\"project\":%q}}", seededProjectID), http.StatusAccepted)
 	checkAdmin(http.MethodPut, "/v3/qos-specs/"+qosID, "{\"qos_specs\":{\"iops\":\"10\"}}", http.StatusOK)

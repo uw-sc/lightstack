@@ -65,6 +65,8 @@ type Service struct {
 	// fdb writes a port's VXLAN forwarding row in the port's own transaction: the VXLAN coordinator
 	// when VXLAN is on, nil otherwise, or a fake in tests (FR-045, R40).
 	fdb fdbStore
+	// routes is the route record RegisterRoutes builds, every user route with its rule (policy.go).
+	routes *common.Router
 }
 
 // bridgeDataplane makes and removes the networks' bridges on this node: *networking.BridgeManager, or a
@@ -144,16 +146,29 @@ func (svc *Service) RegisterNodeRoutes(r *gin.RouterGroup) {
 	r.POST(nodeCallPath, svc.ConvergeHandler)
 }
 
-// RegisterRoutes registers Neutron's API routes.
+// RegisterRoutes registers Network's user routes, each with the upstream rule contracts/network-policy.md
+// §2 names and when it is checked (SPEC-039 R4): before the handler (the agent-scheduler reads, checked
+// before any lookup, §1.3 403e), by the handler after its lookup (shows, updates, deletes, member
+// actions; creates after the body's own checks, as upstream's policy hook follows its body validation,
+// with the related resource their rule binds to and their attribute rules), or by the handler's filter
+// (lists, which are never refused: Filtered), or by the quota reads themselves (their rule applies only
+// to another project: recorded as unenforced).
 func (svc *Service) RegisterRoutes(r *gin.RouterGroup) {
+	p := common.Routes(r, networkEnforcer)
+	svc.routes = p
+	const (
+		before      = common.Before
+		afterLookup = common.AfterLookup
+		filtered    = common.Filtered   // lists: never refused, the handler filters by the rule (mayRead)
+		unenforced  = common.Unenforced // and the quota reads, whose rule applies to another project only
+	)
+	none := common.Rule{}
+
 	// Version discovery
-	r.GET("/", svc.ListVersions)
-	r.GET("/v2.0", svc.GetVersion)
+	p.GET("/", none, unenforced, svc.ListVersions)
+	p.GET("/v2.0", none, unenforced, svc.GetVersion)
 
-	v2 := r.Group("/v2.0")
-
-	// Add request logging middleware for debugging
-	v2.Use(func(c *gin.Context) {
+	v2 := p.Group("/v2.0", func(c *gin.Context) {
 		path := c.Request.URL.Path
 		method := c.Request.Method
 
@@ -178,156 +193,154 @@ func (svc *Service) RegisterRoutes(r *gin.RouterGroup) {
 			Dur("duration", duration).
 			Msg("NEUTRON: Response")
 	})
-	{
-		// Extensions
-		v2.GET("/extensions", svc.ListExtensions)
 
-		// Availability Zones
-		v2.GET("/availability_zones", svc.ListAvailabilityZones)
+	v2.GET("/extensions", none, unenforced, svc.ListExtensions)
+	v2.GET("/availability_zones", ruleGetAvailabilityZone, filtered, svc.ListAvailabilityZones)
+	v2.GET("/service-providers", ruleGetServiceProvider, filtered, svc.ListServiceProviders)
 
-		// Service Providers
-		v2.GET("/service-providers", svc.ListServiceProviders)
+	// Networks
+	v2.GET("/networks", ruleGetNetwork, filtered, svc.ListNetworks)
+	v2.POST("/networks", ruleCreateNetwork, afterLookup, svc.CreateNetwork)
+	v2.GET("/networks/:id", ruleGetNetwork, afterLookup, svc.GetNetwork)
+	v2.DELETE("/networks/:id", ruleDeleteNetwork, afterLookup, svc.DeleteNetwork)
+	v2.PUT("/networks/:id", ruleUpdateNetwork, afterLookup, svc.UpdateNetwork)
+	v2.PATCH("/networks/:id", ruleUpdateNetwork, afterLookup, svc.UpdateNetwork)
 
-		// Networks
-		v2.GET("/networks", svc.ListNetworks)
-		v2.POST("/networks", svc.CreateNetwork)
-		v2.GET("/networks/:id", svc.GetNetwork)
-		v2.DELETE("/networks/:id", svc.DeleteNetwork)
-		v2.PUT("/networks/:id", svc.UpdateNetwork)
-		v2.PATCH("/networks/:id", svc.UpdateNetwork)
+	// Subnets
+	v2.GET("/subnets", ruleGetSubnet, filtered, svc.ListSubnets)
+	v2.POST("/subnets", ruleCreateSubnet, afterLookup, svc.CreateSubnet)
+	v2.GET("/subnets/:id", ruleGetSubnet, afterLookup, svc.GetSubnet)
+	v2.DELETE("/subnets/:id", ruleDeleteSubnet, afterLookup, svc.DeleteSubnet)
+	v2.PUT("/subnets/:id", ruleUpdateSubnet, afterLookup, svc.UpdateSubnet)
+	v2.PATCH("/subnets/:id", ruleUpdateSubnet, afterLookup, svc.UpdateSubnet)
 
-		// Subnets
-		v2.GET("/subnets", svc.ListSubnets)
-		v2.POST("/subnets", svc.CreateSubnet)
-		v2.GET("/subnets/:id", svc.GetSubnet)
-		v2.DELETE("/subnets/:id", svc.DeleteSubnet)
-		v2.PUT("/subnets/:id", svc.UpdateSubnet)
-		v2.PATCH("/subnets/:id", svc.UpdateSubnet)
+	// Ports
+	v2.GET("/ports", ruleGetPort, filtered, svc.ListPorts)
+	v2.POST("/ports", ruleCreatePort, afterLookup, svc.CreatePort)
+	v2.GET("/ports/:id", ruleGetPort, afterLookup, svc.GetPort)
+	v2.DELETE("/ports/:id", ruleDeletePort, afterLookup, svc.DeletePort)
+	v2.PUT("/ports/:id", ruleUpdatePort, afterLookup, svc.UpdatePort)
+	v2.PATCH("/ports/:id", ruleUpdatePort, afterLookup, svc.UpdatePort)
 
-		// Ports
-		v2.GET("/ports", svc.ListPorts)
-		v2.POST("/ports", svc.CreatePort)
-		v2.GET("/ports/:id", svc.GetPort)
-		v2.DELETE("/ports/:id", svc.DeletePort)
-		v2.PUT("/ports/:id", svc.UpdatePort)
-		v2.PATCH("/ports/:id", svc.UpdatePort)
+	// Security Groups
+	v2.GET("/security-groups", ruleGetSecurityGroup, filtered, svc.ListSecurityGroups)
+	v2.POST("/security-groups", ruleCreateSecurityGroup, afterLookup, svc.CreateSecurityGroup)
+	v2.GET("/security-groups/:id", ruleGetSecurityGroup, afterLookup, svc.GetSecurityGroup)
+	v2.DELETE("/security-groups/:id", ruleDeleteSecurityGroup, afterLookup, svc.DeleteSecurityGroup)
+	v2.PUT("/security-groups/:id", ruleUpdateSecurityGroup, afterLookup, svc.UpdateSecurityGroup)
+	v2.PATCH("/security-groups/:id", ruleUpdateSecurityGroup, afterLookup, svc.UpdateSecurityGroup)
 
-		// Security Groups
-		v2.GET("/security-groups", svc.ListSecurityGroups)
-		v2.POST("/security-groups", svc.CreateSecurityGroup)
-		v2.GET("/security-groups/:id", svc.GetSecurityGroup)
-		v2.DELETE("/security-groups/:id", svc.DeleteSecurityGroup)
-		v2.PUT("/security-groups/:id", svc.UpdateSecurityGroup)
-		v2.PATCH("/security-groups/:id", svc.UpdateSecurityGroup)
+	// Security Group Rules
+	v2.GET("/security-group-rules", ruleGetSecurityGroupRule, filtered, svc.ListSecurityGroupRules)
+	v2.GET("/security-group-rules/:id", ruleGetSecurityGroupRule, afterLookup, svc.GetSecurityGroupRule)
+	v2.POST("/security-group-rules", ruleCreateSecurityGroupRule, afterLookup, svc.CreateSecurityGroupRule)
+	v2.DELETE("/security-group-rules/:id", ruleDeleteSecurityGroupRule, afterLookup, svc.DeleteSecurityGroupRule)
 
-		// Security Group Rules
-		v2.GET("/security-group-rules", svc.ListSecurityGroupRules)
-		v2.GET("/security-group-rules/:id", svc.GetSecurityGroupRule)
-		v2.POST("/security-group-rules", svc.CreateSecurityGroupRule)
-		v2.DELETE("/security-group-rules/:id", svc.DeleteSecurityGroupRule)
+	// Routers
+	v2.GET("/routers", ruleGetRouter, filtered, svc.ListRouters)
+	v2.POST("/routers", ruleCreateRouter, afterLookup, svc.CreateRouter)
+	v2.GET("/routers/:id", ruleGetRouter, afterLookup, svc.GetRouter)
+	v2.DELETE("/routers/:id", ruleDeleteRouter, afterLookup, svc.DeleteRouter)
+	v2.PUT("/routers/:id", ruleUpdateRouter, afterLookup, svc.UpdateRouter)
 
-		// Routers
-		v2.GET("/routers", svc.ListRouters)
-		v2.POST("/routers", svc.CreateRouter)
-		v2.GET("/routers/:id", svc.GetRouter)
-		v2.DELETE("/routers/:id", svc.DeleteRouter)
-		v2.PUT("/routers/:id", svc.UpdateRouter)
+	// Router Interfaces: upstream's served stack never evaluates these rules; Lightstack does, as the
+	// legacy controller would (FR-017b, constitution register entry 9).
+	v2.PUT("/routers/:id/add_router_interface", ruleAddRouterInterface, afterLookup, svc.AddRouterInterface)
+	v2.PUT("/routers/:id/remove_router_interface", ruleRemoveRouterInterface, afterLookup, svc.RemoveRouterInterface)
 
-		// Router Interfaces
-		v2.PUT("/routers/:id/add_router_interface", svc.AddRouterInterface)
-		v2.PUT("/routers/:id/remove_router_interface", svc.RemoveRouterInterface)
+	// Floating IPs
+	v2.GET("/floatingips", ruleGetFloatingIP, filtered, svc.ListFloatingIPs)
+	v2.POST("/floatingips", ruleCreateFloatingIP, afterLookup, svc.CreateFloatingIP)
+	v2.GET("/floatingips/:id", ruleGetFloatingIP, afterLookup, svc.GetFloatingIP)
+	v2.PUT("/floatingips/:id", ruleUpdateFloatingIP, afterLookup, svc.UpdateFloatingIP)
+	v2.DELETE("/floatingips/:id", ruleDeleteFloatingIP, afterLookup, svc.DeleteFloatingIP)
 
-		// Floating IPs
-		v2.GET("/floatingips", svc.ListFloatingIPs)
-		v2.POST("/floatingips", svc.CreateFloatingIP)
-		v2.GET("/floatingips/:id", svc.GetFloatingIP)
-		v2.PUT("/floatingips/:id", svc.UpdateFloatingIP)
-		v2.DELETE("/floatingips/:id", svc.DeleteFloatingIP)
+	// Port Forwarding (nested under floatingips)
+	v2.GET("/floatingips/:id/port_forwardings", ruleGetPortForwarding, filtered, svc.ListPortForwardings)
+	v2.POST("/floatingips/:id/port_forwardings", ruleCreatePortForwarding, afterLookup, svc.CreatePortForwarding)
+	v2.GET("/floatingips/:id/port_forwardings/:pf_id", ruleGetPortForwarding, afterLookup, svc.GetPortForwarding)
+	v2.PUT("/floatingips/:id/port_forwardings/:pf_id", ruleUpdatePortForwarding, afterLookup, svc.UpdatePortForwarding)
+	v2.DELETE("/floatingips/:id/port_forwardings/:pf_id", ruleDeletePortForwarding, afterLookup, svc.DeletePortForwarding)
 
-		// Port Forwarding (nested under floatingips)
-		v2.GET("/floatingips/:id/port_forwardings", svc.ListPortForwardings)
-		v2.POST("/floatingips/:id/port_forwardings", svc.CreatePortForwarding)
-		v2.GET("/floatingips/:id/port_forwardings/:pf_id", svc.GetPortForwarding)
-		v2.PUT("/floatingips/:id/port_forwardings/:pf_id", svc.UpdatePortForwarding)
-		v2.DELETE("/floatingips/:id/port_forwardings/:pf_id", svc.DeletePortForwarding)
-		// Quotas
-		v2.GET("/quotas/:id", svc.GetQuota)
-		v2.GET("/quotas/:id/details", svc.GetQuotaDetails)
-		v2.GET("/quotas/:id/default", svc.GetQuotaDefault)
-		// python-neutronclient appends a .json suffix to the quota sub-resources,
-		// so the same handlers are registered under both spellings (FR-002).
-		v2.GET("/quotas/:id/details.json", svc.GetQuotaDetails)
-		v2.GET("/quotas/:id/default.json", svc.GetQuotaDefault)
+	// Quotas: the caller's own need no rule; another project's get_quota, or for the details an
+	// administrator (quotaTarget).
+	v2.GET("/quotas/:id", ruleGetQuota, unenforced, svc.GetQuota)
+	v2.GET("/quotas/:id/details", none, unenforced, svc.GetQuotaDetails)
+	v2.GET("/quotas/:id/default", ruleGetQuota, unenforced, svc.GetQuotaDefault)
+	// python-neutronclient appends a .json suffix to the quota sub-resources,
+	// so the same handlers are registered under both spellings (FR-002).
+	v2.GET("/quotas/:id/details.json", none, unenforced, svc.GetQuotaDetails)
+	v2.GET("/quotas/:id/default.json", ruleGetQuota, unenforced, svc.GetQuotaDefault)
 
-		// QoS Policies
-		v2.GET("/qos/policies", svc.ListQoSPolicies)
-		v2.POST("/qos/policies", svc.CreateQoSPolicy)
-		v2.GET("/qos/policies/:id", svc.GetQoSPolicy)
-		v2.PUT("/qos/policies/:id", svc.UpdateQoSPolicy)
-		v2.DELETE("/qos/policies/:id", svc.DeleteQoSPolicy)
+	// QoS Policies
+	v2.GET("/qos/policies", ruleGetQoSPolicy, filtered, svc.ListQoSPolicies)
+	v2.POST("/qos/policies", ruleCreateQoSPolicy, afterLookup, svc.CreateQoSPolicy)
+	v2.GET("/qos/policies/:id", ruleGetQoSPolicy, afterLookup, svc.GetQoSPolicy)
+	v2.PUT("/qos/policies/:id", ruleUpdateQoSPolicy, afterLookup, svc.UpdateQoSPolicy)
+	v2.DELETE("/qos/policies/:id", ruleDeleteQoSPolicy, afterLookup, svc.DeleteQoSPolicy)
 
-		// QoS Bandwidth Limit Rules
-		v2.GET("/qos/policies/:id/bandwidth_limit_rules", svc.ListBandwidthLimitRules)
-		v2.POST("/qos/policies/:id/bandwidth_limit_rules", svc.CreateBandwidthLimitRule)
-		v2.GET("/qos/policies/:id/bandwidth_limit_rules/:rule_id", svc.GetBandwidthLimitRule)
-		v2.PUT("/qos/policies/:id/bandwidth_limit_rules/:rule_id", svc.UpdateBandwidthLimitRule)
-		v2.DELETE("/qos/policies/:id/bandwidth_limit_rules/:rule_id", svc.DeleteBandwidthLimitRule)
+	// QoS Bandwidth Limit Rules
+	v2.GET("/qos/policies/:id/bandwidth_limit_rules", ruleGetBandwidthLimitRule, filtered, svc.ListBandwidthLimitRules)
+	v2.POST("/qos/policies/:id/bandwidth_limit_rules", ruleCreateBandwidthLimitRule, afterLookup, svc.CreateBandwidthLimitRule)
+	v2.GET("/qos/policies/:id/bandwidth_limit_rules/:rule_id", ruleGetBandwidthLimitRule, afterLookup, svc.GetBandwidthLimitRule)
+	v2.PUT("/qos/policies/:id/bandwidth_limit_rules/:rule_id", ruleUpdateBandwidthLimitRule, afterLookup, svc.UpdateBandwidthLimitRule)
+	v2.DELETE("/qos/policies/:id/bandwidth_limit_rules/:rule_id", ruleDeleteBandwidthLimitRule, afterLookup, svc.DeleteBandwidthLimitRule)
 
-		// RBAC Policies
-		v2.POST("/rbac-policies", svc.CreateRBACPolicy)
-		v2.GET("/rbac-policies", svc.ListRBACPolicies)
-		v2.GET("/rbac-policies/:id", svc.GetRBACPolicy)
-		v2.PUT("/rbac-policies/:id", svc.UpdateRBACPolicy)
-		v2.DELETE("/rbac-policies/:id", svc.DeleteRBACPolicy)
+	// RBAC Policies
+	v2.POST("/rbac-policies", ruleCreateRBACPolicy, afterLookup, svc.CreateRBACPolicy)
+	v2.GET("/rbac-policies", ruleGetRBACPolicy, filtered, svc.ListRBACPolicies)
+	v2.GET("/rbac-policies/:id", ruleGetRBACPolicy, afterLookup, svc.GetRBACPolicy)
+	v2.PUT("/rbac-policies/:id", ruleUpdateRBACPolicy, afterLookup, svc.UpdateRBACPolicy)
+	v2.DELETE("/rbac-policies/:id", ruleDeleteRBACPolicy, afterLookup, svc.DeleteRBACPolicy)
 
-		// Trunk Ports
-		v2.GET("/trunks", svc.ListTrunks)
-		v2.POST("/trunks", svc.CreateTrunk)
-		v2.GET("/trunks/:id", svc.GetTrunk)
-		v2.PUT("/trunks/:id", svc.UpdateTrunk)
-		v2.DELETE("/trunks/:id", svc.DeleteTrunk)
-		v2.PUT("/trunks/:id/add_subports", svc.AddSubports)
-		v2.PUT("/trunks/:id/remove_subports", svc.RemoveSubports)
+	// Trunk Ports; the subport actions as the router interface's (FR-017b).
+	v2.GET("/trunks", ruleGetTrunk, filtered, svc.ListTrunks)
+	v2.POST("/trunks", ruleCreateTrunk, afterLookup, svc.CreateTrunk)
+	v2.GET("/trunks/:id", ruleGetTrunk, afterLookup, svc.GetTrunk)
+	v2.PUT("/trunks/:id", ruleUpdateTrunk, afterLookup, svc.UpdateTrunk)
+	v2.DELETE("/trunks/:id", ruleDeleteTrunk, afterLookup, svc.DeleteTrunk)
+	v2.PUT("/trunks/:id/add_subports", ruleAddSubports, afterLookup, svc.AddSubports)
+	v2.PUT("/trunks/:id/remove_subports", ruleRemoveSubports, afterLookup, svc.RemoveSubports)
 
-		// Address Scopes
-		v2.GET("/address-scopes", svc.ListAddressScopes)
-		v2.POST("/address-scopes", svc.CreateAddressScope)
-		v2.GET("/address-scopes/:id", svc.GetAddressScope)
-		v2.PUT("/address-scopes/:id", svc.UpdateAddressScope)
-		v2.DELETE("/address-scopes/:id", svc.DeleteAddressScope)
+	// Address Scopes
+	v2.GET("/address-scopes", ruleGetAddressScope, filtered, svc.ListAddressScopes)
+	v2.POST("/address-scopes", ruleCreateAddressScope, afterLookup, svc.CreateAddressScope)
+	v2.GET("/address-scopes/:id", ruleGetAddressScope, afterLookup, svc.GetAddressScope)
+	v2.PUT("/address-scopes/:id", ruleUpdateAddressScope, afterLookup, svc.UpdateAddressScope)
+	v2.DELETE("/address-scopes/:id", ruleDeleteAddressScope, afterLookup, svc.DeleteAddressScope)
 
-		// Subnet Pools
-		v2.GET("/subnetpools", svc.ListSubnetPools)
-		v2.POST("/subnetpools", svc.CreateSubnetPool)
-		v2.GET("/subnetpools/:id", svc.GetSubnetPool)
-		v2.PUT("/subnetpools/:id", svc.UpdateSubnetPool)
-		v2.DELETE("/subnetpools/:id", svc.DeleteSubnetPool)
+	// Subnet Pools
+	v2.GET("/subnetpools", ruleGetSubnetPool, filtered, svc.ListSubnetPools)
+	v2.POST("/subnetpools", ruleCreateSubnetPool, afterLookup, svc.CreateSubnetPool)
+	v2.GET("/subnetpools/:id", ruleGetSubnetPool, afterLookup, svc.GetSubnetPool)
+	v2.PUT("/subnetpools/:id", ruleUpdateSubnetPool, afterLookup, svc.UpdateSubnetPool)
+	v2.DELETE("/subnetpools/:id", ruleDeleteSubnetPool, afterLookup, svc.DeleteSubnetPool)
 
-		// Auto-Allocated Topology
-		v2.GET("/auto-allocated-topology/:project", svc.GetAutoAllocatedTopology)
-		v2.POST("/auto-allocated-topology/:project", svc.CreateAutoAllocatedTopology)
-		v2.DELETE("/auto-allocated-topology/:project", svc.DeleteAutoAllocatedTopology)
+	// Auto-Allocated Topology
+	v2.GET("/auto-allocated-topology/:project", ruleGetAutoAllocatedTopology, afterLookup, svc.GetAutoAllocatedTopology)
+	v2.POST("/auto-allocated-topology/:project", ruleCreateAutoAllocatedTopology, afterLookup, svc.CreateAutoAllocatedTopology)
+	v2.DELETE("/auto-allocated-topology/:project", ruleDeleteAutoAllocatedTopology, afterLookup, svc.DeleteAutoAllocatedTopology)
 
-		// Network IP Availability
-		v2.GET("/network-ip-availabilities", svc.ListNetworkIPAvailabilities)
-		v2.GET("/network-ip-availabilities/:id", svc.GetNetworkIPAvailability)
+	// Network IP Availability
+	v2.GET("/network-ip-availabilities", ruleGetNetworkIPAvailability, filtered, svc.ListNetworkIPAvailabilities)
+	v2.GET("/network-ip-availabilities/:id", ruleGetNetworkIPAvailability, afterLookup, svc.GetNetworkIPAvailability)
 
-		// Metering
-		v2.GET("/metering/metering-labels", svc.ListMeteringLabels)
-		v2.POST("/metering/metering-labels", svc.CreateMeteringLabel)
-		v2.GET("/metering/metering-labels/:id", svc.GetMeteringLabel)
-		v2.DELETE("/metering/metering-labels/:id", svc.DeleteMeteringLabel)
-		v2.GET("/metering/metering-label-rules", svc.ListMeteringLabelRules)
-		v2.POST("/metering/metering-label-rules", svc.CreateMeteringLabelRule)
-		v2.DELETE("/metering/metering-label-rules/:id", svc.DeleteMeteringLabelRule)
+	// Metering
+	v2.GET("/metering/metering-labels", ruleGetMeteringLabel, filtered, svc.ListMeteringLabels)
+	v2.POST("/metering/metering-labels", ruleCreateMeteringLabel, afterLookup, svc.CreateMeteringLabel)
+	v2.GET("/metering/metering-labels/:id", ruleGetMeteringLabel, afterLookup, svc.GetMeteringLabel)
+	v2.DELETE("/metering/metering-labels/:id", ruleDeleteMeteringLabel, afterLookup, svc.DeleteMeteringLabel)
+	v2.GET("/metering/metering-label-rules", ruleGetMeteringLabelRule, filtered, svc.ListMeteringLabelRules)
+	v2.POST("/metering/metering-label-rules", ruleCreateMeteringLabelRule, afterLookup, svc.CreateMeteringLabelRule)
+	v2.DELETE("/metering/metering-label-rules/:id", ruleDeleteMeteringLabelRule, afterLookup, svc.DeleteMeteringLabelRule)
 
-		// Agents
-		v2.GET("/agents", svc.ListAgents)
-		v2.GET("/agents/:id", svc.GetAgent)
-		v2.GET("/routers/:id/l3-agents", svc.ListL3AgentsOnRouter)
-		v2.POST("/routers/:id/l3-agents", svc.AddL3AgentToRouter)
-		v2.GET("/networks/:id/dhcp-agents", svc.ListDHCPAgentsOnNetwork)
-	}
+	// Agents: the scheduler reads are checked before any lookup, so an absent router or network is
+	// refused alike (§1.3 403e).
+	v2.GET("/agents", ruleGetAgent, filtered, svc.ListAgents)
+	v2.GET("/agents/:id", ruleGetAgent, afterLookup, svc.GetAgent)
+	v2.GET("/routers/:id/l3-agents", ruleGetL3Agents, before, svc.ListL3AgentsOnRouter)
+	v2.POST("/routers/:id/l3-agents", ruleCreateL3Router, before, svc.AddL3AgentToRouter)
+	v2.GET("/networks/:id/dhcp-agents", ruleGetDHCPAgents, before, svc.ListDHCPAgentsOnNetwork)
 }
 
 // SetVXLANCoordinator sets the VXLAN coordinator for this service
@@ -418,12 +431,33 @@ func neutronQuotaLimits() gin.H {
 	return quota
 }
 
-// GetQuota returns network quotas for a project (limits only; use
-// GetQuotaDetails for limits + usage).
-func (svc *Service) GetQuota(c *gin.Context) {
+// quotaTarget resolves the project a quota read names, writing the refusal itself (§2.8): the caller's
+// own needs no rule; another project's needs get_quota on the caller's own project — manager there,
+// whichever project the path names (quotasv2.py:51-54) — or, for the details, an administrator
+// (quotasv2_detail.py:54-60, AdminRequired, no policy rule).
+func (svc *Service) quotaTarget(c *gin.Context, details bool) (string, bool) {
+	switch {
+	case common.IsOwnQuotaTarget(c):
+	case details && !isAdmin(c):
+		common.SendError(c, common.NewNeutronError(http.StatusForbidden, "AdminRequired",
+			"User does not have admin privileges: Only admin is authorized to access quotas for another project."))
+		return "", false
+	case !details && !check(c, common.CallerTarget(c), ruleGetQuota):
+		return "", false
+	}
 	projectID, apiErr := common.QuotaTargetProject(c, svc.pool)
 	if apiErr != nil {
 		common.SendError(c, apiErr)
+		return "", false
+	}
+	return projectID, true
+}
+
+// GetQuota returns network quotas for a project (limits only; use
+// GetQuotaDetails for limits + usage).
+func (svc *Service) GetQuota(c *gin.Context) {
+	projectID, ok := svc.quotaTarget(c, false)
+	if !ok {
 		return
 	}
 	quota := neutronQuotaLimits()
@@ -436,9 +470,8 @@ func (svc *Service) GetQuota(c *gin.Context) {
 // GetQuotaDefault returns the default network quotas for a project (code defaults
 // only, no usage), served at /v2.0/quotas/{project_id}/default.
 func (svc *Service) GetQuotaDefault(c *gin.Context) {
-	projectID, apiErr := common.QuotaTargetProject(c, svc.pool)
-	if apiErr != nil {
-		common.SendError(c, apiErr)
+	projectID, ok := svc.quotaTarget(c, false)
+	if !ok {
 		return
 	}
 	quota := neutronQuotaLimits()
@@ -449,9 +482,8 @@ func (svc *Service) GetQuotaDefault(c *gin.Context) {
 
 // GetQuotaDetails returns network quotas with usage details
 func (svc *Service) GetQuotaDetails(c *gin.Context) {
-	projectID, apiErr := common.QuotaTargetProject(c, svc.pool)
-	if apiErr != nil {
-		common.SendError(c, apiErr)
+	projectID, ok := svc.quotaTarget(c, true)
+	if !ok {
 		return
 	}
 
@@ -551,32 +583,23 @@ func (svc *Service) CreateNetwork(c *gin.Context) {
 		adminStateUp = *req.Network.AdminStateUp
 	}
 
-	// Making a network shared exposes it to every tenant in the deployment —
-	// an operator decision, like router:external below. A member-created
-	// shared network was visible to, and attachable by, every project. Same
-	// shape as the external gate: only `true` is gated, matching upstream's
-	// explicit-set rule.
-	shared := false
-	if req.Network.Shared != nil {
-		if *req.Network.Shared && !common.HasRole(c, common.RoleAdmin) {
-			common.SendError(c, common.NewForbiddenError("only an administrator may create a shared network"))
-			return
-		}
-		shared = *req.Network.Shared
+	// Making a network shared exposes it to every tenant in the deployment, and designating it as the
+	// deployment's boundary to the outside is an operator decision (FR-033): both are administrator
+	// attributes of create_network. Only `true` enters the match rule: upstream skips an attribute's
+	// policy on create when the value sent equals its default (neutron/policy.py,
+	// _is_attribute_explicitly_set), and both default to false — which is what `openstack network
+	// create --internal` sends.
+	shared := req.Network.Shared != nil && *req.Network.Shared
+	external := req.Network.External != nil && *req.Network.External
+	var attributes []common.Rule
+	if shared {
+		attributes = append(attributes, ruleCreateNetworkShared)
 	}
-
-	// Designating a network as the deployment's boundary to the outside is an operator decision, not
-	// a tenant one — administrator-only even for the owner (FR-033). Only `true` is gated, unlike
-	// UpdateNetwork, and on purpose: upstream skips an attribute's policy on create when the value
-	// sent equals its default (neutron/policy.py, _is_attribute_explicitly_set), and router:external
-	// defaults to false — which is what `openstack network create --internal` sends.
-	external := false
-	if req.Network.External != nil {
-		if *req.Network.External && !common.HasRole(c, common.RoleAdmin) {
-			common.SendError(c, common.NewForbiddenError("only an administrator may set router:external"))
-			return
-		}
-		external = *req.Network.External
+	if external {
+		attributes = append(attributes, ruleCreateNetworkExternal)
+	}
+	if !svc.authorize(c, targetOf(projectID), attributes...) {
+		return
 	}
 
 	// Insert into database
@@ -682,11 +705,10 @@ type networkListQuery struct {
 // Placeholders are numbered from $1; `empty` means the query must return nothing. The
 // caller continues numbering marker/pagination args from $(len(args)+1). Pure — no DB.
 //
-// An administrator's listing spans every project, as upstream's (SPEC-033 FR-057): admin drops the
-// caller's scope, and projects — the merged, repeatable project_id/tenant_id — narrow either kind of
+// An administrator's or a service's listing spans every project, as upstream's (SPEC-033 FR-057):
+// global drops the caller's scope, and projects — the merged, repeatable project_id/tenant_id — narrow either kind of
 // listing to the named projects.
 func buildNetworkListFilter(c callerScope, q networkListQuery) (f *common.SQLFilter, empty bool) {
-	caller, admin := c.project, c.admin
 	sf, empty := networkListDecision(q.shared, q.routerExternal)
 	if empty {
 		return nil, true
@@ -695,11 +717,11 @@ func buildNetworkListFilter(c callerScope, q networkListQuery) (f *common.SQLFil
 	switch {
 	case sf == sharedOnly:
 		f.Cond("shared = true")
-	case sf == nonSharedOnly && admin:
+	case sf == nonSharedOnly && c.global:
 		f.Cond("shared = false")
 	case sf == nonSharedOnly:
-		f.Cond("(project_id = " + f.Arg(caller) + " AND shared = false)")
-	case admin:
+		f.Cond("(project_id = " + f.Arg(c.own()) + " AND shared = false)")
+	case c.global:
 		// Every project's networks (FR-057).
 	default: // the caller's own networks, OR any shared network, OR any external network
 		// `external` is a THIRD INDEPENDENT disjunct — deliberately not `AND shared`. An external
@@ -707,7 +729,7 @@ func buildNetworkListFilter(c callerScope, q networkListQuery) (f *common.SQLFil
 		// select it as a router gateway; requiring `shared` as well would leave the tenant-facing
 		// Set Gateway dropdown empty and fix F11 for administrators only (FR-033a). Read-only:
 		// visibility confers no authority (FR-033b, and #545's rule for shared networks).
-		f.Cond(networkReadScope(f.Arg(caller)))
+		f.Cond(networkReadScope(f.Arg(c.own())))
 	}
 
 	if ext, ok := common.ParseQueryBool(q.routerExternal); ok {
@@ -845,7 +867,7 @@ func (svc *Service) ListNetworks(c *gin.Context) {
 	// Neutron list filters (F4): honoring shared / router:external / tenant_id makes
 	// Horizon's project+shared+external sub-queries disjoint, so each network renders
 	// exactly once instead of being merged in from multiple overlapping queries.
-	f, empty := buildNetworkListFilter(callerScope{project: projectID, admin: isAdmin(c)}, networkListQuery{shared: c.Query("shared"),
+	f, empty := buildNetworkListFilter(callerScope{project: projectID, global: listsEveryProject(c, ruleGetNetwork), unread: !mayRead(c, ruleGetNetwork)}, networkListQuery{shared: c.Query("shared"),
 		routerExternal: c.Query("router:external"), id: c.Query("id"), name: c.Query("name"), projects: projectFilters(c)})
 	if empty {
 		// No filter combination produces this today; kept so a future filter can short-circuit
@@ -960,12 +982,13 @@ func (svc *Service) GetNetwork(c *gin.Context) {
 	networkID := c.Param("id")
 	projectID := c.GetString("project_id")
 	ctx := c.Request.Context()
-	// The cache key's scope: the caller's project, and whether the caller is an administrator, who
-	// may read any project's network by id (SPEC-033 FR-057). Without the role in it, an
-	// administrator's read would be served to the members of the administrator's project.
+	// The cache key's scope: the caller's project, and whether the caller's reads reach every project —
+	// an administrator's or a service's, who may read any project's network by id (SPEC-033 FR-057,
+	// globalScope). Without it in the key, such a read would be served to the members of the caller's
+	// project.
 	cacheScope := projectID
-	if isAdmin(c) {
-		cacheScope = "admin@" + projectID
+	if globalScope(c) {
+		cacheScope = "global@" + projectID
 	}
 
 	// Try cache first. The key is scoped to the caller (see networkCacheKey): this lookup happens
@@ -974,6 +997,12 @@ func (svc *Service) GetNetwork(c *gin.Context) {
 	if svc.cache != nil {
 		var cached gin.H
 		if err := svc.cache.Get(ctx, networkCacheKey(cacheScope, networkID), &cached); err == nil {
+			owner, _ := cached["project_id"].(string)
+			isShared, _ := cached["shared"].(bool)
+			isExternal, _ := cached["router:external"].(bool)
+			if !svc.authorize(c, sharedTarget(isShared || isExternal, owner)) {
+				return
+			}
 			// subnets are queried fresh so they reflect later subnet changes
 			if id, ok := cached["id"].(string); ok {
 				subnetIDs, subErr := svc.networkSubnetIDs(ctx, id)
@@ -1004,7 +1033,7 @@ func (svc *Service) GetNetwork(c *gin.Context) {
 		WHERE ((id::text = $1 AND ` + scopeOrAdmin(networkReadScope("$2"), "$3") + `) OR (name = $1 AND ` + networkReadScope("$2") + `))
 		ORDER BY (id::text = $1) DESC
 		LIMIT 1`
-	err := svc.pool.QueryRow(ctx, query, networkID, projectID, isAdmin(c)).
+	err := svc.pool.QueryRow(ctx, query, networkID, projectID, globalScope(c)).
 		Scan(&id, &name, &adminStateUp, &status, &shared, &mtu, &createdAt, &updatedAt, &owner, &external, &description)
 
 	if errors.Is(err, database.ErrNoRows) {
@@ -1014,6 +1043,9 @@ func (svc *Service) GetNetwork(c *gin.Context) {
 	if err != nil {
 		log.Error().Err(err).Str("operation", "get_network").Str("network_id", networkID).Msg("database error")
 		common.SendError(c, common.NewInternalServerError("failed to get network"))
+		return
+	}
+	if !svc.authorize(c, sharedTarget(shared || external, owner)) {
 		return
 	}
 
@@ -1064,13 +1096,15 @@ func (svc *Service) DeleteNetwork(c *gin.Context) {
 	// a caller who could merely SEE a network (shared, or external per FR-033a) removed its bridge
 	// and was then told 404, and an id that is not a UUID made the in-use counts below fail — an
 	// error they ignored — so `<first 8 hex>-x` named a live bridge in use. Visibility confers no
-	// authority (FR-033b). 404 rather than 403, matching the non-disclosure rule used elsewhere, and
-	// before the in-use checks, whose 409 would otherwise confirm that the network exists.
-	var id string
+	// authority (FR-033b): the network is looked up as the caller reads it, and delete_network answers
+	// 403 to a caller who may read it and 404 to one who may not, as upstream's policy hook does (§1.3)
+	// — before the in-use checks, whose 409 would otherwise confirm that the network exists.
+	var id, owner string
+	var visible bool
 	err := svc.pool.QueryRow(ctx,
-		"SELECT id::text FROM networks WHERE id::text = $1 AND "+common.OwnerOrAdmin("project_id", "$2", "$3"),
-		networkID, projectID, isAdmin(c),
-	).Scan(&id)
+		"SELECT id::text, project_id::text, shared OR external FROM networks WHERE id::text = $1 AND "+scopeOrAdmin(networkReadScope("$2"), "$3"),
+		networkID, projectID, globalScope(c),
+	).Scan(&id, &owner, &visible)
 	if errors.Is(err, database.ErrNoRows) {
 		common.SendError(c, common.NewNotFoundError("network"))
 		return
@@ -1078,6 +1112,9 @@ func (svc *Service) DeleteNetwork(c *gin.Context) {
 	if err != nil {
 		log.Error().Err(err).Str("operation", "delete_network").Str("network_id", networkID).Msg("database error")
 		common.SendError(c, common.NewInternalServerError("failed to delete network"))
+		return
+	}
+	if !svc.authorize(c, sharedTarget(visible, owner)) {
 		return
 	}
 
@@ -1223,10 +1260,9 @@ func (svc *Service) UpdateNetwork(c *gin.Context) {
 
 	// Any value, unlike CreateNetwork: on update upstream enforces an attribute's policy whenever the
 	// attribute is present.
-	isAdmin := common.HasRole(c, common.RoleAdmin)
-	if req.Network.External != nil && !isAdmin {
-		common.SendError(c, common.NewForbiddenError("only an administrator may set router:external"))
-		return
+	var attributes []common.Rule
+	if req.Network.External != nil {
+		attributes = append(attributes, ruleUpdateNetworkExternal)
 	}
 
 	u := &common.SQLUpdate{}
@@ -1254,27 +1290,31 @@ func (svc *Service) UpdateNetwork(c *gin.Context) {
 
 	u.Set("updated_at", time.Now())
 
-	// The owner predicate is what scopes this to the caller — but an administrator setting
-	// router:external on a TENANT's network would then match zero rows and still be answered 200,
-	// the same dishonest-success defect as B11 inside the fix for a different one (research R6.4).
-	// Marking a network external is a deployment-level decision, so an administrator is exempt.
-	query := "UPDATE networks SET " + u.Assignments() + " WHERE id::text = " + u.Arg(networkID)
-	if !isAdmin {
-		query += " AND project_id = " + u.Arg(projectID)
-	}
-
-	// As in DeleteNetwork: an update that matched no row must not be answered 200. Reachable now that
-	// a caller can see a network they do not own (FR-033a/b).
-	err := database.WithTx(c.Request.Context(), svc.pool, func(tx database.Tx) error {
+	// The network is resolved and locked first — as the caller reads it, by id — so the policy reads the
+	// network's own project, and the update goes by the resolved id: update_network answers 403 to a
+	// caller who may read the network and 404 to one who may not (§1.3). An update that matches no
+	// network is 404, never 200 (FR-033a/b).
+	ctx := c.Request.Context()
+	err := database.WithTx(ctx, svc.pool, func(tx database.Tx) error {
+		var id, owner string
+		var visible bool
+		err := tx.QueryRow(ctx, "SELECT id::text, project_id::text, shared OR external FROM networks WHERE id::text = $1 AND "+
+			scopeOrAdmin(networkReadScope("$2"), "$3")+" FOR UPDATE", networkID, projectID, globalScope(c)).Scan(&id, &owner, &visible)
+		if errors.Is(err, database.ErrNoRows) {
+			return common.NewNotFoundError("network")
+		}
+		if err != nil {
+			return err
+		}
+		if err := svc.authorized(c, sharedTarget(visible, owner), attributes...); err != nil {
+			return err
+		}
 		if req.Network.External != nil && !*req.Network.External {
-			if err := requireNoGatewayPorts(c.Request.Context(), tx, networkID); err != nil {
+			if err := requireNoGatewayPorts(ctx, tx, id); err != nil {
 				return err
 			}
 		}
-		tag, err := tx.Exec(c.Request.Context(), query, u.Args()...)
-		if err == nil && tag.RowsAffected() == 0 {
-			return common.NewNotFoundError("network")
-		}
+		_, err = tx.Exec(ctx, "UPDATE networks SET "+u.Assignments()+" WHERE id::text = "+u.Arg(id), u.Args()...)
 		return err
 	})
 	if err != nil {
@@ -1374,8 +1414,9 @@ type CreateSubnetRequest struct {
 // the given network, and writes the refusal itself when they are not — so the caller
 // only has to `return`.
 //
-// The rule is upstream Neutron's `create_subnet: rule:admin_or_network_owner`: the
-// network's owner, or an administrator. **A shared network grants nothing here**, and
+// The rule is upstream Neutron's create_subnet, `(rule:admin_only) or (role:member and
+// rule:network_owner)`: a member of the network's project, or an administrator. **A shared network
+// grants nothing here**, and
 // that is a deliberate difference from CreatePort a few files over, which does admit
 // shared networks (`WHERE id = $1 AND (project_id = $2 OR shared = true)`). Sharing a
 // network lets other tenants *attach to* it; it never lets them define its address
@@ -1383,13 +1424,14 @@ type CreateSubnetRequest struct {
 // differently on purpose — do not "unify" them (SPEC-022 FR-010, A5).
 //
 // The two refusals are distinguished on purpose (FR-010a): a network the caller cannot
-// see at all is "not found", because confirming its existence would leak it; a shared
-// network they can legitimately see in their own network list is "forbidden", because
-// answering "not found" for something they can plainly see would be a detectable lie.
+// see at all is "not found", because confirming its existence would leak it; a shared or
+// external network they can legitimately see in their own network list (networkReadScope) is
+// create_subnet's 403 "rule:create_subnet is disallowed by policy", because answering "not found" for
+// something they can plainly see would be a detectable lie.
 //
-// Selecting project_id and shared, rather than filtering on them the way CreatePort
-// does, is what makes those two answers separable at all — a WHERE clause that folds
-// the decision in can only report "no row" (research R5).
+// Selecting project_id and visibility, rather than filtering on them the way CreatePort
+// does, is what makes those two answers separable at all and lets the refusal log name the
+// network — a WHERE clause that folds the decision in can only report "no row" (research R5).
 func (svc *Service) callerMaySubnetNetwork(c *gin.Context, networkID, projectID string) bool {
 	// A malformed id is a bad request naming the field, not a not-found: it is a body
 	// attribute, so #515's rule for malformed *path* ids does not reach it. Checking
@@ -1414,11 +1456,11 @@ func (svc *Service) callerMaySubnetNetwork(c *gin.Context, networkID, projectID 
 	// ownership comparison below. Spelled out because the claim is easy to doubt, and
 	// reading it backwards makes this look like a bypass that it is not.
 	var owner string
-	var shared bool
+	var visible bool
 	err := svc.pool.QueryRow(c.Request.Context(),
-		"SELECT project_id, shared FROM networks WHERE id = $1",
+		"SELECT project_id, shared OR external FROM networks WHERE id = $1",
 		networkID,
-	).Scan(&owner, &shared)
+	).Scan(&owner, &visible)
 
 	if errors.Is(err, database.ErrNoRows) {
 		// FR-011: no network of that id. Previously this reached the foreign key and
@@ -1433,26 +1475,26 @@ func (svc *Service) callerMaySubnetNetwork(c *gin.Context, networkID, projectID 
 		return false
 	}
 
-	if owner == projectID || common.HasRole(c, common.RoleAdmin) {
-		return true
+	// A network the caller cannot see is not found, as today; one they can see — their own, a shared or
+	// an external one, any for an administrator — answers create_subnet, which binds to the network's
+	// project (network_owner): a shared network lets others attach to it, never define its subnets, so
+	// another project's shared or external network is create_subnet's 403.
+	if owner != projectID && !globalScope(c) {
+		// A refused cross-tenant write is the event an operator goes looking for later — a
+		// misconfigured client, or a probe. Named parties, or it cannot answer that question
+		// (FR-011b). A legitimate creation logs nothing.
+		log.Warn().
+			Str("caller_project", projectID).
+			Str("network_id", networkID).
+			Str("network_owner", owner).
+			Bool("network_visible", visible).
+			Msg("refused cross-tenant subnet write")
+		if !visible {
+			common.SendError(c, common.NewNotFoundError("network"))
+			return false
+		}
 	}
-
-	// A refused cross-tenant write is the event an operator goes looking for later —
-	// a misconfigured client, or a probe. Named parties, or it cannot answer that
-	// question (FR-011b). A legitimate creation logs nothing.
-	log.Warn().
-		Str("caller_project", projectID).
-		Str("network_id", networkID).
-		Str("network_owner", owner).
-		Bool("network_shared", shared).
-		Msg("refused cross-tenant subnet write")
-
-	if shared {
-		common.SendError(c, common.NewForbiddenError("only the owner of a network may add subnets to it"))
-		return false
-	}
-	common.SendError(c, common.NewNotFoundError("network"))
-	return false
+	return svc.authorize(c, targetOf(owner))
 }
 
 // CreateSubnet creates a new subnet
@@ -1537,7 +1579,7 @@ func (svc *Service) CreateSubnet(c *gin.Context) {
 			return
 		}
 	}
-	svc.answerSubnet(c, http.StatusCreated, subnetID)
+	svc.answerSubnet(c, http.StatusCreated, subnetID, false)
 }
 
 // networkTypeAndMTU is the type and MTU of a network this node makes: VXLAN, its overhead taken off the MTU,
@@ -1635,19 +1677,13 @@ func parseSubnetCreate(req CreateSubnetRequest, ipVersion int) (newSubnet, *comm
 // Horizon expands the network's subnets array, fails to resolve an id, and renders a null row that
 // breaks the launch wizard (SPEC-020 FR-007). Upstream reads subnets through the network's RBAC
 // entries with access_as_external as well as access_as_shared (neutron/db/external_net_db.py).
-// Writes are narrower: DeleteSubnet and UpdateSubnet admit only the two owners.
+// Writes look the subnet up the same way: update_subnet and delete_subnet then answer 403 to a caller
+// who reads the subnet through its shared or external network, as upstream's policy hook does (§1.3).
 //
 // caller is the placeholder carrying the caller's project id; the query must alias the subnet as s
 // and its network as n. ListSubnets and GetSubnet share it so the two cannot drift apart again.
 func subnetReadScope(caller string) string {
 	return "(s.project_id = " + caller + " OR n.project_id = " + caller + " OR n.shared = true OR n.external = true)"
-}
-
-// subnetWriteScope is the predicate under which a caller may change or delete a subnet: their own, or
-// one on their network — upstream's `PROJECT_MEMBER or ADMIN_OR_NET_OWNER_MEMBER`, no `shared`
-// disjunct (SPEC-022 FR-013a). An administrator's write by id is any project's (SPEC-033 FR-058).
-func subnetWriteScope(caller string) string {
-	return "(s.project_id = " + caller + " OR n.project_id = " + caller + ")"
 }
 
 // networkReadScope is the predicate under which a caller may READ a network: their own, a shared one,
@@ -1682,9 +1718,9 @@ func (svc *Service) resolveListMarker(c *gin.Context, limit any, resource, query
 		return nil, true
 	}
 	var m listMarker
-	// $1 the marker, $2 the caller's project, $3 whether the caller is an administrator, whose listing
-	// spans every project (SPEC-033 FR-057).
-	err := svc.pool.QueryRow(c.Request.Context(), query, marker, c.GetString("project_id"), isAdmin(c)).Scan(&m.createdAt, &m.id)
+	// $1 the marker, $2 the caller's project, $3 whether the caller's lookups reach every project
+	// (globalScope; SPEC-033 FR-057).
+	err := svc.pool.QueryRow(c.Request.Context(), query, marker, c.GetString("project_id"), globalScope(c)).Scan(&m.createdAt, &m.id)
 	if errors.Is(err, database.ErrNoRows) {
 		common.SendError(c, common.NewNotFoundError(resource))
 		return nil, false
@@ -1720,7 +1756,7 @@ func (svc *Service) ListSubnets(c *gin.Context) {
 	// Scope by the owning NETWORK's visibility, not only the subnet's own project_id (see
 	// subnetReadScope); an administrator's listing spans every project, and project_id/tenant_id
 	// narrow either (SPEC-033 FR-057).
-	projectScope(c, f, "s.project_id", subnetReadScope)
+	projectScope(c, f, "s.project_id", ruleGetSubnet, subnetReadScope)
 
 	// Client filters (B6). The project attributes are projectScope's.
 	addSubnetListFilter(f, subnetFilterParams{
@@ -1791,7 +1827,7 @@ func (svc *Service) ListSubnets(c *gin.Context) {
 
 // GetSubnet returns a single subnet
 func (svc *Service) GetSubnet(c *gin.Context) {
-	svc.answerSubnet(c, http.StatusOK, c.Param("id"))
+	svc.answerSubnet(c, http.StatusOK, c.Param("id"), true)
 }
 
 // answerSubnet answers with a subnet as its show reads and renders it, by id or name: GetSubnet's
@@ -1804,20 +1840,26 @@ func (svc *Service) GetSubnet(c *gin.Context) {
 // ADMIN_OR_NET_OWNER_READER`, where NET_OWNER_READER is `project_id:%(network:project_id)s`. id::text
 // comparison resolves by UUID or name without crashing on a non-UUID identifier (the CLI looks up by
 // name this way). Administrators may address a subnet by id across projects; name lookups stay in the
-// caller's subnet read scope.
-func (svc *Service) answerSubnet(c *gin.Context, status int, idOrName string) {
+// caller's subnet read scope. show checks get_subnet on what was read (GetSubnet); a create's and an
+// update's answer follows their own rule.
+func (svc *Service) answerSubnet(c *gin.Context, status int, idOrName string, show bool) {
 	ctx := c.Request.Context()
-	v, err := scanSubnet(svc.pool.QueryRow(ctx, `
-		SELECT `+subnetColumns+`
+	var networkOwner string
+	var visible bool
+	v, err := scanSubnet(withColumns{svc.pool.QueryRow(ctx, `
+		SELECT `+subnetColumns+`, n.project_id::text, n.shared OR n.external
 		FROM subnets s
 		JOIN networks n ON s.network_id = n.id
 		WHERE ((s.id::text = $1 AND `+scopeOrAdmin(subnetReadScope("$2"), "$3")+`)
 		    OR (s.name = $1 AND `+subnetReadScope("$2")+`))
 		ORDER BY (s.id::text = $1) DESC
 		LIMIT 1
-	`, idOrName, c.GetString("project_id"), isAdmin(c)))
+	`, idOrName, c.GetString("project_id"), globalScope(c)), []any{&networkOwner, &visible}})
 	if errors.Is(err, database.ErrNoRows) {
 		common.SendError(c, common.NewNotFoundError("subnet"))
+		return
+	}
+	if err == nil && show && !svc.authorize(c, subnetTarget(v.owner, networkOwner, visible)) {
 		return
 	}
 	var bodies []gin.H
@@ -1830,6 +1872,20 @@ func (svc *Service) answerSubnet(c *gin.Context, status int, idOrName string) {
 		return
 	}
 	c.JSON(status, gin.H{"subnet": bodies[0]})
+}
+
+// withColumns scans a row of a shared column list followed by columns of the query's own.
+type withColumns struct {
+	row   interface{ Scan(...any) error }
+	extra []any
+}
+
+func (w withColumns) Scan(dest ...any) error { return w.row.Scan(append(dest, w.extra...)...) }
+
+// subnetTarget is what the subnet rules bind to: the subnet's project and its network's
+// (network_owner), shared when its network is shared or external (rule:shared, rule:external_network).
+func subnetTarget(owner *string, networkOwner string, visible bool) common.Target {
+	return sharedTarget(visible, derefOr(owner, ""), networkOwner)
 }
 
 // subnetColumns are the columns a subnet's show and listing read, in scanSubnet's order; the query
@@ -1916,6 +1972,9 @@ func (svc *Service) DeleteSubnet(c *gin.Context) {
 	ctx := c.Request.Context()
 	s, err := resolveDeletableSubnet(ctx, svc.pool, c.Param("id"), scopeOf(c))
 	if err == nil {
+		err = svc.authorized(c, s.target)
+	}
+	if err == nil {
 		err = requireSubnetUnused(ctx, svc.pool, s)
 	}
 	if err != nil {
@@ -1945,31 +2004,36 @@ func (svc *Service) DeleteSubnet(c *gin.Context) {
 type deletableSubnet struct {
 	id, network string
 	dhcp        bool
+	// target is what delete_subnet binds to (subnetTarget).
+	target common.Target
 }
 
-// resolveDeletableSubnet resolves a delete's subnet by id or name. Scope: the subnet's own project, or the
-// owner of the network it sits on — upstream's delete_subnet is `PROJECT_MEMBER or ADMIN_OR_NET_OWNER_MEMBER`,
-// so a network's owner may remove a subnet another project attached to it. Deliberately no `shared`
-// disjunct, unlike GetSubnet: sharing a network lets others read its subnets, never delete them (SPEC-022
-// FR-013a). The delete then goes by the resolved id: re-filtering on project would no-op for a network owner
-// removing another project's subnet, a 204 with the row still present.
+// resolveDeletableSubnet resolves a delete's subnet by id or name as GetSubnet reads it (subnetReadScope).
+// delete_subnet, `PROJECT_MEMBER or ADMIN_OR_NET_OWNER_MEMBER`, then lets a network's owner remove a
+// subnet another project attached to it, and answers 403 to a caller who reads the subnet only through
+// its shared or external network: sharing a network lets others read its subnets, never delete them
+// (SPEC-022 FR-013a). The delete then goes by the resolved id: re-filtering on project would no-op for a
+// network owner removing another project's subnet, a 204 with the row still present.
 func resolveDeletableSubnet(ctx context.Context, q subnetQuerier, ref string, caller callerScope) (deletableSubnet, error) {
 	var s deletableSubnet
-	var enableDHCP bool
+	var enableDHCP, visible bool
 	var ipVersion int
+	var owner *string
+	var networkOwner string
 	err := q.QueryRow(ctx, `
-		SELECT s.id, s.network_id, s.enable_dhcp, s.ip_version
+		SELECT s.id, s.network_id, s.enable_dhcp, s.ip_version, s.project_id::text, n.project_id::text, n.shared OR n.external
 		FROM subnets s
 		JOIN networks n ON s.network_id = n.id
-		WHERE ((s.id::text = $1 AND `+scopeOrAdmin(subnetWriteScope("$2"), "$3")+`)
-		    OR (s.name = $1 AND `+subnetWriteScope("$2")+`))
+		WHERE ((s.id::text = $1 AND `+scopeOrAdmin(subnetReadScope("$2"), "$3")+`)
+		    OR (s.name = $1 AND `+subnetReadScope("$2")+`))
 		ORDER BY (s.id::text = $1) DESC
 		LIMIT 1
-	`, ref, caller.project, caller.admin).Scan(&s.id, &s.network, &enableDHCP, &ipVersion)
+	`, ref, caller.project, caller.global).Scan(&s.id, &s.network, &enableDHCP, &ipVersion, &owner, &networkOwner, &visible)
 	if errors.Is(err, database.ErrNoRows) {
 		return s, common.NewNotFoundError("subnet")
 	}
 	s.dhcp = enableDHCP && ipVersion == 4
+	s.target = subnetTarget(owner, networkOwner, visible)
 	return s, err
 }
 
@@ -2106,7 +2170,7 @@ func (svc *Service) UpdateSubnet(c *gin.Context) {
 			return
 		}
 	}
-	svc.answerSubnet(c, http.StatusOK, s.id)
+	svc.answerSubnet(c, http.StatusOK, s.id, false)
 }
 
 // updateSubnetRequest is a subnet update's body.
@@ -2158,22 +2222,25 @@ type writableSubnet struct {
 }
 
 // resolveWritableSubnet resolves an update's subnet, by UUID or name, to its canonical id, answering 404
-// or 500 itself. Scoped like DeleteSubnet — the subnet's own project or the owner of the network it
-// sits on, no `shared` disjunct — because upstream's update_subnet and delete_subnet carry the same
-// rule (`PROJECT_MEMBER or ADMIN_OR_NET_OWNER_MEMBER`). Renaming is strictly weaker than removing, so a
-// scope that allows the delete and refuses the rename would be an odd place to draw a line (SPEC-022
-// FR-013a).
+// or 500 itself. Looked up like DeleteSubnet's, as GetSubnet reads it, because upstream's update_subnet
+// and delete_subnet carry the same rule (`PROJECT_MEMBER or ADMIN_OR_NET_OWNER_MEMBER`): a caller who
+// reads the subnet only through its shared or external network is refused 403 (SPEC-022 FR-013a, §1.3).
 func (svc *Service) resolveWritableSubnet(c *gin.Context, idOrName string) (writableSubnet, bool) {
 	var s writableSubnet
+	var owner *string
+	var networkOwner string
+	var visible bool
 	err := svc.pool.QueryRow(c.Request.Context(), `
-		SELECT s.id, s.network_id, s.cidr, s.gateway_ip, s.enable_dhcp, s.ip_version
+		SELECT s.id, s.network_id, s.cidr, s.gateway_ip, s.enable_dhcp, s.ip_version, s.project_id::text, n.project_id::text,
+		       n.shared OR n.external
 		FROM subnets s
 		JOIN networks n ON s.network_id = n.id
-		WHERE ((s.id::text = $1 AND `+scopeOrAdmin(subnetWriteScope("$2"), "$3")+`)
-		    OR (s.name = $1 AND `+subnetWriteScope("$2")+`))
+		WHERE ((s.id::text = $1 AND `+scopeOrAdmin(subnetReadScope("$2"), "$3")+`)
+		    OR (s.name = $1 AND `+subnetReadScope("$2")+`))
 		ORDER BY (s.id::text = $1) DESC
 		LIMIT 1
-	`, idOrName, c.GetString("project_id"), isAdmin(c)).Scan(&s.id, &s.network, &s.cidr, &s.gateway, &s.dhcp, &s.version)
+	`, idOrName, c.GetString("project_id"), globalScope(c)).Scan(&s.id, &s.network, &s.cidr, &s.gateway, &s.dhcp, &s.version,
+		&owner, &networkOwner, &visible)
 	if errors.Is(err, database.ErrNoRows) {
 		common.SendError(c, common.NewNotFoundError("subnet"))
 		return s, false
@@ -2183,7 +2250,7 @@ func (svc *Service) resolveWritableSubnet(c *gin.Context, idOrName string) (writ
 		common.SendError(c, common.NewInternalServerError("failed to update subnet"))
 		return s, false
 	}
-	return s, true
+	return s, svc.authorize(c, subnetTarget(owner, networkOwner, visible))
 }
 
 // gatewayChangeRefusal checks a given gateway as on create. Whether a router interface holds the current
@@ -2397,8 +2464,13 @@ func restoreSubnetPools(ctx context.Context, tx database.Tx, subnetID string, be
 
 // Helper functions
 
-// ListServiceProviders returns available service providers for VPN, Firewall, etc.
+// ListServiceProviders returns available service providers for VPN, Firewall, etc.: to a caller holding
+// reader, an empty list to anyone else (get_service_provider filters, §1.3).
 func (svc *Service) ListServiceProviders(c *gin.Context) {
+	if !mayRead(c, ruleGetServiceProvider) {
+		c.JSON(http.StatusOK, gin.H{"service_providers": []gin.H{}})
+		return
+	}
 	c.JSON(http.StatusOK, gin.H{
 		"service_providers": []gin.H{
 			{
@@ -2410,8 +2482,13 @@ func (svc *Service) ListServiceProviders(c *gin.Context) {
 	})
 }
 
-// ListAvailabilityZones returns availability zones for network resources
+// ListAvailabilityZones returns availability zones for network resources: to a caller holding reader, an
+// empty list to anyone else (get_availability_zone filters, §1.3).
 func (svc *Service) ListAvailabilityZones(c *gin.Context) {
+	if !mayRead(c, ruleGetAvailabilityZone) {
+		c.JSON(http.StatusOK, gin.H{"availability_zones": []gin.H{}})
+		return
+	}
 	c.JSON(http.StatusOK, gin.H{
 		"availability_zones": []gin.H{
 			{

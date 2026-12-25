@@ -6,7 +6,9 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/cobaltcore-dev/lightstack/internal/common/policytest"
 	"github.com/cobaltcore-dev/lightstack/internal/database"
 
 	"github.com/gin-gonic/gin"
@@ -24,15 +26,13 @@ func newIdentityTestRouter() *gin.Engine {
 func newIdentityTestRouterOn(pool database.DB) *gin.Engine {
 	gin.SetMode(gin.TestMode)
 	r := gin.New()
-	NewService(pool, testRelease, nil).RegisterRoutes(&r.RouterGroup, func(c *gin.Context) {
-		if roles := c.GetHeader("X-Test-Roles"); roles != "" {
-			c.Set("roles", strings.Split(roles, ","))
-		}
+	NewService(pool, testRelease, NewAuthService(pool, rgwCompatTestSecret, time.Hour)).RegisterRoutes(&r.RouterGroup, func(c *gin.Context) {
+		c.Set("roles", policytest.HeaderRoles(c))
 		if uid := c.GetHeader("X-Test-User"); uid != "" {
 			c.Set("user_id", uid)
 		}
 		c.Next()
-	})
+	}, passBody)
 	return r
 }
 
@@ -80,17 +80,55 @@ func TestIdentityNotFound_Surface(t *testing.T) {
 		check(tc.method, fmt.Sprintf(tc.tmpl, unknown), tc.noun, unknown)
 	}
 
-	// Nested paths: the middleware reports the first malformed segment's noun.
-	check("GET", "/v3/projects/"+valid+"/users/not-a-uuid/roles/"+valid, "user", "not-a-uuid")
-	check("GET", "/v3/projects/not-a-uuid/users/"+valid+"/roles/"+valid, "project", "not-a-uuid")
+	// Nested paths: the middleware reports the first malformed segment's noun; a grant route names
+	// the first of its role, user and project, upstream's lookup order.
+	check("GET", "/v3/projects/"+seededProject+"/users/not-a-uuid/roles/"+seededAdminRole, "user", "not-a-uuid")
+	check("GET", "/v3/projects/not-a-uuid/users/"+valid+"/roles/"+seededAdminRole, "project", "not-a-uuid")
 	check("DELETE", "/v3/groups/"+valid+"/users/not-a-uuid", "user", "not-a-uuid")
 	check("DELETE", "/v3/groups/not-a-uuid/users/"+valid, "group", "not-a-uuid")
 }
 
+// The seeded project and admin role, for the grant routes' lookups.
+const (
+	seededProject   = "00000000-0000-0000-0000-000000000002"
+	seededAdminRole = "00000000-0000-0000-0000-000000000003"
+)
+
+// TestGrantMalformedIDsInUpstreamOrder: the grant routes look their ids up in upstream's order —
+// role, user, project (api/projects.py _build_enforcement_target_attr) — malformed ones included, so
+// the first malformed id in that order is the one named, not the first in the path. revoke_grant
+// tolerates a missing user (allow_non_existing=True): a reader revoking with a malformed user meets
+// the rule's 403, an administrator the missing assignment's 404.
+func TestGrantMalformedIDsInUpstreamOrder(t *testing.T) {
+	requireDB(t)
+	r := newIdentityTestRouter()
+	const user = "00000000-0000-0000-0000-000000000001"
+	for _, method := range []string{http.MethodPut, http.MethodDelete, http.MethodGet} {
+		code, body := doReq(r, method, "/v3/projects/bad/users/"+user+"/roles/bad", adminHdr)
+		if want := "Could not find role: bad."; code != http.StatusNotFound || !strings.Contains(body, want) {
+			t.Errorf("%s with a malformed project and role: %d %s; want 404 %q", method, code, body, want)
+		}
+	}
+	code, body := doReq(r, http.MethodGet, "/v3/projects/bad/users/bad/roles", adminHdr)
+	if want := "Could not find user: bad."; code != http.StatusNotFound || !strings.Contains(body, want) {
+		t.Errorf("list grants with a malformed project and user: %d %s; want 404 %q", code, body, want)
+	}
+
+	revoke := "/v3/projects/" + seededProject + "/users/not-a-uuid/roles/" + seededAdminRole
+	reader := map[string]string{"X-Test-Roles": "reader", "X-Test-User": user}
+	if code, body := doReq(r, http.MethodDelete, revoke, reader); code != http.StatusForbidden || !strings.Contains(body, "identity:revoke_grant") {
+		t.Errorf("reader revoking with a malformed user: %d %s; want 403 naming identity:revoke_grant", code, body)
+	}
+	if code, body := doReq(r, http.MethodDelete, revoke, adminHdr); code != http.StatusNotFound || !strings.Contains(body, "Could not find role assignment") {
+		t.Errorf("admin revoking with a malformed user: %d %s; want the missing assignment's 404", code, body)
+	}
+}
+
 // TestIdentityNotFound_MutatingVerbs (US2) exercises the handler not-found paths a
-// GET can't reach: PATCH/DELETE and ChangePassword on a valid-but-unknown id must
-// return the verbatim 404 (RowsAffected==0 / fetch-ErrNoRows / existsOr404), and
-// the two-param application-credential lookup too.
+// GET can't reach: PATCH/DELETE on a valid-but-unknown id must return the verbatim
+// 404 (RowsAffected==0 / fetch-ErrNoRows / existsOr404), and the two-param
+// application-credential lookup too. (ChangePassword answers a missing user 401,
+// as upstream: TestKeystoneIdentityRows.)
 func TestIdentityNotFound_MutatingVerbs(t *testing.T) {
 	requireDB(t)
 	r := newIdentityTestRouter()
@@ -126,9 +164,6 @@ func TestIdentityNotFound_MutatingVerbs(t *testing.T) {
 	want404("PATCH", "/v3/roles/"+unknown, `{"role":{"name":"x"}}`, "role", unknown)
 	want404("PATCH", "/v3/projects/"+unknown, `{"project":{"name":"x"}}`, "project", unknown)
 
-	// ChangePassword: admin passes authz, id is well-formed, fetch hits ErrNoRows.
-	want404("POST", "/v3/users/"+unknown+"/password", `{"user":{"original_password":"x","password":"y"}}`, "user", unknown)
-
 	// Two-param application-credential lookup (GetApplicationCredential).
 	want404("GET", "/v3/users/"+valid+"/application_credentials/"+unknown, "", "Application Credential", unknown)
 }
@@ -139,13 +174,14 @@ func TestIdentityNotFound_MutatingVerbs(t *testing.T) {
 func TestRoleAssignmentNotFoundMessage(t *testing.T) {
 	requireDB(t)
 	r := newIdentityTestRouter()
-	// All three must be well-formed UUIDs (hex only) so the middleware passes them
-	// through and the handler's own assignment lookup produces the 404.
-	const proj, user, role = "00000000-0000-0000-0000-0000000000a1",
-		"00000000-0000-0000-0000-0000000000b2",
-		"00000000-0000-0000-0000-0000000000c3"
+	// The seeded project, admin user and reader role: all three exist, since the grant
+	// routes look each up before the rule (SPEC-039), and the admin holds no reader
+	// assignment, so the handler's own assignment lookup produces the 404.
+	const proj, user, role = "00000000-0000-0000-0000-000000000002",
+		"00000000-0000-0000-0000-000000000001",
+		"00000000-0000-0000-0000-000000000005"
 
-	// well-formed but unassigned triple -> verbatim RoleAssignmentNotFound
+	// existing but unassigned triple -> verbatim RoleAssignmentNotFound
 	path := "/v3/projects/" + proj + "/users/" + user + "/roles/" + role
 	want := "Could not find role assignment with role: " + role +
 		", user or group: " + user +

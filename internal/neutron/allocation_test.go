@@ -159,7 +159,7 @@ func TestConcurrentPortAllocationsAreDistinct(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			info, err := svc.AllocatePortForInstance(context.Background(), InstancePort{NetworkID: networkID, ProjectID: seededProjectID, InstanceID: uuid.NewString(), SecurityGroupIDs: nil, CopyGroupsFrom: "", Admin: false})
+			info, err := svc.AllocatePortForInstance(context.Background(), InstancePort{NetworkID: networkID, ProjectID: seededProjectID, InstanceID: uuid.NewString(), SecurityGroupIDs: nil, CopyGroupsFrom: "", MayAttachExternal: false})
 			if err != nil {
 				t.Errorf("allocate: %v", err)
 				return

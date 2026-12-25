@@ -1,10 +1,11 @@
 package keystone
 
 import (
+	"cmp"
+	"context"
 	"encoding/json"
 	"errors"
-	"maps"
-	"slices"
+	"strings"
 	"time"
 
 	"github.com/cobaltcore-dev/lightstack/internal/database"
@@ -19,14 +20,17 @@ import (
 func (svc *Service) ListCredentials(c *gin.Context) {
 	// The generic credentials API returns the
 	// recoverable EC2/S3 secret blob, so it is scoped like the EC2 API —
-	// a non-admin sees only their own credentials; an admin sees all.
+	// a non-admin sees only their own credentials; an admin sees all:
+	// upstream's identity:get_credential, applied to every row as a filter.
+	// The owner's rows pass it; every row passes it for a caller who passes it
+	// on no owner at all (the administrator).
 	callerID := c.GetString("user_id")
 	rows, err := svc.pool.Query(c.Request.Context(), `
 		SELECT id, user_id, project_id, type, blob, created_at
 		FROM credentials
 		WHERE user_id = $1 OR $2
 		ORDER BY created_at DESC
-	`, callerID, common.HasRole(c, common.RoleAdmin))
+	`, callerID, svc.enforcer.Allowed(c, ruleGetCredential, common.Target{}))
 	if err != nil {
 		log.Error().Err(err).Str("operation", "list_credentials").Msg("Failed to query credentials")
 		common.SendError(c, common.NewInternalServerError("failed to query credentials"))
@@ -83,11 +87,11 @@ func (svc *Service) CreateCredential(c *gin.Context) {
 		return
 	}
 
-	// Self-or-admin: a credential's blob is the
-	// recoverable secret consumed by S3/EC2 signature auth — minting one for
-	// another user (with a known secret) would defeat that auth.
-	if !sameUser(c.GetString("user_id"), req.Credential.UserID) && !common.HasRole(c, common.RoleAdmin) {
-		common.SendError(c, common.NewForbiddenError("cannot create credentials for another user"))
+	// identity:create_credential binds to the body's user (self or admin): a
+	// credential's blob is the recoverable secret consumed by S3/EC2 signature
+	// auth — minting one for another user (with a known secret) would defeat that
+	// auth.
+	if !svc.authorize(c, userTarget(req.Credential.UserID)) {
 		return
 	}
 
@@ -124,38 +128,58 @@ func (svc *Service) CreateCredential(c *gin.Context) {
 	c.JSON(201, gin.H{"credential": credential})
 }
 
-// credentialOwnerOrViewer enforces the owner-or-admin rule on a single
-// credential: 404 when it does not exist, 403 when it
-// belongs to another user and the caller is not admin.
-func (svc *Service) credentialOwnerOrViewer(c *gin.Context, credID string) bool {
-	var owner string
-	err := svc.pool.QueryRow(c.Request.Context(),
-		"SELECT user_id FROM credentials WHERE id = $1", credID,
-	).Scan(&owner)
-	if errors.Is(err, database.ErrNoRows) {
-		common.SendError(c, common.NewIdentityNotFoundError("credential", credID))
-		return false
-	}
+// credentialOwner checks the route's rule on a single credential's owner, as upstream's target
+// builder does: a missing credential (a malformed id included) leaves no owner, which fails every
+// check but the administrator's, who then gets the 404. It answers the request and returns false
+// when it refuses.
+func (svc *Service) credentialOwner(c *gin.Context, credID string) bool {
+	return svc.authorizeOwned(c, "SELECT user_id FROM credentials WHERE id = $1", credID, "", "credential")
+}
+
+// authorizeOwned checks the route's rule on the owner of the row id names, or on fallback when no
+// row matches, and answers kind's 404 only after the rule has passed: upstream's 403 before 404.
+// It answers the request and returns false when it refuses.
+func (svc *Service) authorizeOwned(c *gin.Context, query, id, fallback, kind string) bool {
+	owner, err := svc.rowOwner(c.Request.Context(), query, id)
 	if err != nil {
-		log.Error().Err(err).Str("operation", "credential_owner").Str("cred_id", credID).Msg("Failed to query credential")
-		common.SendError(c, common.NewInternalServerError("failed to query credential"))
+		log.Error().Err(err).Str("resource", kind).Str("id", id).Msg("Failed to look up the owner")
+		common.SendError(c, common.NewInternalServerError("failed to query "+strings.ToLower(kind)))
 		return false
 	}
-	if !sameUser(c.GetString("user_id"), owner) && !common.HasRole(c, common.RoleAdmin) {
-		common.SendError(c, common.NewForbiddenError("cannot manage another user's credentials"))
+	if !svc.authorize(c, userTarget(cmp.Or(owner, fallback))) {
+		return false
+	}
+	if owner == "" {
+		common.SendError(c, common.NewIdentityNotFoundError(kind, id))
 		return false
 	}
 	return true
 }
 
+// rowOwner returns the user_id of the row id names, "" when none matches. A malformed id matches
+// none: the id columns are uuids, which PostgreSQL would refuse to compare with it.
+func (svc *Service) rowOwner(ctx context.Context, query, id string) (string, error) {
+	if uuid.Validate(id) != nil {
+		return "", nil
+	}
+	var owner string
+	err := svc.pool.QueryRow(ctx, query, id).Scan(&owner)
+	if errors.Is(err, database.ErrNoRows) {
+		return "", nil
+	}
+	return owner, err
+}
+
 // GetCredential returns a specific credential by ID
 func (svc *Service) GetCredential(c *gin.Context) {
 	credID := c.Param("id")
-
-	if !svc.credentialOwnerOrViewer(c, credID) {
-		return
+	if svc.credentialOwner(c, credID) {
+		svc.renderCredential(c, credID)
 	}
+}
 
+// renderCredential answers the credential credID.
+func (svc *Service) renderCredential(c *gin.Context, credID string) {
 	var id, userID, credType, blob string
 	var projectID *string
 
@@ -199,8 +223,8 @@ func (svc *Service) UpdateCredential(c *gin.Context) {
 		common.SendError(c, common.NewBadRequestError(refusal))
 		return
 	}
-	if svc.credentialOwnerOrViewer(c, credID) && svc.storeCredentialBlob(c, credID, blob) {
-		svc.GetCredential(c)
+	if svc.credentialOwner(c, credID) && svc.storeCredentialBlob(c, credID, blob) {
+		svc.renderCredential(c, credID)
 	}
 }
 
@@ -221,6 +245,10 @@ func (svc *Service) storeCredentialBlob(c *gin.Context, credID, blob string) boo
 	return true
 }
 
+// invalidJSONBody is keystone's json_body refusal of a body that is not a JSON object.
+const invalidJSONBody = "Expecting to find valid JSON in request body. The server could not comply with the " +
+	"request since it is either malformed or otherwise incorrect. The client is assumed to be in error."
+
 // credentialUpdateBlob reads a credential PATCH body and returns its blob, or keystone's refusal of
 // the first rule it breaks, in upstream's order (research.md R8): keystone's json_body, then the
 // schema's keywords in the order they are written — credential required and an object, blob a
@@ -236,17 +264,17 @@ func credentialUpdateBlob(c *gin.Context) (blob, refusal string) {
 	}
 	var cred map[string]json.RawMessage
 	if json.Unmarshal(credRaw, &cred) != nil || cred == nil {
-		return "", schemaFieldMessage("credential", notOfType(credRaw, "object"))
+		return "", common.FieldSchemaMessage("credential", credRaw, common.NotOfType(credRaw, "object"))
 	}
 	blobRaw, hasBlob := cred["blob"]
 	if blob, ok = jsonString(blobRaw); hasBlob && !ok {
-		return "", schemaFieldMessage("credential/blob", notOfType(blobRaw, "string"))
+		return "", common.FieldSchemaMessage("blob", blobRaw, common.NotOfType(blobRaw, "string"))
 	}
-	if extra := slices.DeleteFunc(slices.Sorted(maps.Keys(cred)), func(k string) bool { return k == "blob" }); len(extra) > 0 {
-		return "", schemaFieldMessage("credential", additionalProperties(extra))
+	if extra := common.UnexpectedKeys(cred, "blob"); len(extra) > 0 {
+		return "", common.FieldSchemaMessage("credential", credRaw, common.AdditionalProperties(extra))
 	}
 	if !hasBlob {
-		return "", schemaFieldMessage("credential", "'blob' is a required property")
+		return "", common.FieldSchemaMessage("credential", credRaw, "'blob' is a required property")
 	}
 	return blob, ""
 }
@@ -281,7 +309,7 @@ func jsonString(raw json.RawMessage) (string, bool) {
 func (svc *Service) DeleteCredential(c *gin.Context) {
 	credID := c.Param("id")
 
-	if !svc.credentialOwnerOrViewer(c, credID) {
+	if !svc.credentialOwner(c, credID) {
 		return
 	}
 

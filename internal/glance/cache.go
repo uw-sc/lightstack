@@ -3,7 +3,6 @@ package glance
 import (
 	"context"
 	"errors"
-	"fmt"
 	"net/http"
 	"strings"
 	"time"
@@ -17,7 +16,8 @@ import (
 // The image cache is a record per image, images.cached_at, shared by every node through the
 // database; it holds no data of its own, and nothing waits in a queue (SPEC-038 research R4). The
 // calls below are upstream's cache API (glance/api/v2/cached_images.py), at its paths, with its
-// bodies and the order of its checks; all are administrator-only, as upstream's cache policies.
+// bodies and the order of its checks; all are administrator-only, as upstream's cache policies: the
+// routes check them first, the per-image calls right after their lookup.
 
 // cacheLockKey serializes the calls that change many cache records — clear, clean and prune — as
 // upstream's lockutils.synchronized does, so a second one sees the first one's result.
@@ -35,9 +35,6 @@ type cachedImage struct {
 
 // ListCache handles GET /v2/cache: the cached images, and an always empty queue.
 func (svc *Service) ListCache(c *gin.Context) {
-	if !common.RequireAdmin(c, "glance:cache_list") {
-		return
-	}
 	cached, err := listCached(c.Request.Context(), svc.pool)
 	if err != nil {
 		log.Error().Err(err).Str("operation", "list_cache").Msg("failed to read cached images")
@@ -81,9 +78,6 @@ func scanCachedImage(rows database.Rows) (cachedImage, error) {
 // ClearCache handles DELETE /v2/cache: x-image-cache-clear-target picks the cache, the queue (always
 // empty), or both.
 func (svc *Service) ClearCache(c *gin.Context) {
-	if !common.RequireAdmin(c, "glance:cache_delete") {
-		return
-	}
 	target := strings.ToLower(c.GetHeader("x-image-cache-clear-target"))
 	if target != "" && target != "cache" && target != "queue" {
 		common.SendError(c, common.NewBadRequestError("If provided 'x-image-cache-clear-target' must be 'cache', 'queue' or empty string."))
@@ -123,11 +117,6 @@ func (svc *Service) cacheTargetOf(c *gin.Context, imageID string) (cacheTarget, 
 	return t, err
 }
 
-// cacheImageNotFound is upstream's 404 for the per-image cache calls.
-func cacheImageNotFound(imageID string) *common.OpenStackError {
-	return common.NewItemNotFoundError(fmt.Sprintf("Image %s not found.", imageID))
-}
-
 // CacheImage handles PUT /v2/cache/{image_id}: the image must exist for the caller, the caller
 // must be an administrator, and the image active. Lightstack caches at once; an image already cached
 // stays as it is.
@@ -140,9 +129,9 @@ func (svc *Service) CacheImage(c *gin.Context) {
 		common.SendError(c, common.NewInternalServerError("operation failed"))
 		return
 	case !target.visible:
-		common.SendError(c, cacheImageNotFound(imageID))
+		common.SendError(c, imageNotFound(imageID))
 		return
-	case !common.RequireAdmin(c, "glance:cache_image"):
+	case !svc.authorize(c, common.Target{}):
 		return
 	case target.status != "active":
 		common.SendError(c, common.NewBadRequestError("Only images with status active can be targeted for queueing"))
@@ -170,9 +159,9 @@ func (svc *Service) DeleteCacheEntry(c *gin.Context) {
 		common.SendError(c, common.NewInternalServerError("operation failed"))
 		return
 	case !target.visible && !target.cached:
-		common.SendError(c, cacheImageNotFound(imageID))
+		common.SendError(c, imageNotFound(imageID))
 		return
-	case !common.RequireAdmin(c, "glance:cache_delete"):
+	case !svc.authorize(c, common.Target{}):
 		return
 	}
 	if _, err := svc.pool.Exec(c.Request.Context(), `UPDATE images SET cached_at = NULL WHERE id = $1`, imageID); err != nil {
@@ -189,9 +178,6 @@ const cacheMaxBytes int64 = 10 << 30
 // CleanCache handles POST /v2/cache/clean (Hibiscus): uncache every cached image that is no longer
 // active. The record holds no partial entries, so upstream's "stalled" never occurs. 200, no body.
 func (svc *Service) CleanCache(c *gin.Context) {
-	if !common.RequireAdmin(c, "glance:cache_clean") {
-		return
-	}
 	err := svc.withCacheLock(c.Request.Context(), func(ctx context.Context, tx database.Tx) error {
 		_, err := tx.Exec(ctx, `UPDATE images SET cached_at = NULL WHERE cached_at IS NOT NULL AND status <> 'active'`)
 		return err
@@ -207,9 +193,6 @@ func (svc *Service) CleanCache(c *gin.Context) {
 // PruneCache handles POST /v2/cache/prune (Hibiscus): while the cached images exceed cacheMaxBytes,
 // uncache the one cached longest ago, and report what went.
 func (svc *Service) PruneCache(c *gin.Context) {
-	if !common.RequireAdmin(c, "glance:cache_prune") {
-		return
-	}
 	var files, bytes int64
 	err := svc.withCacheLock(c.Request.Context(), func(ctx context.Context, tx database.Tx) error {
 		var err error
@@ -260,9 +243,6 @@ func oldestOverCap(cached []cachedImage, maxBytes int64) (drop []string, bytes i
 // centralized_db cache driver; Lightstack's cache is a shared record with no nodes behind it, so an
 // administrator gets upstream's answer without that driver, whether the image exists or not.
 func (svc *Service) CachedNodes(c *gin.Context) {
-	if !common.RequireAdmin(c, "glance:list_cached_nodes") {
-		return
-	}
 	common.SendError(c, common.NewConflictError("Centralized caching is not enabled"))
 }
 

@@ -2,6 +2,7 @@ package neutron
 
 import (
 	"errors"
+	"fmt"
 	"net/http"
 	"time"
 
@@ -17,7 +18,7 @@ import (
 // narrowed by project_id/tenant_id (SPEC-033 FR-057).
 func (svc *Service) ListQoSPolicies(c *gin.Context) {
 	f := &common.SQLFilter{}
-	projectScope(c, f, "project_id", ownedOrShared)
+	projectScope(c, f, "project_id", ruleGetQoSPolicy, ownedOrShared)
 	rows, err := svc.pool.Query(c.Request.Context(), `
 		SELECT id, project_id, name, description, shared, created_at, updated_at
 		FROM qos_policies`+f.Where()+`
@@ -88,7 +89,7 @@ func (svc *Service) CreateQoSPolicy(c *gin.Context) {
 		return
 	}
 	projectID, ok := svc.ownerOf(c, req.Policy.ProjectID, req.Policy.TenantID)
-	if !ok {
+	if !ok || !svc.authorize(c, targetOf(projectID)) {
 		return
 	}
 
@@ -141,8 +142,8 @@ func (svc *Service) GetQoSPolicy(c *gin.Context) {
 	err := svc.pool.QueryRow(c.Request.Context(), `
 		SELECT project_id, name, description, shared, created_at, updated_at
 		FROM qos_policies
-		WHERE id = $1 AND `+scopeOrAdmin(ownedOrShared("$2"), "$3")+`
-	`, policyID, projectID, isAdmin(c)).Scan(&projectID, &name, &description, &shared, &createdAt, &updatedAt)
+		WHERE id::text = $1 AND `+scopeOrAdmin(ownedOrShared("$2"), "$3")+`
+	`, policyID, projectID, globalScope(c)).Scan(&projectID, &name, &description, &shared, &createdAt, &updatedAt)
 
 	if errors.Is(err, database.ErrNoRows) {
 		common.SendError(c, common.NewNotFoundError("policy"))
@@ -151,6 +152,9 @@ func (svc *Service) GetQoSPolicy(c *gin.Context) {
 	if err != nil {
 		log.Error().Err(err).Str("operation", "get_qos_policy").Msg("failed to get QoS policy")
 		common.SendError(c, common.NewInternalServerError("failed to get QoS policy"))
+		return
+	}
+	if !svc.authorize(c, sharedTarget(shared, projectID)) {
 		return
 	}
 
@@ -171,7 +175,6 @@ func (svc *Service) GetQoSPolicy(c *gin.Context) {
 // UpdateQoSPolicy updates a QoS policy
 func (svc *Service) UpdateQoSPolicy(c *gin.Context) {
 	policyID := c.Param("id")
-	projectID := c.GetString("project_id")
 
 	var req struct {
 		Policy struct {
@@ -186,15 +189,8 @@ func (svc *Service) UpdateQoSPolicy(c *gin.Context) {
 		return
 	}
 
-	// Check if policy exists and belongs to project
-	var exists bool
-	err := svc.pool.QueryRow(c.Request.Context(),
-		"SELECT EXISTS(SELECT 1 FROM qos_policies WHERE id = $1 AND "+common.OwnerOrAdmin("project_id", "$2", "$3")+")",
-		policyID, projectID, isAdmin(c),
-	).Scan(&exists)
-
-	if err != nil || !exists {
-		common.SendError(c, common.NewNotFoundError("policy"))
+	// The policy as the caller reads it; update_policy on its project.
+	if !svc.authorizeResource(c, qosPolicyKind, policyID) {
 		return
 	}
 
@@ -221,7 +217,7 @@ func (svc *Service) UpdateQoSPolicy(c *gin.Context) {
 	u.Set("updated_at", time.Now())
 	query := "UPDATE qos_policies SET " + u.Assignments() + " WHERE id = " + u.Arg(policyID)
 
-	_, err = svc.pool.Exec(c.Request.Context(), query, u.Args()...)
+	_, err := svc.pool.Exec(c.Request.Context(), query, u.Args()...)
 
 	if err != nil {
 		log.Error().Err(err).Str("operation", "update_qos_policy").Msg("failed to update QoS policy")
@@ -236,12 +232,11 @@ func (svc *Service) UpdateQoSPolicy(c *gin.Context) {
 // DeleteQoSPolicy deletes a QoS policy
 func (svc *Service) DeleteQoSPolicy(c *gin.Context) {
 	policyID := c.Param("id")
-	projectID := c.GetString("project_id")
 
-	result, err := svc.pool.Exec(c.Request.Context(),
-		"DELETE FROM qos_policies WHERE id = $1 AND "+common.OwnerOrAdmin("project_id", "$2", "$3"),
-		policyID, projectID, isAdmin(c),
-	)
+	if !svc.authorizeResource(c, qosPolicyKind, policyID) {
+		return
+	}
+	result, err := svc.pool.Exec(c.Request.Context(), "DELETE FROM qos_policies WHERE id::text = $1", policyID)
 
 	if err != nil {
 		log.Error().Err(err).Str("operation", "delete_qos_policy").Msg("failed to delete QoS policy")
@@ -260,17 +255,16 @@ func (svc *Service) DeleteQoSPolicy(c *gin.Context) {
 // ListBandwidthLimitRules lists bandwidth limit rules for a policy
 func (svc *Service) ListBandwidthLimitRules(c *gin.Context) {
 	policyID := c.Param("id")
-	projectID := c.GetString("project_id")
 
-	// Check if policy exists and is accessible
-	var exists bool
-	err := svc.pool.QueryRow(c.Request.Context(),
-		"SELECT EXISTS(SELECT 1 FROM qos_policies WHERE id = $1 AND "+scopeOrAdmin(ownedOrShared("$2"), "$3")+")",
-		policyID, projectID, isAdmin(c),
-	).Scan(&exists)
-
-	if err != nil || !exists {
-		common.SendError(c, common.NewNotFoundError("policy"))
+	// The policy, as its show reaches it; its rules are listed to whom passes
+	// get_policy_bandwidth_limit_rule on its project (ext_parent_owner, no shared clause): filtered,
+	// never refused.
+	policy, ok := svc.resourceTarget(c, qosPolicyKind, policyID)
+	if !ok {
+		return
+	}
+	if !networkEnforcer.Filter(c, ruleGetBandwidthLimitRule, policy) {
+		c.JSON(http.StatusOK, gin.H{"bandwidth_limit_rules": []map[string]any{}})
 		return
 	}
 
@@ -326,7 +320,6 @@ func (svc *Service) ListBandwidthLimitRules(c *gin.Context) {
 // CreateBandwidthLimitRule creates a bandwidth limit rule
 func (svc *Service) CreateBandwidthLimitRule(c *gin.Context) {
 	policyID := c.Param("id")
-	projectID := c.GetString("project_id")
 
 	var req struct {
 		Rule struct {
@@ -341,15 +334,8 @@ func (svc *Service) CreateBandwidthLimitRule(c *gin.Context) {
 		return
 	}
 
-	// Check if policy exists and belongs to project
-	var exists bool
-	err := svc.pool.QueryRow(c.Request.Context(),
-		"SELECT EXISTS(SELECT 1 FROM qos_policies WHERE id = $1 AND "+common.OwnerOrAdmin("project_id", "$2", "$3")+")",
-		policyID, projectID, isAdmin(c),
-	).Scan(&exists)
-
-	if err != nil || !exists {
-		common.SendError(c, common.NewNotFoundError("policy"))
+	// The policy as the caller reads it; the rule's create binds to its project (ext_parent_owner).
+	if !svc.authorizeResource(c, qosPolicyKind, policyID) {
 		return
 	}
 
@@ -361,7 +347,7 @@ func (svc *Service) CreateBandwidthLimitRule(c *gin.Context) {
 		direction = "egress"
 	}
 
-	_, err = svc.pool.Exec(c.Request.Context(), `
+	_, err := svc.pool.Exec(c.Request.Context(), `
 		INSERT INTO qos_bandwidth_limit_rules (id, qos_policy_id, max_kbps, max_burst_kbps, direction, created_at, updated_at)
 		VALUES ($1, $2, $3, $4, $5, $6, $7)
 	`, ruleID, policyID, req.Rule.MaxKbps, req.Rule.MaxBurstKbps, direction, now, now)
@@ -387,17 +373,9 @@ func (svc *Service) CreateBandwidthLimitRule(c *gin.Context) {
 func (svc *Service) GetBandwidthLimitRule(c *gin.Context) {
 	policyID := c.Param("id")
 	ruleID := c.Param("rule_id")
-	projectID := c.GetString("project_id")
 
-	// Check if policy exists and is accessible
-	var exists bool
-	err := svc.pool.QueryRow(c.Request.Context(),
-		"SELECT EXISTS(SELECT 1 FROM qos_policies WHERE id = $1 AND "+scopeOrAdmin(ownedOrShared("$2"), "$3")+")",
-		policyID, projectID, isAdmin(c),
-	).Scan(&exists)
-
-	if err != nil || !exists {
-		common.SendError(c, common.NewNotFoundError("policy"))
+	policy, ok := svc.resourceTarget(c, qosPolicyKind, policyID)
+	if !ok {
 		return
 	}
 
@@ -409,19 +387,22 @@ func (svc *Service) GetBandwidthLimitRule(c *gin.Context) {
 		updatedAt    time.Time
 	)
 
-	err = svc.pool.QueryRow(c.Request.Context(), `
+	err := svc.pool.QueryRow(c.Request.Context(), `
 		SELECT max_kbps, max_burst_kbps, direction, created_at, updated_at
 		FROM qos_bandwidth_limit_rules
-		WHERE id = $1 AND qos_policy_id = $2
+		WHERE id::text = $1 AND qos_policy_id::text = $2
 	`, ruleID, policyID).Scan(&maxKbps, &maxBurstKbps, &direction, &createdAt, &updatedAt)
 
 	if errors.Is(err, database.ErrNoRows) {
-		common.SendError(c, common.NewNotFoundError("rule"))
+		common.SendError(c, qosRuleNotFound(policyID, ruleID))
 		return
 	}
 	if err != nil {
 		log.Error().Err(err).Str("operation", "get_bandwidth_limit_rule").Msg("failed to get bandwidth limit rule")
 		common.SendError(c, common.NewInternalServerError("failed to get bandwidth limit rule"))
+		return
+	}
+	if !svc.authorize(c, policy) { // the policy's project (ext_parent_owner)
 		return
 	}
 
@@ -440,7 +421,6 @@ func (svc *Service) GetBandwidthLimitRule(c *gin.Context) {
 func (svc *Service) UpdateBandwidthLimitRule(c *gin.Context) {
 	policyID := c.Param("id")
 	ruleID := c.Param("rule_id")
-	projectID := c.GetString("project_id")
 
 	var req struct {
 		Rule struct {
@@ -455,26 +435,7 @@ func (svc *Service) UpdateBandwidthLimitRule(c *gin.Context) {
 		return
 	}
 
-	// Check if policy exists and belongs to project
-	var exists bool
-	err := svc.pool.QueryRow(c.Request.Context(),
-		"SELECT EXISTS(SELECT 1 FROM qos_policies WHERE id = $1 AND "+common.OwnerOrAdmin("project_id", "$2", "$3")+")",
-		policyID, projectID, isAdmin(c),
-	).Scan(&exists)
-
-	if err != nil || !exists {
-		common.SendError(c, common.NewNotFoundError("policy"))
-		return
-	}
-
-	// Check if rule exists
-	err = svc.pool.QueryRow(c.Request.Context(),
-		"SELECT EXISTS(SELECT 1 FROM qos_bandwidth_limit_rules WHERE id = $1 AND qos_policy_id = $2)",
-		ruleID, policyID,
-	).Scan(&exists)
-
-	if err != nil || !exists {
-		common.SendError(c, common.NewNotFoundError("rule"))
+	if !svc.authorizeBandwidthLimitRule(c, policyID, ruleID) {
 		return
 	}
 
@@ -501,7 +462,7 @@ func (svc *Service) UpdateBandwidthLimitRule(c *gin.Context) {
 	u.Set("updated_at", time.Now())
 	query := "UPDATE qos_bandwidth_limit_rules SET " + u.Assignments() + " WHERE id = " + u.Arg(ruleID)
 
-	_, err = svc.pool.Exec(c.Request.Context(), query, u.Args()...)
+	_, err := svc.pool.Exec(c.Request.Context(), query, u.Args()...)
 
 	if err != nil {
 		log.Error().Err(err).Str("operation", "update_bandwidth_limit_rule").Msg("failed to update bandwidth limit rule")
@@ -517,17 +478,8 @@ func (svc *Service) UpdateBandwidthLimitRule(c *gin.Context) {
 func (svc *Service) DeleteBandwidthLimitRule(c *gin.Context) {
 	policyID := c.Param("id")
 	ruleID := c.Param("rule_id")
-	projectID := c.GetString("project_id")
 
-	// Check if policy exists and belongs to project
-	var exists bool
-	err := svc.pool.QueryRow(c.Request.Context(),
-		"SELECT EXISTS(SELECT 1 FROM qos_policies WHERE id = $1 AND "+common.OwnerOrAdmin("project_id", "$2", "$3")+")",
-		policyID, projectID, isAdmin(c),
-	).Scan(&exists)
-
-	if err != nil || !exists {
-		common.SendError(c, common.NewNotFoundError("policy"))
+	if !svc.authorizeBandwidthLimitRule(c, policyID, ruleID) {
 		return
 	}
 
@@ -543,9 +495,39 @@ func (svc *Service) DeleteBandwidthLimitRule(c *gin.Context) {
 	}
 
 	if result.RowsAffected() == 0 {
-		common.SendError(c, common.NewNotFoundError("rule"))
+		common.SendError(c, qosRuleNotFound(policyID, ruleID))
 		return
 	}
 
 	c.Status(http.StatusNoContent)
+}
+
+// qosRuleNotFound is upstream's QosRuleNotFound (neutron_lib/exceptions/qos.py).
+func qosRuleNotFound(policyID, ruleID string) *common.OpenStackError {
+	return common.NewNeutronError(http.StatusNotFound, "QosRuleNotFound",
+		fmt.Sprintf("QoS rule %s for policy %s could not be found.", ruleID, policyID))
+}
+
+// authorizeBandwidthLimitRule looks a bandwidth limit rule up for a change — its policy as the caller
+// reads it, then the rule of that policy — and checks the route's rule on the policy's project
+// (ext_parent_owner). A rule it does not find is 404, a failed read 500; a refusal is answered.
+func (svc *Service) authorizeBandwidthLimitRule(c *gin.Context, policyID, ruleID string) bool {
+	policy, ok := svc.resourceTarget(c, qosPolicyKind, policyID)
+	if !ok {
+		return false
+	}
+	var exists bool
+	err := svc.pool.QueryRow(c.Request.Context(),
+		"SELECT EXISTS(SELECT 1 FROM qos_bandwidth_limit_rules WHERE id::text = $1 AND qos_policy_id::text = $2)", ruleID, policyID,
+	).Scan(&exists)
+	if err != nil {
+		log.Error().Err(err).Str("operation", "read_bandwidth_limit_rule").Str("rule_id", ruleID).Msg("database error")
+		common.SendError(c, common.NewInternalServerError("failed to read bandwidth limit rule"))
+		return false
+	}
+	if !exists {
+		common.SendError(c, qosRuleNotFound(policyID, ruleID))
+		return false
+	}
+	return svc.authorize(c, policy)
 }

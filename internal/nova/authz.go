@@ -2,6 +2,7 @@ package nova
 
 import (
 	"errors"
+	"net/http"
 
 	"github.com/cobaltcore-dev/lightstack/internal/database"
 
@@ -162,16 +163,45 @@ func recordInstanceAction(c *gin.Context, pool database.DB, instanceID, project,
 	if instanceID == "" || project == "" {
 		return
 	}
+	message := c.GetString(instanceActionNoteKey)
+	if message == "" {
+		message = "Action " + action + " requested"
+	}
 	_, err := pool.Exec(c.Request.Context(), `
 		INSERT INTO instance_actions (instance_id, action, request_id, user_id, project_id, start_time, message)
 		VALUES ($1, $2, $3, $4, $5, NOW(), $6)
-	`, instanceID, action, requestID(c), common.NullIfEmpty(c.GetString("user_id")), project,
-		"Action "+action+" requested")
+	`, instanceID, action, requestID(c), common.NullIfEmpty(c.GetString("user_id")), project, message)
 	if err != nil {
 		log.Debug().Err(err).Str("instance_id", instanceID).Str("action", action).
 			Msg("failed to record instance action (non-critical)")
 	}
 }
+
+// actionStartedKey marks a request whose action's work has begun (startAction).
+const actionStartedKey = "nova.action_started"
+
+// startAction marks the point at which a request's action begins its work: upstream's
+// _record_action_start (compute/api.py), after the checks — schema, policy, lookup, the server's
+// state — and before the hypervisor is asked. A handler whose work can fail after that point calls it,
+// so the failure is recorded; one refused before it is not.
+func startAction(c *gin.Context) { c.Set(actionStartedKey, true) }
+
+// recordStartedAction records the request's action on the server, against its owning project, once the
+// action's work began: marked by startAction, or answered with success, as every accepted action is.
+// A refusal — the action's checks failing — leaves no record.
+func recordStartedAction(c *gin.Context, pool database.DB, instanceID, project, action string) {
+	if c.GetBool(actionStartedKey) || c.Writer.Status() < http.StatusBadRequest {
+		recordInstanceAction(c, pool, instanceID, project, action)
+	}
+}
+
+// instanceActionNoteKey is where a handler leaves the message the request's action record carries in
+// place of "Action <name> requested" (noteInstanceAction).
+const instanceActionNoteKey = "nova.instance_action_note"
+
+// noteInstanceAction sets the message the request's action record will carry: a handler's note on
+// what the action took, written with the record once the action is accepted.
+func noteInstanceAction(c *gin.Context, message string) { c.Set(instanceActionNoteKey, message) }
 
 // requestID returns the id the logging middleware assigned to this request, so an
 // instance-action record can be correlated with the request log that produced it.

@@ -109,17 +109,13 @@ func ConsoleLogPath(instanceID string) string {
 	return filepath.Join(InstanceDir(instanceID), "console.log")
 }
 
-// ReadConsoleLog returns the instance's captured serial console output. When
-// length > 0, only the last length bytes are returned (Nova's os-getConsoleOutput
-// semantics). It errors if no console log exists yet (e.g. the VM has not booted).
-func ReadConsoleLog(instanceID string, length int) (string, error) {
+// ReadConsoleLog returns the instance's whole captured serial console output; the
+// caller cuts it to the lines a request asks for. It errors if no console log exists
+// yet (e.g. the VM has not booted).
+func ReadConsoleLog(instanceID string) (string, error) {
 	data, err := os.ReadFile(ConsoleLogPath(instanceID))
 	if err != nil {
 		return "", err
 	}
-	out := string(data)
-	if length > 0 && len(out) > length {
-		out = out[len(out)-length:]
-	}
-	return out, nil
+	return string(data), nil
 }

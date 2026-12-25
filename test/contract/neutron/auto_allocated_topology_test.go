@@ -18,7 +18,7 @@ func TestNeutronGetAutoAllocatedTopology_Contract(t *testing.T) {
 	client := contract.SetupNeutronClient(t)
 
 	// Get auto-allocated topology (returns existing or dry-run info)
-	url := client.ServiceURL("auto-allocated-topology", "default")
+	url := client.ServiceURL("auto-allocated-topology", contract.GetProjectIDFromToken(t, client))
 	req, err := http.NewRequest("GET", url, nil)
 	require.NoError(t, err)
 
@@ -49,7 +49,7 @@ func TestNeutronCreateAutoAllocatedTopology_Contract(t *testing.T) {
 	client := contract.SetupNeutronClient(t)
 
 	// Create auto-allocated topology
-	url := client.ServiceURL("auto-allocated-topology", "default")
+	url := client.ServiceURL("auto-allocated-topology", contract.GetProjectIDFromToken(t, client))
 	req, err := http.NewRequest("POST", url, nil)
 	require.NoError(t, err)
 
@@ -80,13 +80,13 @@ func TestNeutronDeleteAutoAllocatedTopology_Contract(t *testing.T) {
 	client := contract.SetupNeutronClient(t)
 
 	// Create topology first
-	createURL := client.ServiceURL("auto-allocated-topology", "default")
+	createURL := client.ServiceURL("auto-allocated-topology", contract.GetProjectIDFromToken(t, client))
 	createReq, _ := http.NewRequest("POST", createURL, nil)
 	createReq.Header.Set("X-Auth-Token", client.TokenID)
 	http.DefaultClient.Do(createReq)
 
 	// Delete auto-allocated topology
-	url := client.ServiceURL("auto-allocated-topology", "default")
+	url := client.ServiceURL("auto-allocated-topology", contract.GetProjectIDFromToken(t, client))
 	req, err := http.NewRequest("DELETE", url, nil)
 	require.NoError(t, err)
 

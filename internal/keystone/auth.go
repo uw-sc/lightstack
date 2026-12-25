@@ -40,6 +40,11 @@ type TokenClaims struct {
 	// IssuedAtMicros is the issue instant in Unix microseconds; iat is the same instant truncated to
 	// the second. Chain and user revocations compare it with their revocation instant (R2).
 	IssuedAtMicros int64 `json:"iat_us,omitempty"`
+	// ProjectName and ProjectDomainID are the name and domain of the token's project, set at issue and
+	// by every validation from the project row its liveness check reads (readProjectScope); never
+	// signed (SPEC-039 R3). The token body renders them.
+	ProjectName     string `json:"-"`
+	ProjectDomainID string `json:"-"`
 	jwt.RegisteredClaims
 }
 
@@ -309,183 +314,21 @@ func (s *AuthService) AuthenticatePassword(ctx context.Context, req *AuthRequest
 		return nil, "", common.NewUnauthorizedError("invalid credentials")
 	}
 
-	// Handle scoped vs unscoped
-	var projectID string
-	var roles []string
-	var project *database.Project
-
-	// Check if scope is explicitly requested
-	if req.Auth.Scope != nil && !req.Auth.Scope.IsUnscoped && req.Auth.Scope.Project != nil {
-		// Scoped authentication
-		projectName := req.Auth.Scope.Project.Name
-		projectIDParam := req.Auth.Scope.Project.ID
-
-		// A non-UUID project id cannot name a project: fail with the same 401 as a
-		// missing project. A valid alternate spelling (no dashes, upper case,
-		// braces) — the dash-free one is what rgw_compat_tenant_ids advertises —
-		// is looked up in its canonical form, which is how ids are stored.
-		if projectIDParam != "" {
-			id, err := uuid.Parse(projectIDParam)
-			if err != nil {
-				return nil, "", common.NewUnauthorizedError("project not found")
-			}
-			projectIDParam = id.String()
-		}
-
-		// Fetch project (with domain filter)
-		var proj database.Project
-		var query string
-		var params []any
-		if projectIDParam != "" {
-			query = "SELECT id, name, description, enabled, domain_id FROM projects WHERE id = $1 AND domain_id = $2"
-			params = []any{projectIDParam, domainID}
-		} else {
-			query = "SELECT id, name, description, enabled, domain_id FROM projects WHERE name = $1 AND domain_id = $2"
-			params = []any{projectName, domainID}
-		}
-
-		err := s.pool.QueryRow(ctx, query, params...).Scan(
-			&proj.ID, &proj.Name, &proj.Description, &proj.Enabled, &proj.DomainID,
-		)
-		if errors.Is(err, database.ErrNoRows) {
-			return nil, "", common.NewUnauthorizedError("project not found")
-		}
-		if err != nil {
-			return nil, "", fmt.Errorf("database error: %w", err)
-		}
-
-		if err := s.requireLiveProject(ctx, proj.ID); err != nil {
-			return nil, "", err
-		}
-
-		projectID = proj.ID
-		project = &proj
-
-		// Fetch roles
-		rows, err := s.pool.Query(ctx, `
-			SELECT r.name
-			FROM role_assignments ra
-			JOIN roles r ON ra.role_id = r.id
-			WHERE ra.user_id = $1 AND ra.project_id = $2
-		`, user.ID, projectID)
-		if err != nil {
-			return nil, "", fmt.Errorf("failed to fetch roles: %w", err)
-		}
-		defer rows.Close()
-
-		for rows.Next() {
-			var roleName string
-			if err := rows.Scan(&roleName); err != nil {
-				log.Warn().Err(err).Str("operation", "AuthenticatePassword").Msg("failed to scan row")
-				return nil, "", fmt.Errorf("failed to scan role: %w", err)
-			}
-			roles = append(roles, roleName)
-		}
-		if err := rows.Err(); err != nil {
-			log.Error().Err(err).Msg("rows iteration error")
-			return nil, "", fmt.Errorf("failed to iterate roles: %w", err)
-		}
-
-		if len(roles) == 0 {
-			return nil, "", common.NewForbiddenError("user has no roles on this project")
-		}
-	}
-	// Otherwise: unscoped token (no project, no roles)
-
-	// Generate JWT token. NumericDate claims carry whole seconds, so the
-	// issue instant is truncated to keep the issue response's timestamps
-	// byte-identical to the validation response's (rendered from the claims).
-	issued := time.Now()
-	now := issued.Truncate(time.Second) // iat/exp and the rendered timestamps are whole seconds
-	expiresAt := now.Add(s.tokenTTL)
 	// Methods are server-recorded, never caller input: this handler
 	// authenticated a password. Signing the request's identity.methods
 	// would let a password-only request claim ["totp"] (or anything else),
 	// which the validation envelope then republishes. Real Keystone also
 	// renders the method the auth plugin actually used.
 	claims := &TokenClaims{
-		UserID:         user.ID,
-		UserName:       user.Name,
-		Methods:        []string{"password"},
-		ProjectID:      projectID,
-		Roles:          roles,
-		AuditIDs:       []string{newAuditID()},
-		IssuedAtMicros: issued.UnixMicro(),
-		RegisteredClaims: jwt.RegisteredClaims{
-			IssuedAt:  jwt.NewNumericDate(now),
-			ExpiresAt: jwt.NewNumericDate(expiresAt),
-			Subject:   user.ID,
-		},
+		UserID:   user.ID,
+		UserName: user.Name,
+		Methods:  []string{"password"},
+		AuditIDs: []string{newAuditID()},
 	}
-
-	token := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
-	tokenString, err := token.SignedString(s.jwtSecret)
-	if err != nil {
-		return nil, "", fmt.Errorf("failed to sign token: %w", err)
+	if err := s.scopeClaims(ctx, claims, user.DomainID, req.Auth.Scope); err != nil {
+		return nil, "", err
 	}
-
-	// Build response. methods render the server-recorded claims value, so
-	// the issue response stays byte-identical to the validation response
-	// built from the same claims.
-	resp := &AuthResponse{}
-	resp.Token.ExpiresAt = keystoneTimestamp(expiresAt)
-	resp.Token.IssuedAt = keystoneTimestamp(now)
-	resp.Token.AuditIDs = claims.AuditIDs
-	resp.Token.Methods = claims.Methods
-
-	// Query user's domain name
-	var userDomainName string
-	err = s.pool.QueryRow(ctx,
-		"SELECT name FROM domains WHERE id = $1",
-		user.DomainID,
-	).Scan(&userDomainName)
-	if err != nil {
-		userDomainName = "Default" // fallback
-	}
-
-	resp.Token.User = map[string]any{
-		"id":   user.ID,
-		"name": user.Name,
-		"domain": map[string]any{
-			"id":   user.DomainID,
-			"name": userDomainName,
-		},
-	}
-
-	// Add project and catalog if scoped
-	if projectID != "" {
-		// Query project's domain name
-		var projectDomainName string
-		err = s.pool.QueryRow(ctx,
-			"SELECT name FROM domains WHERE id = $1",
-			project.DomainID,
-		).Scan(&projectDomainName)
-		if err != nil {
-			projectDomainName = "Default" // fallback
-		}
-
-		resp.Token.Project = &map[string]any{
-			"id":   s.tokenProjectID(project.ID),
-			"name": project.Name,
-			"domain": map[string]any{
-				"id":   project.DomainID,
-				"name": projectDomainName,
-			},
-		}
-
-		// Add roles
-		for _, roleName := range roles {
-			resp.Token.Roles = append(resp.Token.Roles, map[string]any{
-				"id":   roleName,
-				"name": roleName,
-			})
-		}
-
-		// Add service catalog
-		resp.Token.Catalog = BuildServiceCatalog(s.pool, projectID, requestHost, s.glanceS3Endpoint)
-	}
-
-	return resp, tokenString, nil
+	return s.issueToken(ctx, claims, requestHost)
 }
 
 // AuthenticateToken handles token-based authentication (re-scoping)
@@ -518,95 +361,6 @@ func (s *AuthService) AuthenticateToken(ctx context.Context, req *AuthRequest, r
 		return nil, "", common.NewUnauthorizedError("user is disabled")
 	}
 
-	// Handle scoping (same logic as password auth)
-	var projectID string
-	var roles []string
-	var project *database.Project
-
-	if req.Auth.Scope == nil || (req.Auth.Scope != nil && req.Auth.Scope.IsUnscoped) {
-		// Unscoped token - no project/roles
-		projectID = ""
-	} else if req.Auth.Scope != nil && req.Auth.Scope.Project != nil {
-		// Scoped authentication
-		projectName := req.Auth.Scope.Project.Name
-		projectIDParam := req.Auth.Scope.Project.ID
-
-		// Same guard as the password path: a malformed id is a 401, an alternate
-		// spelling is looked up in its canonical form.
-		if projectIDParam != "" {
-			id, err := uuid.Parse(projectIDParam)
-			if err != nil {
-				return nil, "", common.NewUnauthorizedError("project not found")
-			}
-			projectIDParam = id.String()
-		}
-
-		// Fetch project
-		var proj database.Project
-		var query string
-		var params []any
-		if projectIDParam != "" {
-			query = "SELECT id, name, description, enabled, domain_id FROM projects WHERE id = $1 AND domain_id = $2"
-			params = []any{projectIDParam, user.DomainID}
-		} else {
-			query = "SELECT id, name, description, enabled, domain_id FROM projects WHERE name = $1 AND domain_id = $2"
-			params = []any{projectName, user.DomainID}
-		}
-
-		err := s.pool.QueryRow(ctx, query, params...).Scan(
-			&proj.ID, &proj.Name, &proj.Description, &proj.Enabled, &proj.DomainID,
-		)
-		if errors.Is(err, database.ErrNoRows) {
-			return nil, "", common.NewUnauthorizedError("project not found")
-		}
-		if err != nil {
-			return nil, "", fmt.Errorf("database error: %w", err)
-		}
-
-		if err := s.requireLiveProject(ctx, proj.ID); err != nil {
-			return nil, "", err
-		}
-
-		projectID = proj.ID
-		project = &proj
-
-		// Fetch roles
-		rows, err := s.pool.Query(ctx, `
-			SELECT r.name
-			FROM role_assignments ra
-			JOIN roles r ON ra.role_id = r.id
-			WHERE ra.user_id = $1 AND ra.project_id = $2
-		`, user.ID, projectID)
-		if err != nil {
-			return nil, "", fmt.Errorf("failed to fetch roles: %w", err)
-		}
-		defer rows.Close()
-
-		for rows.Next() {
-			var roleName string
-			if err := rows.Scan(&roleName); err != nil {
-				log.Warn().Err(err).Str("operation", "AuthenticateToken").Msg("failed to scan row")
-				return nil, "", fmt.Errorf("failed to scan role: %w", err)
-			}
-			roles = append(roles, roleName)
-		}
-		if err := rows.Err(); err != nil {
-			log.Error().Err(err).Msg("rows iteration error")
-			return nil, "", fmt.Errorf("failed to iterate roles: %w", err)
-		}
-
-		if len(roles) == 0 {
-			return nil, "", common.NewForbiddenError("user has no roles on this project")
-		}
-	}
-
-	// Generate new JWT token. Truncated to whole seconds like the password
-	// path: the NumericDate claims cannot carry the fraction, and the issue
-	// and validation responses must render byte-identical timestamps.
-	// iat_us keeps the exact instant for revocation (SPEC-037 R2).
-	issued := time.Now()
-	now := issued.Truncate(time.Second)
-	expiresAt := now.Add(s.tokenTTL)
 	// Like Keystone's token auth plugin, a re-scope INHERITS the methods of
 	// the token being re-scoped ("we want to maintain the values" —
 	// keystone/auth/plugins/token.py extends method_names with the original
@@ -618,115 +372,102 @@ func (s *AuthService) AuthenticateToken(ctx context.Context, req *AuthRequest, r
 		methods = []string{"token"}
 	}
 	tokenClaims := &TokenClaims{
-		UserID:         user.ID,
-		UserName:       user.Name,
-		Methods:        methods,
-		ProjectID:      projectID,
-		Roles:          roles,
-		AuditIDs:       auditChain(claims.AuditIDs),
-		IssuedAtMicros: issued.UnixMicro(),
-		RegisteredClaims: jwt.RegisteredClaims{
-			IssuedAt:  jwt.NewNumericDate(now),
-			ExpiresAt: jwt.NewNumericDate(expiresAt),
-			Subject:   user.ID,
-		},
+		UserID:   user.ID,
+		UserName: user.Name,
+		Methods:  methods,
+		AuditIDs: auditChain(claims.AuditIDs),
 	}
+	if err := s.scopeClaims(ctx, tokenClaims, user.DomainID, req.Auth.Scope); err != nil {
+		return nil, "", err
+	}
+	return s.issueToken(ctx, tokenClaims, requestHost)
+}
 
-	token := jwt.NewWithClaims(jwt.SigningMethodHS256, tokenClaims)
-	tokenString, err := token.SignedString(s.jwtSecret)
+// scopeClaims scopes claims to the project scope names, when it names one: by id, or by name in the
+// user's domain. The project must be live and the user hold a role on it (readProjectScope); without
+// a project the token is unscoped and carries no roles.
+func (s *AuthService) scopeClaims(ctx context.Context, claims *TokenClaims, domainID string, scope *ScopeField) error {
+	if scope == nil || scope.IsUnscoped || scope.Project == nil {
+		return nil
+	}
+	projectID, err := s.scopeProjectID(ctx, scope.Project.ID, scope.Project.Name, domainID)
+	if err != nil {
+		return err
+	}
+	live, err := readProjectScope(ctx, s.pool, claims.UserID, projectID)
+	if err != nil {
+		return err
+	}
+	claims.ProjectID = projectID
+	claims.setScope(live)
+	return nil
+}
+
+// scopeProjectID resolves a scope's project in domainID, by id or by name. A non-UUID id cannot name
+// a project: it fails with the same 401 as a missing project. A valid alternate spelling (no dashes,
+// upper case, braces) — the dash-free one is what rgw_compat_tenant_ids advertises — is looked up in
+// its canonical form, which is how ids are stored.
+func (s *AuthService) scopeProjectID(ctx context.Context, id, name, domainID string) (string, error) {
+	query, ref := "SELECT id FROM projects WHERE name = $1 AND domain_id = $2", name
+	if id != "" {
+		parsed, err := uuid.Parse(id)
+		if err != nil {
+			return "", common.NewUnauthorizedError("project not found")
+		}
+		query, ref = "SELECT id FROM projects WHERE id = $1 AND domain_id = $2", parsed.String()
+	}
+	var projectID string
+	err := s.pool.QueryRow(ctx, query, ref, domainID).Scan(&projectID)
+	if errors.Is(err, database.ErrNoRows) {
+		return "", common.NewUnauthorizedError("project not found")
+	}
+	if err != nil {
+		return "", fmt.Errorf("database error: %w", err)
+	}
+	return projectID, nil
+}
+
+// issueToken stamps claims with the issue instant and the expiry, signs them, and renders the token
+// body from them as validation renders it (BuildTokenResponse), so the issue and validation responses
+// are byte-identical. NumericDate claims carry whole seconds, so iat, exp and the rendered timestamps
+// are the instant truncated; iat_us keeps the exact instant for revocation (SPEC-037 R2).
+func (s *AuthService) issueToken(ctx context.Context, claims *TokenClaims, requestHost string) (*AuthResponse, string, error) {
+	issued := time.Now()
+	now := issued.Truncate(time.Second)
+	claims.IssuedAtMicros = issued.UnixMicro()
+	claims.RegisteredClaims = jwt.RegisteredClaims{
+		IssuedAt:  jwt.NewNumericDate(now),
+		ExpiresAt: jwt.NewNumericDate(now.Add(s.tokenTTL)),
+		Subject:   claims.UserID,
+	}
+	signed, err := jwt.NewWithClaims(jwt.SigningMethodHS256, claims).SignedString(s.jwtSecret)
 	if err != nil {
 		return nil, "", fmt.Errorf("failed to sign token: %w", err)
 	}
-
-	// Build response. methods render the inherited claims value, so the
-	// issue response stays byte-identical to the validation response built
-	// from the same claims.
-	resp := &AuthResponse{}
-	resp.Token.ExpiresAt = keystoneTimestamp(expiresAt)
-	resp.Token.IssuedAt = keystoneTimestamp(now)
-	resp.Token.AuditIDs = tokenClaims.AuditIDs
-	resp.Token.Methods = tokenClaims.Methods
-
-	// Query user's domain name
-	var userDomainName string
-	err = s.pool.QueryRow(ctx,
-		"SELECT name FROM domains WHERE id = $1",
-		user.DomainID,
-	).Scan(&userDomainName)
-	if err != nil {
-		userDomainName = "Default" // fallback
-	}
-
-	resp.Token.User = map[string]any{
-		"id":   user.ID,
-		"name": user.Name,
-		"domain": map[string]any{
-			"id":   user.DomainID,
-			"name": userDomainName,
-		},
-	}
-
-	// Add project and catalog if scoped
-	if projectID != "" {
-		// Query project's domain name
-		var projectDomainName string
-		err = s.pool.QueryRow(ctx,
-			"SELECT name FROM domains WHERE id = $1",
-			project.DomainID,
-		).Scan(&projectDomainName)
-		if err != nil {
-			projectDomainName = "Default" // fallback
-		}
-
-		resp.Token.Project = &map[string]any{
-			"id":   s.tokenProjectID(project.ID),
-			"name": project.Name,
-			"domain": map[string]any{
-				"id":   project.DomainID,
-				"name": projectDomainName,
-			},
-		}
-
-		// Add roles
-		for _, roleName := range roles {
-			resp.Token.Roles = append(resp.Token.Roles, map[string]any{
-				"id":   roleName,
-				"name": roleName,
-			})
-		}
-
-		// Add service catalog
-		resp.Token.Catalog = BuildServiceCatalog(s.pool, projectID, requestHost, s.glanceS3Endpoint)
-	}
-
-	return resp, tokenString, nil
+	return s.BuildTokenResponse(ctx, claims, requestHost), signed, nil
 }
 
-// BuildTokenResponse builds the standard Keystone v3 token envelope for an
-// already-issued token (GET /v3/auth/tokens) from validated claims, mirroring
-// the rendering of the two token-issue paths above as closely as practical.
-// Ceph RGW validates every user token through this endpoint and parses the
-// response with rgw::keystone::TokenEnvelope::decode_json
-// (src/rgw/rgw_keystone.cc), whose mandatory fields are user{id,name},
-// expires_at, roles[]{name} and, for scoped tokens, project{id,name} — the
-// old flat {"project_id": ...} shape with roles as bare strings was
-// unparseable by RGW (and by standard clients like gophercloud's tokens.Get).
+// BuildTokenResponse builds the standard Keystone v3 token envelope from a token's claims: the issue
+// paths render the token they issue with it (issueToken), and GET /v3/auth/tokens the token it
+// validated, so both answer the same body. Ceph RGW validates every user token through
+// GET /v3/auth/tokens and parses the response with rgw::keystone::TokenEnvelope::decode_json
+// (src/rgw/rgw_keystone.cc), whose mandatory fields are user{id,name}, expires_at, roles[]{name} and,
+// for scoped tokens, project{id,name}.
 //
-// Rendering notes, mirroring the issue paths:
+// Rendering notes:
 //   - expires_at/issued_at come from the JWT RegisteredClaims, rendered as
 //     UTC RFC3339 via keystoneTimestamp (Ceph RGW's parse_iso8601 rejects
 //     offset tails).
 //   - project.id goes through tokenProjectID (keystone.rgw_compat_tenant_ids)
-//     exactly like the issue responses — this validation response is where
-//     RGW reads the tenant from.
-//   - project name/domain and the user domain are looked up in the DB, and
-//     the user/project rows must be live AND enabled — the issue paths
-//     reject disabled identities with 401, so validation fails closed the
-//     same way (a missing or disabled project/user row omits that key;
-//     domain names fall back to "Default" on a failed lookup).
-//   - roles render as [{"id": name, "name": name}] objects.
+//     — this validation response is where RGW reads the tenant from.
+//   - the project's name and domain are the claims', which issue and validation
+//     read with the scope (readProjectScope, which refuses a dead project); the
+//     user's domain is looked up, and a missing or disabled user row omits the
+//     user key. Domain names fall back to "Default" on a failed lookup.
+//   - roles are the claims' roles, the current assignments the scope read,
+//     rendered as [{"id": name, "name": name}] objects.
 //   - the catalog is built from the CANONICAL project id and the host the
-//     client addressed, like the issue paths.
+//     client addressed.
 //   - methods come from the claims — server-recorded at issue (["password"]
 //     on the password path, inherited from the re-scoped token on the token
 //     path), omitted for tokens issued before the claims carried them.
@@ -744,124 +485,16 @@ func (s *AuthService) BuildTokenResponse(ctx context.Context, claims *TokenClaim
 	resp.Token.Methods = claims.Methods
 	resp.Token.AuditIDs = claims.AuditIDs
 
-	// User: id/name/domain from the live row, exactly like the issue paths.
-	// A deleted user omits the key entirely — mirroring the dead-scope
-	// handling below: RGW's envelope parser requires a user, so the token is
-	// dead for it. (A token whose project is gone or disabled never gets here:
-	// ValidateTokenContext refuses it, for every service's middleware too.)
-	var userDomainID string
-	var userEnabled bool
-	err := s.pool.QueryRow(ctx,
-		"SELECT domain_id, enabled FROM users WHERE id = $1",
-		claims.UserID,
-	).Scan(&userDomainID, &userEnabled)
-	switch {
-	case err == nil && userEnabled:
-		userDomainName := "Default" // fallback, like the issue paths
-		if err := s.pool.QueryRow(ctx,
-			"SELECT name FROM domains WHERE id = $1",
-			userDomainID,
-		).Scan(&userDomainName); err != nil {
-			userDomainName = "Default"
-		}
-		resp.Token.User = map[string]any{
-			"id":   claims.UserID,
-			"name": claims.UserName,
-			"domain": map[string]any{
-				"id":   userDomainID,
-				"name": userDomainName,
-			},
-		}
-	case err == nil:
-		// Disabled after issue: the issue paths reject disabled users with
-		// 401, so the live validation fails closed the same way as a
-		// deleted user — render no user (RGW's envelope parser requires
-		// one, so the token is dead for it).
-		log.Warn().Str("operation", "validate_token").Str("user_id", claims.UserID).Msg("Token user disabled; omitting user from validation response")
-	case errors.Is(err, database.ErrNoRows):
-		log.Warn().Err(err).Str("operation", "validate_token").Str("user_id", claims.UserID).Msg("Token user not found; omitting user from validation response")
-	default:
-		log.Error().Err(err).Str("operation", "validate_token").Str("user_id", claims.UserID).Msg("Failed to query user; omitting user from validation response")
-	}
+	resp.Token.User = s.tokenUser(ctx, claims)
 
-	// Project, roles and catalog only for scoped tokens, like the issue paths.
+	// Project, roles and catalog only for scoped tokens. The project is the one the claims' scope
+	// read holds: issue and validation refuse a dead project (readProjectScope).
 	if claims.ProjectID != "" {
-		var projectName, projectDomainID string
-		var projectEnabled bool
-		err := s.pool.QueryRow(ctx,
-			"SELECT name, domain_id, enabled FROM projects WHERE id = $1",
-			claims.ProjectID,
-		).Scan(&projectName, &projectDomainID, &projectEnabled)
-		switch {
-		case err == nil && projectEnabled:
-			projectDomainName := "Default" // fallback, like the issue paths
-			if err := s.pool.QueryRow(ctx,
-				"SELECT name FROM domains WHERE id = $1",
-				projectDomainID,
-			).Scan(&projectDomainName); err != nil {
-				projectDomainName = "Default"
-			}
-			resp.Token.Project = &map[string]any{
-				"id":   s.tokenProjectID(claims.ProjectID),
-				"name": projectName,
-				"domain": map[string]any{
-					"id":   projectDomainID,
-					"name": projectDomainName,
-				},
-			}
-		case err == nil:
-			// Disabled after issue: the issue paths reject disabled projects
-			// with 401, so the live validation fails closed the same way as
-			// a deleted project — render no project (RGW's parser rejects a
-			// scoped token without one: the correct outcome for a dead
-			// scope).
-			log.Warn().Str("operation", "validate_token").Str("project_id", claims.ProjectID).Msg("Token project disabled; omitting project from validation response")
-		case errors.Is(err, database.ErrNoRows):
-			// The token's project no longer exists: render no project — the
-			// closest safe shape (RGW's parser rejects a scoped token without
-			// a project, which is the correct outcome for a dead scope).
-			log.Warn().Err(err).Str("operation", "validate_token").Str("project_id", claims.ProjectID).Msg("Token project not found; omitting project from validation response")
-		default:
-			log.Error().Err(err).Str("operation", "validate_token").Str("project_id", claims.ProjectID).Msg("Failed to query token project; omitting project from validation response")
-		}
+		resp.Token.Project = s.tokenProject(ctx, claims)
 
-		// Roles, live from the role assignments — the issue paths read them
-		// at issue time; re-reading them here makes a revocation take effect
-		// for the validation endpoint too (uniform liveness with the project
-		// and user rows above). Unreadable or fully revoked roles omit the
-		// key: RGW's envelope parser requires roles, so a revoked scoped
-		// token is dead for it — fail closed.
-		rows, rolesErr := s.pool.Query(ctx, `
-			SELECT DISTINCT r.name FROM roles r
-			JOIN role_assignments ra ON ra.role_id = r.id
-			WHERE ra.user_id = $1 AND ra.project_id = $2`,
-			claims.UserID, claims.ProjectID)
-		if rolesErr != nil {
-			log.Error().Err(rolesErr).Str("operation", "validate_token").Str("user_id", claims.UserID).Str("project_id", claims.ProjectID).Msg("Failed to query token roles; omitting roles from validation response")
-		} else {
-			defer rows.Close()
-			var roles []map[string]any
-			rolesOK := true
-			for rows.Next() {
-				var name string
-				if err := rows.Scan(&name); err != nil {
-					rolesOK = false
-					log.Error().Err(err).Str("operation", "validate_token").Str("user_id", claims.UserID).Str("project_id", claims.ProjectID).Msg("Failed to scan token role; omitting roles from validation response")
-					break
-				}
-				roles = append(roles, map[string]any{
-					"id":   name,
-					"name": name,
-				})
-			}
-			if err := rows.Err(); err != nil {
-				rolesOK = false
-				log.Error().Err(err).Str("operation", "validate_token").Str("user_id", claims.UserID).Str("project_id", claims.ProjectID).Msg("Failed while reading token roles; omitting roles from validation response")
-			}
-			if rolesOK {
-				resp.Token.Roles = roles
-			}
-		}
+		// Roles as the scope read them: the user's current assignments (readProjectScope), the same
+		// roles every service's middleware authorizes with.
+		resp.Token.Roles = roleRefs(claims.Roles)
 
 		// Service catalog from the CANONICAL project id, like the issue paths.
 		resp.Token.Catalog = BuildServiceCatalog(s.pool, claims.ProjectID, requestHost, s.glanceS3Endpoint)
@@ -870,14 +503,59 @@ func (s *AuthService) BuildTokenResponse(ctx context.Context, claims *TokenClaim
 	return resp
 }
 
+// tokenUser renders a token's user from its live row: id, name and domain. A deleted or disabled user
+// renders none — the issue paths refuse a disabled user with 401, and RGW's envelope parser requires a
+// user, so the token is dead for it. (A token whose project is gone or disabled never gets here:
+// ValidateTokenContext refuses it, for every service's middleware too.)
+func (s *AuthService) tokenUser(ctx context.Context, claims *TokenClaims) map[string]any {
+	var domainID string
+	var enabled bool
+	err := s.pool.QueryRow(ctx, "SELECT domain_id, enabled FROM users WHERE id = $1", claims.UserID).Scan(&domainID, &enabled)
+	switch {
+	case err == nil && enabled:
+		return map[string]any{
+			"id":     claims.UserID,
+			"name":   claims.UserName,
+			"domain": map[string]any{"id": domainID, "name": s.domainName(ctx, domainID)},
+		}
+	case err == nil:
+		log.Warn().Str("operation", "validate_token").Str("user_id", claims.UserID).Msg("Token user disabled; omitting user from validation response")
+	case errors.Is(err, database.ErrNoRows):
+		log.Warn().Err(err).Str("operation", "validate_token").Str("user_id", claims.UserID).Msg("Token user not found; omitting user from validation response")
+	default:
+		log.Error().Err(err).Str("operation", "validate_token").Str("user_id", claims.UserID).Msg("Failed to query user; omitting user from validation response")
+	}
+	return nil
+}
+
+// tokenProject renders a scoped token's project: its id as tokens present it (tokenProjectID), its
+// name and its domain.
+func (s *AuthService) tokenProject(ctx context.Context, claims *TokenClaims) *map[string]any {
+	return &map[string]any{
+		"id":     s.tokenProjectID(claims.ProjectID),
+		"name":   claims.ProjectName,
+		"domain": map[string]any{"id": claims.ProjectDomainID, "name": s.domainName(ctx, claims.ProjectDomainID)},
+	}
+}
+
+// domainName is the name of the domain id names, "Default" when it cannot be read.
+func (s *AuthService) domainName(ctx context.Context, id string) string {
+	var name string
+	if err := s.pool.QueryRow(ctx, "SELECT name FROM domains WHERE id = $1", id).Scan(&name); err != nil {
+		return "Default"
+	}
+	return name
+}
+
 // ValidateToken validates and parses a JWT token. It uses a background context
 // for callers that do not have an HTTP request context (such as unit tests).
 func (s *AuthService) ValidateToken(tokenString string) (*TokenClaims, error) {
 	return s.ValidateTokenContext(context.Background(), tokenString)
 }
 
-// ValidateTokenContext validates a JWT and checks its revocation record. The
-// database lookup makes revocation effective across all Lightstack instances.
+// ValidateTokenContext validates a JWT, checks its revocation record and replaces its scope's domain
+// and roles with what the database holds now (applyLiveScope). The database lookups make revocation
+// and a removed role assignment effective across all Lightstack instances.
 func (s *AuthService) ValidateTokenContext(ctx context.Context, tokenString string) (*TokenClaims, error) {
 	claims, refusal := s.parseUserToken(tokenString)
 	if refusal != nil {
@@ -890,10 +568,37 @@ func (s *AuthService) ValidateTokenContext(ctx context.Context, tokenString stri
 	if revoked {
 		return nil, common.NewUnauthorizedError("token has been revoked")
 	}
-	if err := s.requireLiveProject(ctx, claims.ProjectID); err != nil {
+	if err := s.applyLiveScope(ctx, claims); err != nil {
 		return nil, err
 	}
 	return claims, nil
+}
+
+// applyLiveScope replaces what claims signed about their scope with what holds now: a project-scoped
+// token carries its project's name and domain and the user's current roles on it, and is refused when
+// the project is dead or the user holds no role on it any more (readProjectScope); an unscoped token
+// carries no roles. A nil pool (middleware tests of the signature alone) keeps the signed roles.
+func (s *AuthService) applyLiveScope(ctx context.Context, claims *TokenClaims) error {
+	if s.pool == nil {
+		return nil
+	}
+	if claims.ProjectID == "" {
+		claims.Roles = nil
+		return nil
+	}
+	scope, err := readProjectScope(ctx, s.pool, claims.UserID, claims.ProjectID)
+	if err != nil {
+		return err
+	}
+	claims.setScope(scope)
+	return nil
+}
+
+// setScope sets what claims hold of their project's scope from its read.
+func (claims *TokenClaims) setScope(scope projectScope) {
+	claims.ProjectName = scope.Name
+	claims.ProjectDomainID = scope.DomainID
+	claims.Roles = scope.Roles
 }
 
 // parseUserToken checks tokenString's signature and expiry and returns its claims, refusing anything
@@ -942,33 +647,92 @@ func userTokenRefusal(claims *TokenClaims) *common.OpenStackError {
 	return nil
 }
 
-// requireLiveProject refuses a project scope whose project or domain is deleted or disabled: the
-// issue paths refuse to scope a token to it, and validation stops accepting a token already scoped
-// to it, as upstream Keystone does. A project's deletion leaves its resources (SPEC-035 FR-026), so
-// nothing else would stop the token from creating more in a dead scope.
-func (s *AuthService) requireLiveProject(ctx context.Context, projectID string) error {
-	if s.pool == nil || projectID == "" {
-		return nil
-	}
-	var projectEnabled, domainEnabled bool
-	// Legacy projects may have no domain; a domain assigned to a project must exist and be enabled.
-	err := s.pool.QueryRow(ctx, `
-		SELECT COALESCE(p.enabled, true),
-		       (p.domain_id IS NULL OR (d.id IS NOT NULL AND COALESCE(d.enabled, true)))
+// projectScope is a project scope as a token holds it, read live: the project's name and domain, and
+// the user's roles on it.
+type projectScope struct {
+	Name     string
+	DomainID string
+	// Roles are the user's assigned roles on the project and every role they imply
+	// (common.ImpliedRoles, SPEC-039 R1).
+	Roles []string
+}
+
+// readProjectScope reads a project scope in one query: the project must exist and be enabled, and its
+// domain too (a legacy project without one is accepted), as the issue paths require and upstream's
+// validation keeps requiring of a token already scoped to it. A project's deletion leaves its
+// resources (SPEC-035 FR-026), so nothing else would stop a token from creating more in a dead scope.
+// A dead scope is a 401; an unreadable one a 503. The roles are what every token carries, at issue
+// and at every validation, as upstream's token model reads them from the assignments
+// (models/token_model.py roles): a removed assignment stops authorizing at once, and a user holding
+// none is refused (noProjectAccess).
+func readProjectScope(ctx context.Context, pool database.DB, userID, projectID string) (projectScope, error) {
+	rows, err := pool.Query(ctx, `
+		SELECT p.name, COALESCE(p.enabled, true),
+		       (p.domain_id IS NULL OR (d.id IS NOT NULL AND COALESCE(d.enabled, true))),
+		       p.domain_id, r.name
 		FROM projects p
 		LEFT JOIN domains d ON d.id = p.domain_id
-		WHERE p.id = $1`, projectID).Scan(&projectEnabled, &domainEnabled)
-	if errors.Is(err, database.ErrNoRows) || (err == nil && !projectEnabled) {
-		return common.NewUnauthorizedError("the project no longer exists or is disabled")
-	}
+		LEFT JOIN role_assignments ra ON ra.project_id = p.id AND ra.user_id = $2
+		LEFT JOIN roles r ON r.id = ra.role_id
+		WHERE p.id = $1
+		ORDER BY r.name`, projectID, userID)
 	if err != nil {
-		log.Error().Err(err).Str("project_id", projectID).Msg("failed to check the project scope")
-		return common.NewServiceUnavailableError("the project check is temporarily unavailable")
+		return projectScope{}, scopeUnreadable(projectID, err)
 	}
-	if !domainEnabled {
-		return common.NewUnauthorizedError("the project's domain no longer exists or is disabled")
+	defer rows.Close()
+	read, err := scanProjectScope(rows)
+	switch {
+	case err != nil:
+		return projectScope{}, scopeUnreadable(projectID, err)
+	case !read.found || !read.projectEnabled:
+		return projectScope{}, common.NewUnauthorizedError("the project no longer exists or is disabled")
+	case !read.domainEnabled:
+		return projectScope{}, common.NewUnauthorizedError("the project's domain no longer exists or is disabled")
+	case len(read.assigned) == 0:
+		return projectScope{}, noProjectAccess(userID, projectID)
 	}
-	return nil
+	read.scope.Roles = common.ImpliedRoles(read.assigned)
+	return read.scope, nil
+}
+
+// scopeRead is what readProjectScope's query returned: one row per role assigned, or one row without
+// a role.
+type scopeRead struct {
+	scope                                projectScope
+	found, projectEnabled, domainEnabled bool
+	assigned                             []string
+}
+
+func scanProjectScope(rows database.Rows) (scopeRead, error) {
+	var read scopeRead
+	for rows.Next() {
+		var domainID, role *string
+		if err := rows.Scan(&read.scope.Name, &read.projectEnabled, &read.domainEnabled, &domainID, &role); err != nil {
+			return scopeRead{}, err
+		}
+		read.found = true
+		if domainID != nil {
+			read.scope.DomainID = *domainID
+		}
+		if role != nil {
+			read.assigned = append(read.assigned, *role)
+		}
+	}
+	return read, rows.Err()
+}
+
+// noProjectAccess refuses a project scope whose user holds no role on the project, as upstream's
+// _validate_project_scope does at issue and at every validation (models/token_model.py): Unauthorized,
+// whose text keystone masks (exception.SecurityError). The reason is logged.
+func noProjectAccess(userID, projectID string) error {
+	log.Info().Str("user_id", userID).Str("project_id", projectID).Msg("user has no access to the project")
+	return common.NewUnauthorizedError(authFailed)
+}
+
+// scopeUnreadable logs a failed scope read and answers it: the check is unavailable, not failed.
+func scopeUnreadable(projectID string, err error) error {
+	log.Error().Err(err).Str("project_id", projectID).Msg("failed to check the project scope")
+	return common.NewServiceUnavailableError("the project check is temporarily unavailable")
 }
 
 // revocationEvent is one row of token_revocation_events: exactly one of its keys is set (SPEC-037 R3).
@@ -1020,13 +784,22 @@ func (s *AuthService) revoke(ctx context.Context, events ...revocationEvent) *co
 	if s.pool == nil {
 		return common.NewServiceUnavailableError("token revocation is temporarily unavailable")
 	}
-	revokedAt := time.Now()
-	query, args := revocationInsert(events, revokedAt, revokedAt.Add(s.tokenTTL+revocationBuffer))
-	if _, err := s.pool.Exec(ctx, query, args...); err != nil {
+	if err := s.writeRevocations(ctx, s.pool, events...); err != nil {
 		log.Error().Err(err).Msg("failed to persist token revocation")
 		return common.NewServiceUnavailableError("token revocation is temporarily unavailable")
 	}
 	s.pruneRevocations(ctx)
+	return nil
+}
+
+// writeRevocations writes events through q: the pool, or the transaction of the change that ends the
+// tokens they cover.
+func (s *AuthService) writeRevocations(ctx context.Context, q database.Querier, events ...revocationEvent) error {
+	revokedAt := time.Now()
+	query, args := revocationInsert(events, revokedAt, revokedAt.Add(s.tokenTTL+revocationBuffer))
+	if _, err := q.Exec(ctx, query, args...); err != nil {
+		return fmt.Errorf("failed to write token revocation events: %w", err)
+	}
 	return nil
 }
 
@@ -1300,4 +1073,13 @@ func buildHardcodedCatalog(projectID, baseHost, s3Endpoint string) []CatalogEntr
 		})
 	}
 	return entries
+}
+
+// roleRefs renders token roles as the token bodies do: the name as the id (contracts/tokens.md).
+func roleRefs(roles []string) []map[string]any {
+	refs := make([]map[string]any, 0, len(roles))
+	for _, name := range roles {
+		refs = append(refs, map[string]any{"id": name, "name": name})
+	}
+	return refs
 }

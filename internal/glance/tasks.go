@@ -11,7 +11,8 @@ import (
 	"github.com/rs/zerolog/log"
 )
 
-// CreateTask handles POST /v2/tasks
+// CreateTask handles POST /v2/tasks, for an administrator (tasks_api_access, checked by the route
+// before the body is read).
 func (svc *Service) CreateTask(c *gin.Context) {
 	var req struct {
 		Type  string         `json:"type" binding:"required"`
@@ -56,17 +57,15 @@ func (svc *Service) CreateTask(c *gin.Context) {
 	})
 }
 
-// ListTasks handles GET /v2/tasks. Owner-scoped: task
-// input/result carry the caller's image references and endpoint URLs — a
-// member must see only their own tasks; an admin sees all.
+// ListTasks handles GET /v2/tasks: every task, for an administrator (tasks_api_access, checked by
+// the route).
 func (svc *Service) ListTasks(c *gin.Context) {
 	rows, err := svc.pool.Query(c.Request.Context(), `
 		SELECT id, type, status, input, result, owner, created_at, updated_at
 		FROM image_tasks
-		WHERE owner = $1 OR $2
 		ORDER BY created_at DESC
 		LIMIT 100
-	`, c.GetString("user_id"), common.HasRole(c, common.RoleAdmin))
+	`)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"message": "failed to list tasks"})
 		return
@@ -116,8 +115,7 @@ func (svc *Service) ListTasks(c *gin.Context) {
 	})
 }
 
-// GetTask handles GET /v2/tasks/:id. Owner-or-admin:
-// input/result/message are the caller's own task payload, not public data.
+// GetTask handles GET /v2/tasks/:id, for an administrator (tasks_api_access, checked by the route).
 func (svc *Service) GetTask(c *gin.Context) {
 	taskID := c.Param("id")
 
@@ -134,11 +132,6 @@ func (svc *Service) GetTask(c *gin.Context) {
 	if err != nil {
 		// Not found — and no internal error details in the response body
 		// because err.Error() could leak driver internals.
-		c.JSON(http.StatusNotFound, gin.H{"message": "Task not found"})
-		return
-	}
-
-	if owner != c.GetString("user_id") && !common.HasRole(c, common.RoleAdmin) {
 		c.JSON(http.StatusNotFound, gin.H{"message": "Task not found"})
 		return
 	}

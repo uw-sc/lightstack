@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/cobaltcore-dev/lightstack/internal/common"
 	"github.com/gin-gonic/gin"
 )
 
@@ -27,20 +28,19 @@ func TestRegisterRoutesMiddlewareWiring(t *testing.T) {
 	stubAuth := func(c *gin.Context) { // authenticated; admin only via header
 		authCalls++
 		if c.GetHeader("X-Test-Admin") != "" {
-			c.Set("roles", []string{"admin"})
+			c.Set("roles", common.ImpliedRoles([]string{"admin"}))
 		}
 		c.Next()
 	}
 	svc := NewService(testPool, testRelease, nil)
-	svc.RegisterRoutes(&r.RouterGroup, stubAuth)
+	svc.RegisterRoutes(&r.RouterGroup, stubAuth, passBody)
 
-	// Non-gated route (on val): malformed id → middleware 404, handler never runs.
-	// (Credentials keep their :id on val: the id-only lookup 404s for foreign owners
-	// anyway, so the middleware 404 does not preempt an authz decision there.)
+	// Lookup-first route (on val): malformed id → middleware 404, handler never runs,
+	// as upstream looks the role up before identity:get_role.
 	w := httptest.NewRecorder()
-	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/v3/credentials/not-a-uuid", nil))
-	if w.Code != http.StatusNotFound || !strings.Contains(w.Body.String(), "Could not find credential: not-a-uuid.") {
-		t.Fatalf("GET /credentials/not-a-uuid: code=%d body=%s; want 404 verbatim", w.Code, w.Body.String())
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/v3/roles/not-a-uuid", nil))
+	if w.Code != http.StatusNotFound || !strings.Contains(w.Body.String(), "Could not find role: not-a-uuid.") {
+		t.Fatalf("GET /roles/not-a-uuid: code=%d body=%s; want 404 verbatim", w.Code, w.Body.String())
 	}
 
 	// Authz-gated route (on mgmt, NOT behind the uuid middleware): a non-admin
@@ -81,12 +81,26 @@ func TestRegisterRoutesMiddlewareWiring(t *testing.T) {
 		t.Fatal("GET /v3/domains/:id bypassed the auth middleware — it must be on mgmt, not the public v3 group")
 	}
 
-	// The domain write/config routes moved to `mgmt` with the admin gate, so
-	// their malformed-id 404 is likewise produced in-handler, after the authz
-	// decision — same shape, different producer.
+	// Upstream looks the domain up before identity:update_domain and
+	// identity:delete_domain (SPEC-039), so those two sit on `val`: everyone gets
+	// the middleware's 404 for a malformed id.
+	for _, method := range []string{http.MethodPatch, http.MethodDelete} {
+		for _, admin := range []bool{false, true} {
+			w = httptest.NewRecorder()
+			req := httptest.NewRequest(method, "/v3/domains/not-a-uuid", nil)
+			if admin {
+				req.Header.Set("X-Test-Admin", "1")
+			}
+			r.ServeHTTP(w, req)
+			if w.Code != http.StatusNotFound || !strings.Contains(w.Body.String(), "Could not find domain: not-a-uuid.") {
+				t.Fatalf("%s /v3/domains/not-a-uuid (admin %v): code=%d body=%s; want the lookup's 404", method, admin, w.Code, w.Body.String())
+			}
+		}
+	}
+
+	// The config route checks its rule first, on `mgmt`, so its malformed-id 404 is
+	// produced in-handler, after the rule.
 	for _, tc := range []struct{ method, path string }{
-		{http.MethodPatch, "/v3/domains/not-a-uuid"},
-		{http.MethodDelete, "/v3/domains/not-a-uuid"},
 		{http.MethodGet, "/v3/domains/not-a-uuid/config"},
 	} {
 		w = httptest.NewRecorder()
@@ -111,7 +125,7 @@ func TestUserTokensRoutePerRelease(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	for name, rel := range bothReleases(t) {
 		r := gin.New()
-		NewService(nil, rel, nil).RegisterRoutes(&r.RouterGroup, func(c *gin.Context) { c.Next() })
+		NewService(nil, rel, nil).RegisterRoutes(&r.RouterGroup, func(c *gin.Context) { c.Next() }, passBody)
 		registered := false
 		for _, route := range r.Routes() {
 			if route.Method == http.MethodDelete && route.Path == "/v3/users/:id/tokens" {
@@ -127,3 +141,7 @@ func TestUserTokensRoutePerRelease(t *testing.T) {
 		t.Error("actual must have the user-token endpoint and previous must not (SPEC-037 R5)")
 	}
 }
+
+// passBody stands in for the engine's bounded body read (middleware.RequestBodyLimitMiddleware,
+// which this package cannot import) on the routers the tests build.
+func passBody(*gin.Context) {}

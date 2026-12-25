@@ -51,10 +51,14 @@ type Service struct {
 	shutdownTimeout time.Duration
 	// node is the node this service runs guests on, to which a guest's ports are bound (SPEC-033
 	// FR-041). An instance records no node: a guest runs where its boot ran.
-	node   string
-	wg     sync.WaitGroup
-	ctx    context.Context
-	cancel context.CancelFunc
+	node string
+	// enforcer evaluates upstream's rules; routes is the route record RegisterRoutes builds, every
+	// route with its rule (policy.go, SPEC-039 R4).
+	enforcer common.Enforcer
+	routes   *common.Router
+	wg       sync.WaitGroup
+	ctx      context.Context
+	cancel   context.CancelFunc
 }
 
 // NeutronService defines the interface for Neutron operations Nova needs.
@@ -67,15 +71,16 @@ type NeutronService interface {
 	// server was told to use is the tenant's, not the boot's.
 	ReleaseInstancePorts(ctx context.Context, instanceID string) error
 	// NetworkUsableBy reports whether a project may attach a guest to a network,
-	// returning a non-nil error naming the reason if not. admin is whether the caller
-	// holds the administrator role, which decides an unshared external network; both
-	// methods take it, so the pre-flight and the allocation judge the same caller.
+	// returning a non-nil error naming the reason if not. mayAttachExternal is whether
+	// network:attach_external_network allows the caller, which decides an unshared
+	// external network; the allocation takes it too (InstancePort.MayAttachExternal),
+	// so the pre-flight and the allocation judge the same caller.
 	//
 	// Compute asks rather than deciding: the attach rule belongs to the network
 	// service, and duplicating the predicate here is how the two drift. Used to refuse a
 	// bad network BEFORE anything is created (FR-017), which is the half of a network
 	// failure that IS knowable up front.
-	NetworkUsableBy(ctx context.Context, networkID, projectID string, admin bool) error
+	NetworkUsableBy(ctx context.Context, networkID, projectID string, mayAttachExternal bool) error
 	// RefreshPortFilters converges the firewall of ports whose groups changed, on the nodes they are
 	// bound to, and of every port whose rules expand one of groups, whose members changed with them.
 	// In stub mode nothing is programmed. An error means the change has not reached the dataplane, so
@@ -121,6 +126,7 @@ func NewService(pool database.DB, release apiversion.Release, libvirtURI, libvir
 		neutronSvc:  nil, // Set via SetNeutronService after initialization
 		// Consoles are on unless the deployment says no proxy runs (SetConsoleEnabled).
 		consoleEnabled: true,
+		enforcer:       newEnforcer(),
 		ctx:            ctx,
 		cancel:         cancel,
 	}
@@ -377,136 +383,159 @@ func startRefusal(err error, generic string) *common.OpenStackError {
 	return common.NewInternalServerError(generic)
 }
 
-// RegisterRoutes registers Nova routes
+// RegisterRoutes registers Compute's routes, each with the upstream rule its contract names and when
+// it is checked (contracts/compute-policy.md, SPEC-039 R4): before the handler, by the handler after
+// its lookup, or never.
 func (svc *Service) RegisterRoutes(r *gin.RouterGroup) {
+	p := common.Routes(r, svc.enforcer)
+	svc.routes = p
+	const (
+		before      = common.Before
+		afterLookup = common.AfterLookup
+		unenforced  = common.Unenforced
+	)
+	none := common.Rule{}
+
 	// Version discovery
-	r.GET("/", svc.ListVersions)
-	r.GET("/v2.1", svc.GetVersion)
+	p.GET("/", none, unenforced, svc.ListVersions)
+	p.GET("/v2.1", none, unenforced, svc.GetVersion)
 
 	// Microversion negotiation applies to the whole v2.1 surface (FR-038, FR-041): the
 	// applied version is reported on every response, and an out-of-range one is refused
 	// before any handler runs. Attached to the group rather than to the version documents,
 	// which are what previously carried the header — and always as the maximum.
-	v21 := r.Group("/v2.1", svc.microversionMiddleware())
+	v21 := p.Group("/v2.1", svc.microversionMiddleware())
 	{
+		// A body route's body, and a server listing's query, is checked against upstream's schema
+		// ahead of the route's rule and any lookup, as upstream's @validation.schema and
+		// @validation.query_schema run before the handler (body_schema.go).
+		body := func(schema bodySchema) *common.Router { return v21.Group("", checkBody(schema)) }
+		listQuery := v21.Group("", serverListQueryCheck)
+
 		// Servers (instances)
-		v21.GET("/servers", svc.ListServers)
-		v21.GET("/servers/detail", svc.ListServersDetail)
-		v21.POST("/servers", svc.CreateServer)
-		v21.GET("/servers/:id", svc.GetServer)
-		v21.PATCH("/servers/:id", svc.UpdateServer)
-		v21.PUT("/servers/:id", svc.UpdateServer) // OpenStack also supports PUT for updates
-		v21.DELETE("/servers/:id", svc.DeleteServer)
-		v21.POST("/servers/:id/action", svc.ServerAction)
-		v21.GET("/servers/:id/diagnostics", svc.GetServerDiagnostics)
-		v21.GET("/servers/:id/os-instance-actions", svc.ListInstanceActions)
-		v21.GET("/servers/:id/os-instance-actions/:request_id", svc.GetInstanceAction)
+		listQuery.GET("/servers", ruleServersIndex, before, svc.ListServers)
+		listQuery.GET("/servers/detail", ruleServersDetail, before, svc.ListServersDetail)
+		body(serverCreateSchema).POST("/servers", ruleServersCreate, before, svc.CreateServer)
+		v21.GET("/servers/:id", ruleServersShow, afterLookup, svc.GetServer)
+		// Upstream routes no PATCH on a server; Lightstack's alias of PUT takes PUT's rule.
+		body(serverUpdateSchema).PATCH("/servers/:id", ruleServersUpdate, afterLookup, svc.UpdateServer)
+		body(serverUpdateSchema).PUT("/servers/:id", ruleServersUpdate, afterLookup, svc.UpdateServer)
+		v21.DELETE("/servers/:id", ruleServersDelete, afterLookup, svc.DeleteServer)
+		v21.POSTActions("/servers/:id/action", serverActionRules, svc.ServerAction)
+		v21.GET("/servers/:id/diagnostics", ruleServerDiagnostics, afterLookup, svc.GetServerDiagnostics)
+		v21.GET("/servers/:id/os-instance-actions", ruleInstanceActions, afterLookup, svc.ListInstanceActions)
+		v21.GET("/servers/:id/os-instance-actions/:request_id", ruleInstanceAction, afterLookup, svc.GetInstanceAction)
 
 		// Server metadata
-		v21.GET("/servers/:id/metadata", svc.GetServerMetadata)
-		v21.POST("/servers/:id/metadata", svc.UpdateServerMetadata)
-		v21.PUT("/servers/:id/metadata", svc.ResetServerMetadata)
+		v21.GET("/servers/:id/metadata", ruleMetadataIndex, afterLookup, svc.GetServerMetadata)
+		body(serverMetadataSchema).POST("/servers/:id/metadata", ruleMetadataCreate, afterLookup, svc.UpdateServerMetadata)
+		body(serverMetadataSchema).PUT("/servers/:id/metadata", ruleMetadataUpdateAll, afterLookup, svc.ResetServerMetadata)
 
-		// Server tags
-		v21.GET("/servers/:id/tags", svc.ListServerTags)
-		v21.PUT("/servers/:id/tags", svc.ReplaceServerTags)
-		v21.DELETE("/servers/:id/tags", svc.DeleteAllServerTags)
-		v21.PUT("/servers/:id/tags/:tag", svc.AddServerTag)
-		v21.DELETE("/servers/:id/tags/:tag", svc.DeleteServerTag)
+		// Server tags: looked up unscoped, as upstream's (resolveServerUnscoped)
+		v21.GET("/servers/:id/tags", ruleTagsIndex, afterLookup, svc.ListServerTags)
+		body(serverTagsSchema).PUT("/servers/:id/tags", ruleTagsUpdateAll, afterLookup, svc.ReplaceServerTags)
+		v21.DELETE("/servers/:id/tags", ruleTagsDeleteAll, afterLookup, svc.DeleteAllServerTags)
+		v21.PUT("/servers/:id/tags/:tag", ruleTagsUpdate, afterLookup, svc.AddServerTag)
+		v21.DELETE("/servers/:id/tags/:tag", ruleTagsDelete, afterLookup, svc.DeleteServerTag)
 
-		// Flavors
-		v21.GET("/flavors", svc.ListFlavors)
-		v21.GET("/flavors/detail", svc.ListFlavorsDetail)
-		v21.POST("/flavors", svc.CreateFlavor)
-		v21.GET("/flavors/:id", svc.GetFlavor)
-		v21.DELETE("/flavors/:id", svc.DeleteFlavor)
+		// Flavors: reads check no rule upstream
+		v21.GET("/flavors", none, unenforced, svc.ListFlavors)
+		v21.GET("/flavors/detail", none, unenforced, svc.ListFlavorsDetail)
+		body(flavorCreateSchema).POST("/flavors", ruleFlavorCreate, before, svc.CreateFlavor)
+		v21.GET("/flavors/:id", none, unenforced, svc.GetFlavor)
+		v21.DELETE("/flavors/:id", ruleFlavorDelete, before, svc.DeleteFlavor)
 
 		// Flavor extra specs
-		v21.GET("/flavors/:id/os-extra_specs", svc.GetFlavorExtraSpecs)
-		v21.POST("/flavors/:id/os-extra_specs", svc.CreateFlavorExtraSpecs)
-		v21.GET("/flavors/:id/os-extra_specs/:key", svc.GetFlavorExtraSpecKey)
-		v21.PUT("/flavors/:id/os-extra_specs/:key", svc.UpdateFlavorExtraSpecKey)
-		v21.DELETE("/flavors/:id/os-extra_specs/:key", svc.DeleteFlavorExtraSpecKey)
+		v21.GET("/flavors/:id/os-extra_specs", ruleFlavorExtraSpecsIndex, before, svc.GetFlavorExtraSpecs)
+		body(extraSpecsCreateSchema).POST("/flavors/:id/os-extra_specs", ruleFlavorExtraSpecsCreate, before, svc.CreateFlavorExtraSpecs)
+		v21.GET("/flavors/:id/os-extra_specs/:key", ruleFlavorExtraSpecsShow, before, svc.GetFlavorExtraSpecKey)
+		body(extraSpecUpdateSchema).PUT("/flavors/:id/os-extra_specs/:key", ruleFlavorExtraSpecsUpdate, before, svc.UpdateFlavorExtraSpecKey)
+		v21.DELETE("/flavors/:id/os-extra_specs/:key", ruleFlavorExtraSpecsDelete, before, svc.DeleteFlavorExtraSpecKey)
 
-		// Flavor actions and access
-		v21.POST("/flavors/:id/action", svc.FlavorAction)
-		v21.GET("/flavors/:id/os-flavor-access", svc.GetFlavorAccess)
+		// Flavor actions and access: an action's rule is checked once its key is known (FlavorAction)
+		v21.POSTActions("/flavors/:id/action", flavorActions, svc.FlavorAction)
+		v21.GET("/flavors/:id/os-flavor-access", ruleFlavorAccess, before, svc.GetFlavorAccess)
 
-		// Images (proxy to Glance)
-		v21.GET("/images", svc.ListImages)
-		v21.GET("/images/detail", svc.ListImagesDetail)
+		// Images (proxy to Glance): no rule upstream
+		v21.GET("/images", none, unenforced, svc.ListImages)
+		v21.GET("/images/detail", none, unenforced, svc.ListImagesDetail)
 
-		// Keypairs
-		v21.GET("/os-keypairs", svc.ListKeypairs)
-		v21.POST("/os-keypairs", svc.CreateKeypair)
-		v21.GET("/os-keypairs/:id", svc.GetKeypair)
-		v21.DELETE("/os-keypairs/:id", svc.DeleteKeypair)
+		// Keypairs: the caller's own
+		keypairs := v21.On(callerUserTarget)
+		keypairs.GET("/os-keypairs", ruleKeypairsIndex, before, svc.ListKeypairs)
+		keypairs.Group("", checkBody(keypairCreateSchema)).POST("/os-keypairs", ruleKeypairsCreate, before, svc.CreateKeypair)
+		keypairs.GET("/os-keypairs/:id", ruleKeypairsShow, before, svc.GetKeypair)
+		keypairs.DELETE("/os-keypairs/:id", ruleKeypairsDelete, before, svc.DeleteKeypair)
 
 		// Hypervisors (for Horizon compatibility)
-		v21.GET("/os-hypervisors", svc.ListHypervisors)
-		v21.GET("/os-hypervisors/detail", svc.ListHypervisorsDetail)
-		v21.GET("/os-hypervisors/statistics", svc.GetHypervisorStatistics)
+		v21.GET("/os-hypervisors", ruleHypervisorsList, before, svc.ListHypervisors)
+		v21.GET("/os-hypervisors/detail", ruleHypervisorsListDetail, before, svc.ListHypervisorsDetail)
+		v21.GET("/os-hypervisors/statistics", ruleHypervisorsStatistics, before, svc.GetHypervisorStatistics)
 
 		// Availability zones
-		v21.GET("/os-availability-zone", svc.ListAvailabilityZones)
-		v21.GET("/os-availability-zone/detail", svc.ListAvailabilityZonesDetail)
+		v21.GET("/os-availability-zone", ruleAvailabilityZoneList, before, svc.ListAvailabilityZones)
+		v21.GET("/os-availability-zone/detail", ruleAvailabilityZoneDtl, before, svc.ListAvailabilityZonesDetail)
 
 		// Limits (quotas and usage)
-		v21.GET("/limits", svc.GetLimits)
+		v21.GET("/limits", ruleLimits, before, svc.GetLimits)
 
 		// Services (compute service status)
-		v21.GET("/os-services", svc.ListServices)
+		v21.GET("/os-services", ruleServicesList, before, svc.ListServices)
 
-		// Tenant usage (usage statistics)
-		v21.GET("/os-simple-tenant-usage", svc.ListTenantUsage)
-		v21.GET("/os-simple-tenant-usage/:id", svc.GetTenantUsage)
+		// Tenant usage: the query is checked ahead of the policy, as upstream's schema validation
+		// runs before its policy check.
+		v21.Group("", usageQueryCheck(true)).
+			GET("/os-simple-tenant-usage", ruleTenantUsageList, before, svc.ListTenantUsage)
+		v21.Group("", usageQueryCheck(false)).On(common.PathProjectTarget).
+			GET("/os-simple-tenant-usage/:id", ruleTenantUsageShow, before, svc.GetTenantUsage)
 
 		// Server groups
-		v21.GET("/os-server-groups", svc.ListServerGroups)
-		v21.POST("/os-server-groups", svc.CreateServerGroup)
-		v21.GET("/os-server-groups/:id", svc.GetServerGroup)
-		v21.DELETE("/os-server-groups/:id", svc.DeleteServerGroup)
+		v21.GET("/os-server-groups", ruleServerGroupsIndex, before, svc.ListServerGroups)
+		body(serverGroupCreateSchema).POST("/os-server-groups", ruleServerGroupsCreate, before, svc.CreateServerGroup)
+		v21.GET("/os-server-groups/:id", ruleServerGroupsShow, afterLookup, svc.GetServerGroup)
+		v21.DELETE("/os-server-groups/:id", ruleServerGroupsDelete, afterLookup, svc.DeleteServerGroup)
 
 		// Server migrations
-		v21.GET("/os-migrations", svc.ListMigrations)
-		v21.GET("/servers/:id/migrations", svc.ListServerMigrations)
-		v21.GET("/servers/:id/migrations/:migration_id", svc.GetServerMigration)
-		v21.DELETE("/servers/:id/migrations/:migration_id", svc.DeleteServerMigration)
-		v21.POST("/servers/:id/migrations/:migration_id/action", svc.ServerMigrationAction)
+		v21.GET("/os-migrations", ruleMigrationsIndex, before, svc.ListMigrations)
+		v21.GET("/servers/:id/migrations", ruleServerMigrationsIndex, afterLookup, svc.ListServerMigrations)
+		v21.GET("/servers/:id/migrations/:migration_id", ruleServerMigrationsShow, afterLookup, svc.GetServerMigration)
+		v21.DELETE("/servers/:id/migrations/:migration_id", ruleServerMigrationsDelete, afterLookup, svc.DeleteServerMigration)
+		v21.POSTActions("/servers/:id/migrations/:migration_id/action", migrationActions, svc.ServerMigrationAction)
 
 		// Volume attachments
-		v21.GET("/servers/:id/os-volume_attachments", svc.ListVolumeAttachments)
-		v21.GET("/servers/:id/os-volume_attachments/:volume_id", svc.GetVolumeAttachment)
-		v21.POST("/servers/:id/os-volume_attachments", svc.AttachVolume)
-		v21.DELETE("/servers/:id/os-volume_attachments/:volume_id", svc.DetachVolume)
+		v21.GET("/servers/:id/os-volume_attachments", ruleVolumeAttachmentsIndex, afterLookup, svc.ListVolumeAttachments)
+		v21.GET("/servers/:id/os-volume_attachments/:volume_id", ruleVolumeAttachmentsShow, afterLookup, svc.GetVolumeAttachment)
+		body(volumeAttachmentCreateSchema).POST("/servers/:id/os-volume_attachments", ruleVolumeAttachmentsCreate, afterLookup, svc.AttachVolume)
+		v21.DELETE("/servers/:id/os-volume_attachments/:volume_id", ruleVolumeAttachmentsDelete, afterLookup, svc.DetachVolume)
 
 		// Interface attachments (network hot-plug)
-		v21.GET("/servers/:id/os-interface", svc.ListInterfaceAttachments)
-		v21.POST("/servers/:id/os-interface", svc.AttachInterface)
-		v21.DELETE("/servers/:id/os-interface/:port_id", svc.DetachInterface)
+		v21.GET("/servers/:id/os-interface", ruleInterfacesList, afterLookup, svc.ListInterfaceAttachments)
+		body(interfaceAttachmentCreateSchema).POST("/servers/:id/os-interface", ruleInterfacesCreate, afterLookup, svc.AttachInterface)
+		v21.DELETE("/servers/:id/os-interface/:port_id", ruleInterfacesDelete, afterLookup, svc.DetachInterface)
 
-		// Quotas
-		v21.GET("/os-quota-sets/:id", svc.GetQuotaSet)
-		v21.PUT("/os-quota-sets/:id", svc.UpdateQuotaSet)
-		v21.DELETE("/os-quota-sets/:id", svc.DeleteQuotaSet)
-		v21.GET("/os-quota-sets/:id/defaults", svc.GetQuotaSetDefaults)
-		v21.GET("/os-quota-sets/:id/detail", svc.GetQuotaSetDetail)
+		// Quotas: the rules bind to the project the path names
+		quotas := v21.On(common.PathProjectTarget)
+		quotas.GET("/os-quota-sets/:id", ruleQuotaShow, before, svc.GetQuotaSet)
+		quotas.Group("", checkBody(quotaUpdateSchema)).PUT("/os-quota-sets/:id", ruleQuotaUpdate, before, svc.UpdateQuotaSet)
+		quotas.DELETE("/os-quota-sets/:id", ruleQuotaDelete, before, svc.DeleteQuotaSet)
+		quotas.GET("/os-quota-sets/:id/defaults", ruleQuotaDefaults, before, svc.GetQuotaSetDefaults)
+		quotas.GET("/os-quota-sets/:id/detail", ruleQuotaDetail, before, svc.GetQuotaSetDetail)
 
 		// Console access
-		v21.POST("/servers/:id/remote-consoles", svc.GetRemoteConsole)
+		body(remoteConsoleCreateSchema).POST("/servers/:id/remote-consoles", ruleRemoteConsoles, afterLookup, svc.GetRemoteConsole)
 		// Console-auth-token compatibility view (microversion 2.31+, SPEC-021
 		// FR-015). Nothing in Lightstack's console path depends on it — the proxy
 		// resolves tokens from its projection directory — but `openstack` and
 		// third-party tooling expect the endpoint to exist.
-		v21.GET("/os-console-auth-tokens/:token", svc.ShowConsoleAuthToken)
+		v21.GET("/os-console-auth-tokens/:token", ruleConsoleAuthTokens, before, svc.ShowConsoleAuthToken)
 
 		// Host aggregates
-		v21.GET("/os-aggregates", svc.ListAggregates)
-		v21.POST("/os-aggregates", svc.CreateAggregate)
-		v21.GET("/os-aggregates/:id", svc.GetAggregate)
-		v21.PUT("/os-aggregates/:id", svc.UpdateAggregate)
-		v21.DELETE("/os-aggregates/:id", svc.DeleteAggregate)
-		v21.POST("/os-aggregates/:id/action", svc.AggregateAction)
+		v21.GET("/os-aggregates", ruleAggregatesIndex, before, svc.ListAggregates)
+		body(aggregateCreateSchema).POST("/os-aggregates", ruleAggregatesCreate, before, svc.CreateAggregate)
+		v21.GET("/os-aggregates/:id", ruleAggregatesShow, before, svc.GetAggregate)
+		body(aggregateUpdateSchema).PUT("/os-aggregates/:id", ruleAggregatesUpdate, before, svc.UpdateAggregate)
+		v21.DELETE("/os-aggregates/:id", ruleAggregatesDelete, before, svc.DeleteAggregate)
+		v21.POSTActions("/os-aggregates/:id/action", aggregateActions, svc.AggregateAction)
 	}
 }
 
@@ -584,6 +613,24 @@ type BlockDeviceMapping struct {
 	// bdmVolumeSize reads it.
 	VolumeSize          any  `json:"volume_size"`
 	DeleteOnTermination bool `json:"delete_on_termination"`
+}
+
+// refuseZeroDisk refuses an image-backed root disk on a flavor of disk 0 to anyone but an
+// administrator, and reports whether it did: the disk's size would be the image's, bounded by
+// nothing the scheduler accounts for. A volume-backed root is anyone's. Upstream checks it on create,
+// on rebuild, and on a resize of a server already on a disk-0 flavor
+// (compute/api.py:885-894 _validate_flavor_image_nostatus,
+// os_compute_api:servers:create:zero_disk_flavor, fatal=False), 403 with
+// BootFromVolumeRequiredForZeroDiskFlavor's text; a resize from a flavor with disk onto one without
+// is refused before, for everyone (resizeInstance).
+func (svc *Service) refuseZeroDisk(c *gin.Context, flavorDiskGB int, volumeBacked bool) bool {
+	if flavorDiskGB != 0 || volumeBacked || svc.enforcer.Allowed(c, ruleServersCreateZeroDisk, common.CallerTarget(c)) {
+		return false
+	}
+	log.Warn().Str("operation", c.Request.Method+" "+c.FullPath()).
+		Msg("refused: image-backed root disk on a zero-disk flavor")
+	common.SendError(c, common.NewForbiddenError("Only volume-backed servers are allowed for flavors with zero disk."))
+	return true
 }
 
 // isRootBootIndex reports whether a block_device_mapping_v2 boot_index marks the root
@@ -957,6 +1004,11 @@ func (svc *Service) CreateServer(c *gin.Context) {
 		}
 	}
 
+	if rootVol, _ := bootVolumeID(&req); svc.refuseZeroDisk(c, flavor.DiskGB, rootVol != "" || wantsNewBootVolume) {
+		middleware.LogOperationEnd(c, "create", "server", req.Server.Name, time.Since(start), nil)
+		return
+	}
+
 	// The resources a server consumes, checked here (non-binding, before any boot volume)
 	// and again in the insert transaction below (binding). One slice drives both.
 	quotaWants := []quotaRequest{{"instances", 1}, {"cores", flavor.VCPUs}, {"ram", flavor.RAMMB}}
@@ -971,6 +1023,11 @@ func (svc *Service) CreateServer(c *gin.Context) {
 		return
 	}
 
+	// Whether the caller may plug the guest into an unshared external network: Compute's policy
+	// (network:attach_external_network, fatal=False, network/neutron.py:588-598), the network
+	// service's rule otherwise.
+	mayAttachExternal := svc.enforcer.Allowed(c, ruleAttachExternalNetwork, common.CallerTarget(c))
+
 	// Refuse a network the caller cannot use BEFORE the instance row exists (FR-017,
 	// FR-016a). This is the half of a network failure that is knowable up front — a
 	// wrong or unreachable network id — and answering it synchronously is what stops
@@ -984,7 +1041,7 @@ func (svc *Service) CreateServer(c *gin.Context) {
 			if network.UUID == "" {
 				continue
 			}
-			if err := svc.neutronSvc.NetworkUsableBy(c.Request.Context(), network.UUID, projectID, isAdmin); err != nil {
+			if err := svc.neutronSvc.NetworkUsableBy(c.Request.Context(), network.UUID, projectID, mayAttachExternal); err != nil {
 				middleware.LogOperationEnd(c, "create", "server", req.Server.Name, time.Since(start), err)
 				// Upstream answers an unshared external network with its own 403
 				// (ExternalNetworkAttachForbidden); every other refusal is a 400. Only an
@@ -1318,7 +1375,7 @@ func (svc *Service) CreateServer(c *gin.Context) {
 						groups = nil
 					}
 					portInfoRaw, err := svc.neutronSvc.AllocatePortForInstance(ctx, neutron.InstancePort{NetworkID: network.UUID,
-						ProjectID: projectID, InstanceID: instanceID, SecurityGroupIDs: groups, CopyGroupsFrom: firstPortID, Admin: isAdmin})
+						ProjectID: projectID, InstanceID: instanceID, SecurityGroupIDs: groups, CopyGroupsFrom: firstPortID, MayAttachExternal: mayAttachExternal})
 					if err != nil {
 						// FAIL the boot. This used to log and `continue`, so the
 						// server reached ACTIVE with an empty address map and no
@@ -1595,12 +1652,11 @@ func (svc *Service) CreateServer(c *gin.Context) {
 
 // ListServers lists all servers (brief)
 func (svc *Service) ListServers(c *gin.Context) {
-	filter := newServerFilter(c, "")
 	// Filters are applied to BOTH listings from the same accumulator, so a client cannot
 	// get different rows for one query depending on which representation it asked for
-	// (FR-002). A refused filter is answered here rather than silently dropped (FR-004).
-	if ferr := filter.applyQueryFilters(c, svc.pool, ""); ferr != nil {
-		common.SendError(c, ferr)
+	// (FR-002). A refused filter is answered there rather than silently dropped (FR-004).
+	filter, ok := svc.serverListFilter(c, "", ruleServersIndexAllTenants, svc.allowAllFilters(c))
+	if !ok {
 		return
 	}
 
@@ -1705,12 +1761,12 @@ func (svc *Service) ListServers(c *gin.Context) {
 
 // ListServersDetail lists all servers (detailed)
 func (svc *Service) ListServersDetail(c *gin.Context) {
-	filter := newServerFilter(c, "i.")
 	// Same accumulator, same refusals as the brief listing (FR-002, FR-004). The alias
 	// differs because this query joins flavors, which is exactly why serverFilter takes the
 	// alias rather than having the caller patch the rendered SQL afterwards.
-	if ferr := filter.applyQueryFilters(c, svc.pool, "i."); ferr != nil {
-		common.SendError(c, ferr)
+	allFilters := svc.allowAllFilters(c)
+	filter, ok := svc.serverListFilter(c, "i.", ruleServersDetailAllTenants, allFilters)
+	if !ok {
 		return
 	}
 
@@ -1743,7 +1799,7 @@ func (svc *Service) ListServersDetail(c *gin.Context) {
 		// listing, so the two agree in every case a client produces — but leaving them
 		// asymmetric means the pathological case behaves differently depending on which
 		// representation was asked for, which is what FR-002 forbids.
-		if ferr := lookup.applyQueryFilters(c, svc.pool, ""); ferr != nil {
+		if ferr := lookup.applyQueryFilters(c, svc.pool, "", allFilters); ferr != nil {
 			common.SendError(c, ferr)
 			return
 		}
@@ -2104,7 +2160,7 @@ func (svc *Service) GetServer(c *gin.Context) {
 	// Owner-or-administrator: an administrator may show any project's server
 	// (SPEC-023 FR-004). The lookup below is then keyed on the resolved id and
 	// its owning project rather than on the caller's own.
-	instanceID, projectID, ok := resolveServerOr404(c, svc.pool, c.Param("id"))
+	instanceID, projectID, ok := svc.resolveServer(c, c.Param("id"))
 	if !ok {
 		return
 	}
@@ -2232,15 +2288,15 @@ func (svc *Service) DeleteServer(c *gin.Context) {
 	// (SPEC-023 FR-004). Note a *name* still never spans projects — targetInstance
 	// keeps name matching inside the caller's own project, so an administrator's
 	// `server delete web-1` cannot reach a different tenant's `web-1` (FR-005c).
-	instanceID, projectID, ok := resolveServerOr404(c, svc.pool, c.Param("id"))
+	instanceID, projectID, ok := svc.resolveServer(c, c.Param("id"))
 	if !ok {
 		return
 	}
 
 	middleware.LogOperationStart(c, "delete", "server", instanceID)
-	recordInstanceAction(c, svc.pool, instanceID, projectID, "delete")
-
-	if !svc.deleteServer(c, instanceID, projectID, false) {
+	deleted := svc.deleteServer(c, instanceID, projectID, false)
+	recordStartedAction(c, svc.pool, instanceID, projectID, "delete")
+	if !deleted {
 		middleware.LogOperationEnd(c, "delete", "server", instanceID, time.Since(start), errors.New("deletion refused or failed"))
 		return
 	}
@@ -2275,6 +2331,7 @@ func (svc *Service) deleteServer(c *gin.Context, instanceID, projectID string, f
 		return false
 	}
 
+	startAction(c)
 	if !svc.deleteDomain(c, libvirtDomainID, force) {
 		return false
 	}
@@ -2534,10 +2591,11 @@ func releaseServerVolumes(ctx context.Context, tx database.Tx, instanceID string
 // consoleActions are the actions dispatched BEFORE the shared resolve-and-record
 // step in ServerAction.
 //
-// They resolve their own target through resolveServerOr404 — the same
-// owner-or-administrator rule, not a weaker one — and stay out of the instance's
-// action history: reading a console or its boot log is not an action taken on
-// the server.
+// They resolve their own target — the same owner-or-administrator rule, not a
+// weaker one — and check their rule where upstream does: os-getConsoleOutput after
+// that lookup (resolveServer), the legacy console actions before it
+// (legacyConsoleTarget); os-getRDPConsole checks none. They stay out of the instance's action history:
+// reading a console or its boot log is not an action taken on the server.
 var consoleActions = map[string]func(*Service, *gin.Context, any){
 	"os-getVNCConsole":    (*Service).GetVNCConsoleAction,
 	"os-getConsoleOutput": (*Service).GetConsoleOutputAction,
@@ -2549,8 +2607,8 @@ var consoleActions = map[string]func(*Service, *gin.Context, any){
 // serverActions are the actions dispatched AFTER the target has been resolved
 // and authorized, keyed by the upstream action name.
 //
-// A table rather than an if-chain: with exactly one key per body (enforced in
-// ServerAction) there is no precedence to encode, so the ladder's ordering was
+// A table rather than an if-chain: with exactly one key per body (enforced by
+// common.Router.POSTActions) there is no precedence to encode, so the ladder's ordering was
 // carrying no meaning — only the risk that a later branch became unreachable.
 // Membership is now the whole dispatch rule, and the recorded action name and
 // the handler invoked are read from the same key by construction.
@@ -2585,43 +2643,21 @@ var serverActions = map[string]func(*Service, *gin.Context, any, string, string)
 	"unlock":      func(s *Service, c *gin.Context, _ any, id, proj string) { s.UnlockInstanceAction(c, id, proj) },
 	"forceDelete": func(s *Service, c *gin.Context, _ any, id, proj string) { s.ForceDeleteInstanceAction(c, id, proj) },
 
-	// These read their body from the context rather than a parameter; left as-is
-	// so this refactor changes dispatch only.
-	"os-migrateLive": func(s *Service, c *gin.Context, d any, id, proj string) {
-		setActionData(c, d)
-		s.LiveMigrateInstance(c, id, proj)
-	},
+	"os-migrateLive": func(s *Service, c *gin.Context, _ any, id, proj string) { s.LiveMigrateInstance(c, id, proj) },
 	"addSecurityGroup": func(s *Service, c *gin.Context, d any, id, proj string) {
-		setActionData(c, d)
-		s.AddSecurityGroup(c, id, proj)
+		s.changeServerSecurityGroup(c, d, id, proj, true)
 	},
 	"removeSecurityGroup": func(s *Service, c *gin.Context, d any, id, proj string) {
-		setActionData(c, d)
-		s.RemoveSecurityGroup(c, id, proj)
+		s.changeServerSecurityGroup(c, d, id, proj, false)
 	},
-	"changePassword": func(s *Service, c *gin.Context, d any, id, proj string) {
-		setActionData(c, d)
-		s.ChangePassword(c, id, proj)
-	},
-	"createBackup": func(s *Service, c *gin.Context, d any, id, proj string) {
-		setActionData(c, d)
-		s.CreateBackupAction(c, id, proj)
-	},
-	"os-resetState": func(s *Service, c *gin.Context, d any, id, proj string) {
-		setActionData(c, d)
-		s.ResetStateAction(c, id, proj)
-	},
-
-	"os-resetNetwork": func(s *Service, c *gin.Context, _ any, id, proj string) { s.ResetNetworkAction(c, id, proj) },
+	"changePassword": func(s *Service, c *gin.Context, d any, id, proj string) { s.ChangePassword(c, d, id, proj) },
+	"createBackup":   func(s *Service, c *gin.Context, d any, id, proj string) { s.CreateBackupAction(c, d, id, proj) },
+	"os-resetState":  func(s *Service, c *gin.Context, d any, id, _ string) { s.ResetStateAction(c, d, id) },
 }
 
-// setActionData passes an action's body to handlers that read it from the
-// context rather than taking it as a parameter.
-func setActionData(c *gin.Context, data any) { c.Set("action_data", data) }
-
 // lifecycleActions are the actions lifecycleAction performs on the guest's libvirt
-// domain. With consoleActions and serverActions they are every action ServerAction
-// accepts; anything else is refused before the target is resolved.
+// domain. With consoleActions and serverActions they handle exactly the keys of
+// serverActionRules, the ones the route serves.
 var lifecycleActions = map[string]bool{"reboot": true, "os-stop": true, "os-start": true}
 
 // instanceActionName is the name a dispatched action is recorded under in the
@@ -2642,41 +2678,32 @@ func instanceActionName(action string) string {
 func (svc *Service) ServerAction(c *gin.Context) {
 	instanceID := c.Param("id")
 
-	var req map[string]any
-	if err := c.ShouldBindJSON(&req); err != nil {
-		log.Warn().Err(err).Str("operation", "server_action_bind").Msg("Failed to bind JSON")
-		common.SendError(c, common.NewBadRequestError("invalid request body"))
+	// The route served exactly one key of serverActionRules (common.Router.POSTActions), refused
+	// anything else before the instance is resolved, recorded or has its console tokens revoked, the
+	// order upstream's dispatcher uses (SPEC-023 FR-007).
+	action, actionData, raw, ok := actionBody(c)
+	if !ok {
 		return
-	}
-
-	// Exactly one action per request, as upstream's API documents — every action
-	// form in the Nova api-ref carries a single, required key.
-	//
-	// Without this, a body naming two actions was answered `202` after performing
-	// whichever the dispatch ladder below reached first and silently discarding
-	// the rest: a contradictory request accepted, partially executed, and reported
-	// as success. That is the same shape SPEC-023 removes elsewhere — the
-	// domain-scoped request answered `201` with no scope (FR-009).
-	//
-	// It also makes the dispatch deterministic by construction: with one key
-	// there is no map-iteration order to depend on, so the recorded action can
-	// never name something other than the action performed (FR-007).
-	if len(req) != 1 {
-		common.SendError(c, common.NewBadRequestError("exactly one action per request"))
-		return
-	}
-
-	// Exactly one key, so this IS the action — the name that gets recorded and
-	// the handler that runs are now read from the same place.
-	var action string
-	var actionData any
-	for k, v := range req {
-		action, actionData = k, v
 	}
 
 	log.Debug().Str("instance_id", instanceID).
 		Str("caller_project", c.GetString("project_id")).
-		Interface("action", req).Msg("ServerAction")
+		Str("action", action).Msg("ServerAction")
+
+	// The four legacy console actions exist at 2.1–2.5 only; above, upstream answers
+	// 404 before any lookup or policy (contract *Microversion bounds of the console
+	// actions*). POST /servers/{id}/remote-consoles is their 2.6+ form.
+	if legacyConsoleActions[action] && requestedMicroversion(c).AtLeast(microversionRemoteConsoles) {
+		common.SendError(c, common.NewItemNotFoundError("The resource could not be found."))
+		return
+	}
+	// The body is checked against the action's schema next, before any lookup or rule, as upstream's
+	// @validation.schema runs before the handler: a malformed one is 400 for every caller, and never
+	// revokes the instance's console links on its way there.
+	if apiErr := checkActionBody(serverActionSchemas, action, raw, requestedMicroversion(c)); apiErr != nil {
+		common.SendError(c, apiErr)
+		return
+	}
 
 	// Console actions run first — they resolve their own target and are not
 	// recorded as actions on the server.
@@ -2685,29 +2712,14 @@ func (svc *Service) ServerAction(c *gin.Context) {
 		return
 	}
 
-	// Refuse an action this API does not know now, before the instance is resolved,
-	// recorded or has its console tokens revoked — the order upstream's dispatcher uses
-	// (nova/api/openstack/wsgi.py) — so a request naming no action this API knows
-	// cannot invalidate live console links, or become a 500 when the revoke fails
-	// closed.
 	handler, known := serverActions[action]
 	if !known && !lifecycleActions[action] {
-		common.SendError(c, common.NewBadRequestError("unknown action"))
+		// serverActionRules serves a key no table handles: the dispatcher's defect, refused before
+		// the server is looked up, recorded or touched (TestServerActionTablesMatchTheRules).
+		log.Error().Str("action", action).Msg("server action served without a handler")
+		common.SendError(c, common.NewInternalServerError("server action has no handler"))
 		return
 	}
-	// A reboot's body is checked here too, for the same reason: a malformed one must not
-	// revoke the instance's console links on its way to a 400.
-	var hardReboot bool
-	if action == "reboot" {
-		hard, err := parseRebootType(actionData)
-		if err != nil {
-			common.SendError(c, common.NewBadRequestError(
-				"Invalid input for field/attribute reboot: "+err.Error()))
-			return
-		}
-		hardReboot = hard
-	}
-
 	// Authorize ONCE, here, for every remaining action this dispatches to
 	// (SPEC-023 FR-001, T017).
 	//
@@ -2729,9 +2741,12 @@ func (svc *Service) ServerAction(c *gin.Context) {
 	// own target through the same helper and are reads, so they must not land in
 	// the action history this step writes.
 	//
-	// Actions gated to administrators only (evacuate, os-resetState) also check
-	// the role and resolve their own target; they do not rely on this.
-	ownedID, ownerProject, authorized := resolveServerOr404(c, svc.pool, instanceID)
+	// Actions gated to administrators only (evacuate, os-resetState, shelveOffload)
+	// are gated by their rule here, like every other action.
+	//
+	// The action's rule is checked right after the lookup, on the owning project; the
+	// action is recorded only once its work began (recordStartedAction).
+	ownedID, ownerProject, authorized := svc.resolveActionServer(c, instanceID, action, actionData)
 	if !authorized {
 		return
 	}
@@ -2739,24 +2754,24 @@ func (svc *Service) ServerAction(c *gin.Context) {
 	projectID := ownerProject
 	instanceID = ownedID
 
-	// Record against the OWNER, so the affected tenant can see what was done to
-	// their server and by whom — one call site for every action this dispatches
-	// to (SPEC-023 FR-007, FR-007a).
-	recordInstanceAction(c, svc.pool, instanceID, ownerProject, instanceActionName(action))
-
 	if known {
 		handler(svc, c, actionData, instanceID, projectID)
-		return
+	} else {
+		// Everything left is a libvirt lifecycle action (reboot, os-stop, os-start).
+		svc.lifecycleAction(c, action, instanceID, projectID, isHardReboot(actionData))
 	}
 
-	// Everything left is a libvirt lifecycle action (reboot, os-stop, os-start).
-	svc.lifecycleAction(c, action, instanceID, projectID, hardReboot)
+	// Recorded against the OWNER, so the affected tenant can see what was done to their
+	// server and by whom — one call site for every action this dispatches to (SPEC-023
+	// FR-007, FR-007a). Only an action whose work began: upstream records an action after
+	// its checks, so a refusal — a rule, a sub-rule such as zero_disk_flavor, a state —
+	// leaves no trace in the server's history, and a failure of the work does (SPEC-039 R4).
+	recordStartedAction(c, svc.pool, instanceID, ownerProject, instanceActionName(action))
 }
 
 // lifecycleAction performs the actions that reach the hypervisor directly —
 // reboot, os-stop, os-start. ServerAction has already refused every other action,
-// and a malformed reboot, before resolving the target; hardReboot is the reboot
-// type it parsed.
+// and a malformed body, before resolving the target; hardReboot is the reboot's type.
 //
 // Split out of ServerAction because it is the only branch that needs the guest's
 // libvirt domain.
@@ -2872,6 +2887,7 @@ func (svc *Service) lifecycleAction(c *gin.Context, action, instanceID, projectI
 	)
 	switch action {
 	case "reboot":
+		startAction(c)
 		err = svc.vmManager.RebootVM(ctx, libvirtDomainStr, hardReboot)
 		wantStatus, wantPower = "ACTIVE", 1
 	case "os-stop":
@@ -2889,6 +2905,7 @@ func (svc *Service) lifecycleAction(c *gin.Context, action, instanceID, projectI
 			common.SendError(c, common.NewOperationConflictError(action, "the server is already stopped"))
 			return
 		}
+		startAction(c)
 		err = svc.vmManager.StopVM(ctx, libvirtDomainStr, svc.guestShutdownGrace())
 		wantStatus, wantPower = "SHUTOFF", 4
 	case "os-start":
@@ -2901,6 +2918,7 @@ func (svc *Service) lifecycleAction(c *gin.Context, action, instanceID, projectI
 			common.SendError(c, common.NewOperationConflictError(action, "the server is already running"))
 			return
 		}
+		startAction(c)
 		err = svc.vmManager.StartVM(ctx, libvirtDomainStr)
 		if errors.Is(err, hypervisor.ErrDomainNotFound) {
 			// Self-heal (FR-025): the server exists and its disk is still there;
@@ -2924,7 +2942,7 @@ func (svc *Service) lifecycleAction(c *gin.Context, action, instanceID, projectI
 					"the server's guest is absent and could not be re-created"))
 				return
 			}
-			svc.recordSelfHeal(c, instanceID, projectID, healedDomain)
+			noteSelfHeal(c, instanceID, healedDomain)
 		}
 		wantStatus, wantPower = "ACTIVE", 1
 	}
@@ -2945,27 +2963,18 @@ func (svc *Service) lifecycleAction(c *gin.Context, action, instanceID, projectI
 	c.Status(http.StatusAccepted)
 }
 
-// recordSelfHeal notes on the triggering action's own record that the guest had to be
+// noteSelfHeal notes on the triggering action's own record that the guest had to be
 // re-created, so a repeatedly vanishing guest is discoverable rather than masked by a
-// start that keeps succeeding (FR-025b).
+// start that keeps succeeding (FR-025b): the message ServerAction records the action
+// with once its handler accepted it (noteInstanceAction).
 //
-// Deliberately NOT a new action name or a new endpoint (FR-025d): the os-start row is
-// already written for this request and already carries a message column, so the repair
-// is visible to the server's owner through os-instance-actions without inventing an
-// event upstream does not have.
-func (svc *Service) recordSelfHeal(c *gin.Context, instanceID, projectID, domainID string) {
-	if _, err := svc.pool.Exec(c.Request.Context(),
-		`UPDATE instance_actions
-		    SET message = $1, updated_at = $2
-		  WHERE instance_id = $3 AND project_id = $4 AND request_id = $5`,
-		"guest was absent and was re-created from stored state (domain "+domainID+")",
-		time.Now(), instanceID, projectID, requestID(c),
-	); err != nil {
-		// Best-effort: the guest is already back and the start is going to succeed.
-		// Losing the note is worth reporting, not worth failing the request for.
-		log.Warn().Err(err).Str("instance_id", instanceID).
-			Msg("self-heal succeeded but could not be recorded on the action")
-	}
+// Deliberately NOT a new action name or a new endpoint (FR-025d): the action's row
+// carries a message column, so the repair is visible to the server's owner through
+// os-instance-actions without inventing an event upstream does not have.
+func noteSelfHeal(c *gin.Context, instanceID, domainID string) {
+	log.Info().Str("instance_id", instanceID).Str("domain", domainID).
+		Msg("self-heal: the guest was absent and was re-created from stored state")
+	noteInstanceAction(c, "guest was absent and was re-created from stored state (domain "+domainID+")")
 }
 
 // persistRunState records the state an action just produced. Best-effort by design:
@@ -3258,9 +3267,6 @@ func (svc *Service) ListImagesDetail(c *gin.Context) {
 
 // ListHypervisors lists hypervisors (mock for Horizon)
 func (svc *Service) ListHypervisors(c *gin.Context) {
-	if !common.RequireAdmin(c, "os-hypervisors:index") {
-		return
-	}
 	c.JSON(200, gin.H{"hypervisors": []gin.H{
 		{
 			"id":                  1,
@@ -3284,9 +3290,6 @@ func (svc *Service) ListHypervisors(c *gin.Context) {
 
 // ListHypervisorsDetail lists hypervisors with details (mock for Horizon)
 func (svc *Service) ListHypervisorsDetail(c *gin.Context) {
-	if !common.RequireAdmin(c, "os-hypervisors:detail") {
-		return
-	}
 	cpuInfoJSON := `{"arch":"x86_64","model":"Skylake-Server-IBRS","vendor":"Intel","features":[],"topology":{"cores":8,"threads":2,"sockets":1}}`
 
 	c.JSON(200, gin.H{"hypervisors": []gin.H{
@@ -3313,9 +3316,6 @@ func (svc *Service) ListHypervisorsDetail(c *gin.Context) {
 
 // GetHypervisorStatistics returns aggregated hypervisor statistics (for Horizon)
 func (svc *Service) GetHypervisorStatistics(c *gin.Context) {
-	if !common.RequireAdmin(c, "os-hypervisors:statistics") {
-		return
-	}
 	// Count running instances. Scan failures degrade to zero (the stats
 	// response still ships) and are logged for diagnosis.
 	var runningVMs int
@@ -3561,9 +3561,6 @@ func (svc *Service) GetLimits(c *gin.Context) {
 
 // ListServices returns list of compute services
 func (svc *Service) ListServices(c *gin.Context) {
-	if !common.RequireAdmin(c, "os-services:index") {
-		return
-	}
 	// Format: "2006-01-02T15:04:05.000000" (without Z, microseconds)
 	now := time.Now().Format("2006-01-02T15:04:05.000000")
 
@@ -3611,7 +3608,7 @@ func (svc *Service) ListServices(c *gin.Context) {
 func (svc *Service) GetServerMetadata(c *gin.Context) {
 	// Owner-or-administrator, like every other server operation (SPEC-023
 	// FR-004). The follow-up queries use the resolved id.
-	serverID, _, ok := resolveServerOr404(c, svc.pool, c.Param("id"))
+	serverID, _, ok := svc.resolveServer(c, c.Param("id"))
 	if !ok {
 		return
 	}
@@ -3660,7 +3657,7 @@ func (svc *Service) UpdateServerMetadata(c *gin.Context) {
 
 	// Owner-or-administrator (SPEC-023 FR-004); the writes below use the
 	// resolved id.
-	serverID, _, ok := resolveServerOr404(c, svc.pool, c.Param("id"))
+	serverID, _, ok := svc.resolveServer(c, c.Param("id"))
 	if !ok {
 		return
 	}
@@ -3725,7 +3722,7 @@ func (svc *Service) ResetServerMetadata(c *gin.Context) {
 
 	// Owner-or-administrator (SPEC-023 FR-004); the replace below uses the
 	// resolved id.
-	serverID, _, ok := resolveServerOr404(c, svc.pool, c.Param("id"))
+	serverID, _, ok := svc.resolveServer(c, c.Param("id"))
 	if !ok {
 		return
 	}
@@ -3759,13 +3756,11 @@ func (svc *Service) ResetServerMetadata(c *gin.Context) {
 }
 
 // RebuildInstanceAction handles the rebuild action
+//
+// ServerAction has checked rebuildData, the action's value, against upstream's schema (servers.py
+// rebuild): an imageRef string.
 func (svc *Service) RebuildInstanceAction(c *gin.Context, rebuildData any, instanceID, projectID string) {
-	rebuildMap, ok := rebuildData.(map[string]any)
-	if !ok {
-		common.SendError(c, common.NewBadRequestError("invalid rebuild data"))
-		return
-	}
-
+	rebuildMap, _ := rebuildData.(map[string]any)
 	imageRef, _ := rebuildMap["imageRef"].(string)
 	name, _ := rebuildMap["name"].(string)
 
@@ -3788,6 +3783,9 @@ func (svc *Service) RebuildInstanceAction(c *gin.Context, rebuildData any, insta
 	}
 	if imageStatus != "active" {
 		common.SendError(c, common.NewBadRequestError(fmt.Sprintf("Image %s is not active.", imageRef)))
+		return
+	}
+	if !svc.rebuildFlavorAllowed(c, instanceID) {
 		return
 	}
 
@@ -3860,6 +3858,28 @@ func (svc *Service) RebuildInstanceAction(c *gin.Context, rebuildData any, insta
 	c.JSON(http.StatusOK, gin.H{"server": server})
 }
 
+// rebuildFlavorAllowed applies refuseZeroDisk to a rebuild: the server keeps its flavor, and is
+// volume-backed when it has no image. A server without a flavor has no disk size to check. It reports
+// whether the rebuild may go on, having answered the request when not.
+func (svc *Service) rebuildFlavorAllowed(c *gin.Context, instanceID string) bool {
+	var diskGB *int
+	var volumeBacked bool
+	err := svc.pool.QueryRow(c.Request.Context(),
+		"SELECT f.disk_gb, i.image_id IS NULL FROM instances i LEFT JOIN flavors f ON f.id = i.flavor_id WHERE i.id = $1",
+		instanceID,
+	).Scan(&diskGB, &volumeBacked)
+	if errors.Is(err, database.ErrNoRows) {
+		common.SendError(c, common.NewNotFoundError("instance"))
+		return false
+	}
+	if err != nil {
+		log.Error().Err(err).Str("operation", "rebuild_read_flavor").Msg("database error")
+		common.SendError(c, common.NewInternalServerError("failed to rebuild instance"))
+		return false
+	}
+	return diskGB == nil || !svc.refuseZeroDisk(c, *diskGB, volumeBacked)
+}
+
 // RescueInstanceAction handles the rescue action
 func (svc *Service) RescueInstanceAction(c *gin.Context, rescueData any, instanceID, projectID string) {
 	// Update instance status to RESCUE
@@ -3880,56 +3900,29 @@ func (svc *Service) RescueInstanceAction(c *gin.Context, rescueData any, instanc
 	})
 }
 
-// CreateImageAction handles the createImage action
+// CreateImageAction handles the createImage action. ServerAction has checked createImageData, the
+// action's value, against upstream's schema (servers.py create_image): a name of 1 to 255 characters
+// and metadata of string values, which becomes the image's properties.
 func (svc *Service) CreateImageAction(c *gin.Context, createImageData any) {
 	projectID := c.GetString("project_id")
-
-	createImageMap, ok := createImageData.(map[string]any)
-	if !ok {
-		common.SendError(c, common.NewBadRequestError("invalid createImage data"))
-		return
-	}
-
+	createImageMap, _ := createImageData.(map[string]any)
 	imageName, _ := createImageMap["name"].(string)
-	if imageName == "" {
-		common.SendError(c, common.NewBadRequestError("name is required"))
-		return
+	properties := map[string]string{}
+	metadata, _ := createImageMap["metadata"].(map[string]any)
+	for k, v := range metadata {
+		properties[k], _ = v.(string)
 	}
 
-	// Get metadata if provided
-	metadata := make(map[string]string)
-	if metadataRaw, ok := createImageMap["metadata"].(map[string]any); ok {
-		for k, v := range metadataRaw {
-			if vStr, ok := v.(string); ok {
-				metadata[k] = vStr
-			}
-		}
-	}
-
-	// Create image record in database
 	imageID := uuid.New().String()
 	now := time.Now()
 	_, err := svc.pool.Exec(c.Request.Context(), `
-		INSERT INTO images (id, name, project_id, status, container_format, disk_format, size_bytes, visibility, created_at, updated_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-	`, imageID, imageName, projectID, "active", "bare", "qcow2", 0, "private", now, now)
-
+		INSERT INTO images (id, name, project_id, status, container_format, disk_format, size_bytes, visibility, properties, created_at, updated_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+	`, imageID, imageName, projectID, "active", "bare", "qcow2", 0, "private", properties, now, now)
 	if err != nil {
 		log.Error().Err(err).Str("operation", "create_image").Msg("database error")
 		common.SendError(c, common.NewInternalServerError("failed to create image"))
 		return
-	}
-
-	// Store metadata if provided. Failures are logged but don't abort:
-	// the image already exists and is usable; missing metadata can be
-	// re-set by the caller without recreating the image.
-	for key, value := range metadata {
-		if _, err := svc.pool.Exec(c.Request.Context(), `
-			INSERT INTO image_properties (image_id, name, value)
-			VALUES ($1, $2, $3)
-		`, imageID, key, value); err != nil {
-			log.Warn().Err(err).Str("image_id", imageID).Str("key", key).Msg("failed to persist image property")
-		}
 	}
 
 	// The image is identified by the Location header at every microversion, and

@@ -172,7 +172,7 @@ func newImportClient(f *importFilter) *http.Client {
 // again with nothing stored when the fetch failed.
 func (svc *Service) importFromWeb(c *gin.Context, imageID, uri string) {
 	ctx := c.Request.Context()
-	defer svc.inFlight.hold(imageID)()
+	defer svc.inFlight.Hold(imageID)()
 	claimed, err := svc.claimImageData(ctx, imageID, "importing")
 	if err != nil {
 		log.Error().Err(err).Str("image_id", imageID).Msg("web-download: failed to claim the image")

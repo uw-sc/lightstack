@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"strings"
 	"testing"
 
 	"github.com/google/uuid"
@@ -39,14 +40,19 @@ func seedRouter(t *testing.T, name, projectID string) string {
 	return id
 }
 
+// Since SPEC-039 the route is upstream's get_l3-agents, administrator-only and checked before any
+// lookup (contracts/network-policy.md §2.6, §1.3 403e): a non-administrator is refused alike for their
+// own router, another project's and one that does not exist, so the answer still discloses nothing.
 func TestListL3AgentsOnRouterDoesNotDiscloseOtherProjectsRouters(t *testing.T) {
 	requireDB(t)
 	requireSecondProject(t)
 	r := newNeutronTestRouter()
 
 	foreign := seedRouter(t, "l3-foreign-"+uuid.NewString()[:8], otherProjectID)
+	own := seedRouter(t, "l3-own-"+uuid.NewString()[:8], seededProjectID)
 
 	for _, tc := range []struct{ name, id string }{
+		{"the caller's own router", own},
 		{"another project's router", foreign},
 		{"a router that does not exist", uuid.NewString()},
 		{"a malformed id", "not-a-uuid"},
@@ -54,15 +60,20 @@ func TestListL3AgentsOnRouterDoesNotDiscloseOtherProjectsRouters(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			code, body := doReq(r, http.MethodGet, "/v2.0/routers/"+tc.id+"/l3-agents",
 				neutronAuthHdr(seededProjectID, false))
-			if code != http.StatusNotFound {
-				t.Errorf("GET l3-agents for %s: code=%d body=%s; want 404 — an invisible router must "+
-					"be indistinguishable from an absent one", tc.name, code, body)
+			if code != http.StatusForbidden || !strings.Contains(body, "rule:get_l3-agents is disallowed by policy") {
+				t.Errorf("GET l3-agents for %s as a member: code=%d body=%s; want 403 rule:get_l3-agents, "+
+					"whatever the router", tc.name, code, body)
 			}
 		})
 	}
+	for _, id := range []string{uuid.NewString(), "not-a-uuid"} {
+		if code, body := doReq(r, http.MethodGet, "/v2.0/routers/"+id+"/l3-agents", neutronAuthHdr(seededProjectID, true)); code != http.StatusNotFound {
+			t.Errorf("GET l3-agents for an absent router %q as an administrator: code=%d body=%s; want 404", id, code, body)
+		}
+	}
 }
 
-// The caller's own router still answers, with the empty list Lightstack genuinely has.
+// An administrator's request answers, with the empty list Lightstack genuinely has.
 func TestListL3AgentsOnRouterAnswersForOwnRouter(t *testing.T) {
 	requireDB(t)
 	r := newNeutronTestRouter()
@@ -70,9 +81,9 @@ func TestListL3AgentsOnRouterAnswersForOwnRouter(t *testing.T) {
 	own := seedRouter(t, "l3-own-"+uuid.NewString()[:8], seededProjectID)
 
 	code, body := doReq(r, http.MethodGet, "/v2.0/routers/"+own+"/l3-agents",
-		neutronAuthHdr(seededProjectID, false))
+		neutronAuthHdr(seededProjectID, true))
 	if code != http.StatusOK {
-		t.Fatalf("GET l3-agents for the caller's own router: code=%d body=%s; want 200", code, body)
+		t.Fatalf("GET l3-agents for a router as an administrator: code=%d body=%s; want 200", code, body)
 	}
 	if agentsLen(t, body) != 0 {
 		t.Errorf("agents = %s; want an empty list — Lightstack schedules no L3 agents", body)
@@ -90,9 +101,8 @@ func agentsLen(t *testing.T, body string) int {
 	return len(env.Agents)
 }
 
-// The write path on the same subtree. Unscoped it would have let a caller schedule an agent onto
-// another project's router; nothing is exploitable today only because neutron_agents is empty, which
-// is cover by accident rather than by design.
+// The write path on the same subtree: scheduling a router is the administrator's (create_l3-router), so
+// a member is refused before any router is looked up, another project's included.
 func TestAddL3AgentToRouterDoesNotDiscloseOtherProjectsRouters(t *testing.T) {
 	requireDB(t)
 	requireSecondProject(t)
@@ -102,7 +112,7 @@ func TestAddL3AgentToRouterDoesNotDiscloseOtherProjectsRouters(t *testing.T) {
 
 	code, body := doReqBody(r, http.MethodPost, "/v2.0/routers/"+foreign+"/l3-agents",
 		`{"agent_id":"`+uuid.NewString()+`"}`, neutronAuthHdr(seededProjectID, false))
-	if code != http.StatusNotFound {
-		t.Errorf("POST l3-agents on another project's router: code=%d body=%s; want 404", code, body)
+	if code != http.StatusForbidden || !strings.Contains(body, "rule:create_l3-router is disallowed by policy") {
+		t.Errorf("POST l3-agents on another project's router as a member: code=%d body=%s; want 403 rule:create_l3-router", code, body)
 	}
 }

@@ -34,7 +34,7 @@ func TestStatusWritesEvictCache(t *testing.T) {
 
 	shown := func(id string) string {
 		t.Helper()
-		code, body := doReq(r, http.MethodGet, "/images/"+id, hdr)
+		code, body := doReq(r, http.MethodGet, "/v2/images/"+id, hdr)
 		var image struct {
 			Status string `json:"status"`
 		}
@@ -44,7 +44,7 @@ func TestStatusWritesEvictCache(t *testing.T) {
 		return image.Status
 	}
 	post := func(path, body string) func(string) {
-		return func(id string) { doReqBody(r, http.MethodPost, "/images/"+id+path, body, hdr) }
+		return func(id string) { doReqBody(r, http.MethodPost, "/v2/images/"+id+path, body, hdr) }
 	}
 
 	for _, tc := range []struct {
@@ -55,7 +55,7 @@ func TestStatusWritesEvictCache(t *testing.T) {
 		{"undo", "saving", self, "queued", func(id string) { svc.abandonImageData(id, "saving") }},
 		{"finish", "saving", self, "active", func(id string) { _ = svc.finishImageData(ctx, id, "saving", 3, false, "md5") }},
 		{"web-download", "queued", "", "active", post("/import", importBody("web-download", src.URL))},
-		{"stage", "queued", "", "uploading", func(id string) { doReqBody(r, http.MethodPut, "/images/"+id+"/stage", "abc", hdr) }},
+		{"stage", "queued", "", "uploading", func(id string) { doReqBody(r, http.MethodPut, "/v2/images/"+id+"/stage", "abc", hdr) }},
 		{"glance-direct", "uploading", "", "active", post("/import", importBody("glance-direct", ""))},
 		{"deactivate", "active", "", "deactivated", post("/actions/deactivate", "")},
 		{"reactivate", "deactivated", "", "active", post("/actions/reactivate", "")},

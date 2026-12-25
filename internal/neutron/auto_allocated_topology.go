@@ -14,9 +14,28 @@ import (
 	"github.com/rs/zerolog/log"
 )
 
+// topologyProject is the project a topology request names (:project), writing the refusal itself: the
+// caller's own — "None", which clients send when they name none, is the caller's too; another only for an
+// administrator — anyone else is the plugin's NotAuthorized, before any policy
+// (services/auto_allocate/db.py:206-217) — and only one that exists (namedProject).
+func (svc *Service) topologyProject(c *gin.Context) (string, bool) {
+	requested, caller := c.Param("project"), c.GetString("project_id")
+	if requested == "" || requested == "None" || common.SameProjectID(requested, caller) {
+		return caller, true
+	}
+	if !isAdmin(c) {
+		common.SendError(c, common.NewNeutronError(http.StatusForbidden, "NotAuthorized", "Not authorized."))
+		return "", false
+	}
+	return svc.namedProject(c, requested)
+}
+
 // GetAutoAllocatedTopology returns the auto-allocated network topology for a project
 func (svc *Service) GetAutoAllocatedTopology(c *gin.Context) {
-	projectID := c.GetString("project_id")
+	projectID, ok := svc.topologyProject(c)
+	if !ok {
+		return
+	}
 
 	// Check if auto-allocated network exists for this project
 	var networkID, networkName string
@@ -40,6 +59,9 @@ func (svc *Service) GetAutoAllocatedTopology(c *gin.Context) {
 		common.SendError(c, common.NewInternalServerError("failed to get auto-allocated topology"))
 		return
 	}
+	if !svc.authorize(c, targetOf(projectID)) {
+		return
+	}
 
 	c.JSON(http.StatusOK, gin.H{
 		"auto_allocated_topology": gin.H{
@@ -50,7 +72,10 @@ func (svc *Service) GetAutoAllocatedTopology(c *gin.Context) {
 
 // CreateAutoAllocatedTopology creates an auto-allocated network topology for a project
 func (svc *Service) CreateAutoAllocatedTopology(c *gin.Context) {
-	projectID := c.GetString("project_id")
+	projectID, ok := svc.topologyProject(c)
+	if !ok || !svc.authorize(c, targetOf(projectID)) {
+		return
+	}
 
 	// Check if auto-allocated network already exists
 	var existingNetworkID string
@@ -126,7 +151,10 @@ func (svc *Service) CreateAutoAllocatedTopology(c *gin.Context) {
 
 // DeleteAutoAllocatedTopology deletes the auto-allocated network topology for a project
 func (svc *Service) DeleteAutoAllocatedTopology(c *gin.Context) {
-	projectID := c.GetString("project_id")
+	projectID, ok := svc.topologyProject(c)
+	if !ok {
+		return
+	}
 
 	// Find auto-allocated network
 	var networkID string
@@ -142,6 +170,9 @@ func (svc *Service) DeleteAutoAllocatedTopology(c *gin.Context) {
 		return
 	}
 
+	if err == nil {
+		err = svc.authorized(c, targetOf(projectID))
+	}
 	if err == nil {
 		// The same deletion as any network's, upstream's delete_network: refused while in use, under the
 		// network's lock (SPEC-033 T185).

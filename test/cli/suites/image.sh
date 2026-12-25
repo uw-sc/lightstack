@@ -60,6 +60,15 @@ _im_create() {
         --disk-format raw --container-format bare --file "$IM_IMG_FILE"
 }
 
+# Share image $1 with the fixture project. Glance keeps members on a shared image
+# only and refuses the add otherwise (image_members.py:77). Leaves OSC_RC /
+# OSC_OUT from the add call.
+_im_add_member() {
+    osc image set "$1" --shared
+    assert_rc 0
+    osc image add project "$1" "$IM_SHARE_PROJECT"
+}
+
 # Resolve the same public endpoint the CLI uses. Glance's catalog URL is the
 # service root; this harness appends /v2 for raw status checks the pinned CLI
 # cannot report faithfully for two negative cases.
@@ -283,9 +292,7 @@ assert_rc 0
 if [[ -z "$IM_SHARE_PROJECT_ID" ]]; then
     t_fail "fixture project cli-conf id unknown (project show failed earlier)"
 else
-    osc image set cli-conf-im-madd --shared
-    assert_rc 0
-    osc image add project cli-conf-im-madd "$IM_SHARE_PROJECT"
+    _im_add_member cli-conf-im-madd
     assert_rc 0
     assert_jq_type '.' object
     assert_jq '.image_id'
@@ -306,7 +313,7 @@ if [[ -z "$IM_SHARE_PROJECT_ID" ]]; then
     t_fail "fixture project cli-conf id unknown (project show failed earlier)"
 else
     IM_MLIST_ID="$(printf '%s' "$OSC_OUT" | jq -r '.id')"
-    osc image add project cli-conf-im-mlist "$IM_SHARE_PROJECT"
+    _im_add_member cli-conf-im-mlist
     assert_rc 0
     osc image member list cli-conf-im-mlist
     assert_rc 0
@@ -327,7 +334,7 @@ assert_rc 0
 if [[ -z "$IM_SHARE_PROJECT_ID" ]]; then
     t_fail "fixture project cli-conf id unknown (project show failed earlier)"
 else
-    osc image add project cli-conf-im-mget "$IM_SHARE_PROJECT"
+    _im_add_member cli-conf-im-mget
     assert_rc 0
     # The member argument must be the project ID: the CLI passes it verbatim
     # into the member URL and does not resolve project names.
@@ -352,7 +359,7 @@ assert_rc 0
 if [[ -z "$IM_SHARE_PROJECT_ID" ]]; then
     t_fail "fixture project cli-conf id unknown (project show failed earlier)"
 else
-    osc image add project cli-conf-im-mremove "$IM_SHARE_PROJECT"
+    _im_add_member cli-conf-im-mremove
     assert_rc 0
     # remove project resolves the project by name or ID.
     osc image remove project cli-conf-im-mremove "$IM_SHARE_PROJECT"

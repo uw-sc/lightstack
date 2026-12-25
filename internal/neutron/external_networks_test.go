@@ -381,11 +381,12 @@ func TestExternalNetworkSubnetsAreReadableCrossProject(t *testing.T) {
 		}
 	})
 	t.Run("not writable", func(t *testing.T) {
-		if code, _ := doReqBody(r, http.MethodPut, "/v2.0/subnets/"+extSubnet, `{"subnet":{"name":"f11-hijacked"}}`, tenant); code != http.StatusNotFound {
-			t.Errorf("PUT by a non-owner: code=%d, want 404", code)
+		// Readable, so refused 403 rather than hidden (SPEC-039 §1.3).
+		if code, _ := doReqBody(r, http.MethodPut, "/v2.0/subnets/"+extSubnet, `{"subnet":{"name":"f11-hijacked"}}`, tenant); code != http.StatusForbidden {
+			t.Errorf("PUT by a non-owner: code=%d, want 403", code)
 		}
-		if code, _ := doReq(r, http.MethodDelete, "/v2.0/subnets/"+extSubnet, tenant); code != http.StatusNotFound {
-			t.Errorf("DELETE by a non-owner: code=%d, want 404", code)
+		if code, _ := doReq(r, http.MethodDelete, "/v2.0/subnets/"+extSubnet, tenant); code != http.StatusForbidden {
+			t.Errorf("DELETE by a non-owner: code=%d, want 403", code)
 		}
 		if ids := listed(external); len(ids) != 1 {
 			t.Errorf("after refused writes the external network lists %v, want its one subnet", ids)

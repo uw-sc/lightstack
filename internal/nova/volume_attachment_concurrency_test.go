@@ -11,7 +11,6 @@ import (
 
 	"github.com/cobaltcore-dev/lightstack/internal/database"
 	"github.com/cobaltcore-dev/lightstack/internal/database/dbtest"
-	"github.com/gin-gonic/gin"
 )
 
 func seedAttachVolume(t *testing.T) string {
@@ -30,16 +29,13 @@ func seedAttachVolume(t *testing.T) string {
 
 func attachWithPool(ctx context.Context, pool database.DB, instanceID, volumeID string) *httptest.ResponseRecorder {
 	w := httptest.NewRecorder()
-	c, _ := gin.CreateTestContext(w)
-	c.Request = httptest.NewRequest(http.MethodPost, "/", strings.NewReader(
+	req := httptest.NewRequest(http.MethodPost, "/v2.1/servers/"+instanceID+"/os-volume_attachments", strings.NewReader(
 		fmt.Sprintf(`{"volumeAttachment":{"volumeId":%q}}`, volumeID))).WithContext(ctx)
-	c.Request.Header.Set("Content-Type", "application/json")
-	c.Params = gin.Params{{Key: "id", Value: instanceID}}
-	c.Set("project_id", seededProjectID)
-	c.Set("user_id", seededUserID)
-	c.Set("roles", []string{"member"})
-	svc := &Service{pool: pool}
-	svc.AttachVolume(c)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Test-Project", seededProjectID)
+	req.Header.Set("X-Test-User", seededUserID)
+	req.Header.Set("X-Test-Roles", "member")
+	novaRouterOn(pool).ServeHTTP(w, req)
 	return w
 }
 

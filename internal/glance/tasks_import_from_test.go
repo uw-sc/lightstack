@@ -28,7 +28,7 @@ func TestTaskImportFromIsChecked(t *testing.T) {
 	r := newGlanceTestRouter(t)
 	post := func(input map[string]any, taskType string) (int, string) {
 		body, _ := json.Marshal(map[string]any{"type": taskType, "input": input})
-		return doReqBody(r, http.MethodPost, "/tasks", string(body), userHdr(seededUserID, "admin"))
+		return doReqBody(r, http.MethodPost, "/v2/tasks", string(body), userHdr(seededUserID, "admin"))
 	}
 	for _, tc := range []struct {
 		importFrom any

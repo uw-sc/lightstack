@@ -19,7 +19,7 @@ import (
 func TestMetadefsSchemaRoutes(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	r := gin.New()
-	(&Service{}).RegisterRoutes(r.Group("/v2"))
+	(&Service{}).RegisterRoutes(&r.RouterGroup, glanceTestAuth)
 
 	for _, p := range []string{
 		"namespace", "namespaces", "resource_type", "resource_types", "object",
@@ -43,7 +43,7 @@ func TestMetadefsSchemaRoutes(t *testing.T) {
 func TestMetadefsCollectionSchemas(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	r := gin.New()
-	(&Service{}).RegisterRoutes(r.Group("/v2"))
+	(&Service{}).RegisterRoutes(&r.RouterGroup, glanceTestAuth)
 
 	for _, tc := range []struct {
 		plural, singular, collection, kind, key string

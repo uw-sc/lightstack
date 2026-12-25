@@ -1,6 +1,7 @@
 package nova_test
 
 import (
+	"io"
 	"net/http"
 	"strings"
 	"testing"
@@ -185,7 +186,8 @@ func TestNovaResetState_Contract(t *testing.T) {
 	assert.Equal(t, http.StatusAccepted, resp.StatusCode)
 }
 
-// TestNovaResetNetwork_Contract tests POST /v2.1/servers/:id/action (os-resetNetwork)
+// TestNovaResetNetwork_Contract: os-resetNetwork, an action key no upstream release serves, is
+// refused as upstream's dispatcher refuses an unknown key (SPEC-039).
 func TestNovaResetNetwork_Contract(t *testing.T) {
 	skipIfLightstackNotRunning(t)
 
@@ -216,5 +218,8 @@ func TestNovaResetNetwork_Contract(t *testing.T) {
 	require.NoError(t, err)
 	defer resp.Body.Close()
 
-	assert.Equal(t, http.StatusAccepted, resp.StatusCode)
+	body, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	assert.Equal(t, http.StatusBadRequest, resp.StatusCode)
+	assert.JSONEq(t, `{"badRequest": {"code": 400, "message": "There is no such action: os-resetNetwork"}}`, string(body))
 }

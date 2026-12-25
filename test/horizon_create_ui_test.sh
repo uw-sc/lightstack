@@ -198,9 +198,9 @@ test_quota_variants() {
     expect_ok "GET /v2.0/quotas/{project}/default"      "${NEUTRON_URL}/v2.0/quotas/${PROJECT_ID}/default"
 
     print_test "Block-storage quota-set + variants"
-    expect_ok "GET /v3/quota-sets/{project}"          "${CINDER_URL}/v3/quota-sets/${PROJECT_ID}"
-    expect_key "GET /v3/quota-sets/{project}?usage=true" "${CINDER_URL}/v3/quota-sets/${PROJECT_ID}?usage=true" '.quota_set.volumes.in_use'
-    expect_ok "GET /v3/quota-sets/{project}/defaults" "${CINDER_URL}/v3/quota-sets/${PROJECT_ID}/defaults"
+    expect_ok "GET /v3/os-quota-sets/{project}"          "${CINDER_URL}/v3/os-quota-sets/${PROJECT_ID}"
+    expect_key "GET /v3/os-quota-sets/{project}?usage=true" "${CINDER_URL}/v3/os-quota-sets/${PROJECT_ID}?usage=true" '.quota_set.volumes.in_use'
+    expect_ok "GET /v3/os-quota-sets/{project}/defaults" "${CINDER_URL}/v3/os-quota-sets/${PROJECT_ID}/defaults"
 }
 
 # --------------------------------- FR-003: limits and quota-set must agree
@@ -238,7 +238,7 @@ test_limits_agreement() {
 
     print_test "Block-storage: maxTotalVolumes == quota_set.volumes"
     lim=$(jqval "${CINDER_URL}/v3/limits" '.limits.absolute.maxTotalVolumes')
-    qs=$(jqval "${CINDER_URL}/v3/quota-sets/${PROJECT_ID}" '.quota_set.volumes')
+    qs=$(jqval "${CINDER_URL}/v3/os-quota-sets/${PROJECT_ID}" '.quota_set.volumes')
     if [ -n "$lim" ] && [ "$lim" = "$qs" ]; then
         print_pass "volumes: limits=${lim} quota_set=${qs} (agree)"
     else
@@ -417,13 +417,13 @@ test_quota_target_authz() {
         expect_code "nova os-quota-sets detail" 404 "${NOVA_URL}/v2.1/os-quota-sets/${ref}/detail"
         expect_code "neutron quotas" 404 "${NEUTRON_URL}/v2.0/quotas/${ref}"
         expect_code "neutron quotas details" 404 "${NEUTRON_URL}/v2.0/quotas/${ref}/details"
-        expect_code "cinder quota-sets" 404 "${CINDER_URL}/v3/quota-sets/${ref}"
+        expect_code "cinder os-quota-sets" 404 "${CINDER_URL}/v3/os-quota-sets/${ref}"
     done
 
     print_test "a real project still resolves (by id and by the 'default' alias)"
     expect_code "nova os-quota-sets/{project}" 200 "${NOVA_URL}/v2.1/os-quota-sets/${PROJECT_ID}"
     expect_code "neutron quotas/{project}" 200 "${NEUTRON_URL}/v2.0/quotas/${PROJECT_ID}"
-    expect_code "cinder quota-sets/default" 200 "${CINDER_URL}/v3/quota-sets/default"
+    expect_code "cinder os-quota-sets/default" 200 "${CINDER_URL}/v3/os-quota-sets/default"
 }
 
 # ------------------------------------------- SC-001 - SC-004: the create flows

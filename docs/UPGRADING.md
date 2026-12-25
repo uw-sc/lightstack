@@ -495,3 +495,395 @@ process stopped used to stay there. Its node now sets it to `killed`, upstream's
 upload, once the process's liveness has gone stale — within two minutes, while a Lightstack process
 runs on that node. Delete the image, which reclaims its partial data, and create it again. Block
 Storage and Image now share one reservation owner per process (`reservation_owners`); nothing to do.
+
+### Roles: every service checks upstream's personas
+
+Each service now decides who may call what as its upstream does by default, under both `api_version`
+values. The roles a caller holds are read as upstream reads them:
+
+- **A role includes the roles below it**: `admin` → `manager` → `member` → `reader`. Tokens list every
+  role a user holds that way (an `admin` token lists `admin`, `manager`, `member` and `reader`), in the
+  token bodies and in the `/v3/s3tokens` and `/v3/ec2tokens` answers too. Role assignments and
+  `GET /v3/role_assignments` still show what was assigned.
+- **A token's roles are read again at every validation**: the user's current assignments on the
+  token's project, with the roles they imply. A removed role stops authorizing at once and an added
+  one works at once, in every service; before, a token kept the roles it was issued with until it
+  expired. A project-scoped token whose user holds no role on its project any more is refused: `401`
+  from every service and on re-scope, `404` "Could not find token" on `GET /v3/auth/tokens` (it
+  answered `200` with no roles). `/v3/s3tokens` also refuses a project whose domain is disabled or
+  deleted (`401`). Issuing a token scoped to a project the user holds no role on answers `401` "The
+  request you have made requires authentication." (it answered `403` "user has no roles on this
+  project"), as upstream's single scope check; a re-scope refusal no longer names the user and
+  project.
+- **`manager` is seeded** beside `admin`, `member` and `reader` by the release migration. A database
+  that already has a role named `manager` keeps it.
+- **A reader can read and nothing else** in Compute, Network, Image and Identity: every create, update,
+  delete and action answers `403`, and an image's data may no longer be downloaded (`download_image`
+  needs `member`). Block Storage does the same under `actual` only; under `previous` it keeps
+  Gazpacho's defaults, where any role on the project may still write.
+- **A user holding only roles you defined yourself** (none of the four above) is refused, as by
+  upstream's defaults. Assign `reader` or `member` as well.
+- **Operations upstream gives to a manager or an administrator are closed to members.** Compute:
+  `migrate`, `os-migrateLive`, a server's migrations (list, delete, `force_complete`) and
+  `GET /os-migrations` for the caller's own project need `manager`; server diagnostics,
+  `os-availability-zone/detail`, `shelveOffload` and `GET /servers/{id}/migrations/{m}` need `admin`,
+  and so does naming a `host` in a migration. Network: QoS policy and bandwidth-limit rule writes and
+  metering label and rule writes need `manager`; another project's quota show and defaults need
+  `manager`, its details `admin`; agents and IP availability are `admin` (IP availability also the
+  `service` role) — others list nothing and get `404` on a show. Image: metadef namespace writes and
+  the tasks API need `admin`. Block Storage: `os-force_detach`, `GET /v3/qos-specs[/{id}]`,
+  `GET /v3[/{project_id}]/os-services` and a type's access list need `admin` under both values.
+- **Fields have their own rules**, as upstream's: among them a port's `mac_address`, `binding:host_id`
+  and `fixed_ips`, a network's `shared` and `router:external`, a router's `ha`, `distributed` and
+  gateway, subnet-pool and address-scope `shared`, a wildcard RBAC policy, a floating IP's address, an
+  image's `public` or `community` visibility, and a server booted from a zero-disk flavor or on an
+  external network.
+- **`?all_tenants` from a non-administrator is refused** (`403` naming
+  `os_compute_api:servers:index:get_all_tenants` or `…:detail:get_all_tenants`); it used to be
+  ignored. `all_tenants=false` is accepted.
+- **Refusals carry upstream's text**: Block Storage and Compute "Policy doesn't allow <rule> to be
+  performed.", Network "rule:<rule> is disallowed by policy" (a refused show is a bare `404`), Image "You
+  are not authorized to complete <rule> action.", Identity "You are not authorized to perform the
+  requested action: <rule>.". A script matching Lightstack's old texts must match these.
+- **Network's router-interface and trunk-subport actions need `member`** on the router's or trunk's
+  project. Upstream's served stack never checks these rules, so there a reader may call them;
+  Lightstack keeps the rule (constitution register entry 9).
+
+### Identity: what changes with the personas
+
+- A user may no longer update their own user record (`PATCH /v3/users/{id}`): it is administrator-only,
+  as upstream. Password changes stay with `POST /v3/users/{id}/password`.
+- Validating or revoking a token (`GET`, `DELETE /v3/auth/tokens`) needs a caller token in
+  `X-Auth-Token`. A subject token that does not validate answers `404` "Could not find token:
+  requested." (was `401`).
+- A project's or domain's members may show it.
+- `POST /v3/users/{id}/password` answers `401` for a user that does not exist or a malformed id (was
+  `404`), and "The request you have made requires authentication." for a wrong original password; an
+  invalid body answers `400` before the user is looked up.
+- EC2 credentials: under a URL user that does not exist, `GET` and `DELETE` answer `404` "Could not
+  find user: <id>."; a non-administrator's create keeps the `tenant_id` it names (it was replaced by
+  the token's project), and the credential authenticates only while its user holds a role there.
+- `/v3/s3tokens` and `/v3/ec2tokens` need a caller token holding `admin` or `service`, as upstream's
+  `service_or_admin`. Ceph RGW already calls them as its `rgw_keystone_admin_*` user; another caller
+  needs one of the two roles.
+- A credential update's schema `400` reads "Invalid input for field/attribute <field>. Value:
+  <value>. <message>", keystone's validator form, `<field>` the last key of the failing path (`blob`,
+  `credential`); it read "Invalid input for field '<path>': <message>". A mistyped value is written on
+  one line with Python's separators (`{"b": 1, "a": [2, "x"]}`); it was echoed byte for byte.
+- An EC2 credential's `links.self` is absolute, on Identity's base URL; it was a relative path.
+- `POST /v3/services` with a `type` alone succeeds a second time (it answered `500`): the release
+  migration drops the `services` table's unique key on (`type`, `name`), as upstream's table has none.
+  A service without a name has no `name` key (it rendered `""`), and every service body carries
+  `links.self`. A development database created at an earlier state of this release must be recreated.
+- `GET /` on the identity port links `/v3` on the host the request addressed (`LIGHTSTACK_ENDPOINT_HOST`
+  only when it carries none), as every other version document; it named
+  `http://localhost:<port>/v3` whatever the host. Identity's self links name the port it listens on.
+- A password change answers `401` "The account is disabled for user: <id>." for a disabled user, after
+  its original password matched. A password change, and an administrator's `PATCH /v3/users/{id}`
+  setting `password` or `enabled: false`, end every token the user holds, as upstream.
+- An Identity request whose body fails validation answers `400` before the policy (a non-administrator
+  got `403`).
+- `GET /v3/roles?domain_id=…`, `POST /v3/roles` with a `domain_id` and
+  `GET /v3/role_assignments?include_subtree` check `identity:list_domain_roles`,
+  `identity:create_domain_role` and `identity:list_role_assignments_for_tree` (administrators).
+  `include_subtree` without `scope.project.id` answers `400`.
+- A grant naming a missing or malformed role, user and project answers the first in upstream's order:
+  role, user, project (a malformed id was named in path order). Revoking a grant with a malformed user
+  id answers a non-administrator `403`, the rule first, and an administrator `404` for the role
+  assignment.
+- An application credential created with `roles` also carries every role they imply (`member` adds
+  `reader`), and the creator's token must hold each of them, as upstream. One created without `roles`
+  takes the token's roles, which already include them.
+
+### Compute: what changes with the personas
+
+- A non-administrator, manager included, reads `source_node` and `dest_node` as `null` in
+  `/os-migrations` and `/servers/{id}/migrations`.
+- A server create with a zero-disk flavor and an image-backed root disk answers `403` "Only
+  volume-backed servers are allowed for flavors with zero disk." to non-administrators; so do a resize
+  of an image-backed server already on such a flavor onto another and a rebuild of one whose flavor has
+  `disk` 0 (`os_compute_api:servers:create:zero_disk_flavor`). Booting from a volume is unaffected.
+- Resizing an image-backed server from a flavor with disk onto one with `disk` 0 answers `400`
+  "Server disk was unable to be resized because: Resize to zero disk flavor is not allowed." to every
+  caller, administrators included (a member got `403`, an administrator `202`). A resize to a flavor
+  that does not exist answers `400` "Flavor <ref> could not be found." (was `404`).
+- Every server action's body is checked against upstream's schema for that action before the policy
+  and the server lookup: a malformed body answers `400` to every caller (it answered `403` or `404`
+  first). Among the visible effects: `os-resetState` accepts `active` and `error` only, case-sensitive;
+  an empty `addSecurityGroup`/`removeSecurityGroup` name answers the schema's message;
+  `os-getVNCConsole`, `os-getSPICEConsole` and `os-getSerialConsole` need a `type` of their own list
+  and no other key (a VNC request without `type` was served as `novnc`); `createBackup`'s `rotation`
+  and the `host` of `evacuate`, `migrate` and `os-migrateLive` are checked against upstream's
+  patterns; `resize` accepts an integer `flavorRef`.
+- `os-getConsoleOutput` honours `length`: the last `length` lines, `0` an empty output; a value that
+  is not an integer, or below `-1`, answers `400`.
+- `GET /servers` and `/servers/detail` check their query filters before `?all_tenants`:
+  `?all_tenants=1&changes-since=garbage` answers `400` to a non-administrator (it answered `403`).
+- An action refused before its work begins — by its body, the policy, the lookup or the server's
+  state — leaves no `os-instance-actions` record; a failure of the work itself is recorded, as
+  upstream. A refusal a handler made itself, such as the zero-disk rule's, was recorded.
+- `POST /servers/{id}/remote-consoles` below microversion 2.6 answers `404`, as upstream; it was
+  served.
+- A server group delete with an id that is not a UUID answers `404` (it was `500` on PostgreSQL).
+- `POST /servers/{id}/remote-consoles` checks its body against upstream's schema before the server is
+  looked up: a protocol or type outside upstream's list for the requested microversion, a missing or
+  extra key, or a mistyped value answers `400` with upstream's validation message ("Invalid input for
+  field/attribute protocol. Value: foo. 'foo' is not one of […]"). A console this deployment does not
+  serve answers `400` only after the lookup (`404`) and the policy (`403`).
+- A per-server migration id that is not a UUID answers `404` (it was `500` on PostgreSQL). Migration
+  records with empty columns are listed and shown with those values `null`; they were left out of the
+  lists and answered `500` on show.
+- `os-getVNCConsole`, `os-getSPICEConsole`, `os-getRDPConsole` and `os-getSerialConsole` exist at
+  microversions 2.1–2.5 only, as upstream; later microversions use `POST /servers/{id}/remote-consoles`.
+  A request without a microversion header is served at the maximum, so it gets `404` too (raw `curl`,
+  scripts that never send one); send `X-OpenStack-Nova-API-Version: 2.5` to keep the old action.
+- `os-resetNetwork` is gone: `400` "There is no such action: os-resetNetwork".
+- Every Compute request body is checked against upstream's schema before the policy and the lookup —
+  server create and update, metadata, tags, flavors and extra specs, key pairs, server groups,
+  volume and interface attachments, quota-set updates, aggregates, and the flavor, aggregate and
+  migration actions — so a malformed body is `400` with Nova's validator text for every caller (it
+  answered `403`, `404` or "invalid request body"). Values the schemas allow are accepted where the
+  handlers refused them: numeric strings in quota sets and flavors, string booleans. A quota-set
+  update naming an unknown key answers `400`; it was stored. Interface attach takes upstream's
+  `fixed_ips: [{"ip_address": …}]`; the Lightstack-only `fixed_ip` answers `400`. A rule on a server
+  group whose policy is not `anti-affinity` answers "Only anti-affinity policy supports rules.".
+- The server listings check their query (`name` and `ip` as regular expressions, `changes-since` as a
+  time) before the `servers:index`/`servers:detail` rule: "Invalid input for query parameters name.
+  Value: (. '(' is not a 'regex'"; it read "Invalid field value". An `all_tenants` or `locked` value
+  that is not a boolean answers `400` "Invalid input received: Unrecognized value '<v>', acceptable
+  values are: …"; it was read as false.
+- A non-administrator's listing honours `locked` from microversion 2.73 and `user_id`, `key_name`,
+  `task_state`, `power_state` from 2.83, as upstream; they were ignored at every microversion.
+- `createBackup` honours `rotation` (`0` keeps none); every backup kept 7.
+- `createImage`, `createBackup` and `rebuild` check `metadata` (keys
+  `^[a-zA-Z0-9-_:. ]{1,255}$`, string values up to 255 characters) and rebuild's `description`,
+  `hostname`, `key_name`, `user_data` and `trusted_image_certificates` as upstream; a snapshot's
+  metadata is stored in the image's properties (it was lost).
+- A numeric string under a schema's `minimum` or `maximum` is refused (`{"length": "-2"}` answers
+  `400`), and an integral number such as `10.0` counts as an integer, as Nova's validator.
+- `os-getConsoleOutput` strips control characters other than tab and newline, as upstream.
+- Server groups, migrations, aggregates and a deleted server's action history are found by any form
+  of their UUID (upper case, braced, `urn:uuid:`); they answered `404`, or `500` on PostgreSQL.
+
+### Network: what changes with the personas
+
+- A port's `mac_address` is honoured on create and update; it was ignored and a MAC generated.
+  Every form netaddr parses is accepted (`aa:bb:cc:dd:ee:ff`, `aa-bb-cc-dd-ee-ff`, `a:b:c:d:e:f`,
+  `aabb.ccdd.eeff`, `aabbcc:ddeeff`, twelve bare hex digits, …) and stored as `aa:bb:cc:dd:ee:ff`.
+  Refusals: `400` for an invalid MAC, `403` by its rule, `409` `MacAddressInUse`, `PortBound` or
+  `UnsupportedPortDeviceOwner`.
+- A caller holding the `service` role reaches every project's Networking resources wherever
+  upstream's rules grant `service` — shows, updates, and the network, subnet and port lists — and may
+  name `project_id` on a create, as an administrator may; it reached its own project's only. Its
+  other lists (routers, floating IPs, security groups, QoS policies, …) keep only what their rule
+  grants it, as upstream's. What upstream decides on the administrator alone (another project's
+  auto-allocated topology, for one) stays the administrator's.
+- Associating a floating IP with a port the caller can read but another project owns answers `400`
+  "Bad floatingip request: Cannot process floating IP association with Port <id>, since that port is
+  owned by a different project." (it answered `404`); a port the caller cannot read stays `404`.
+- `GET /v2.0/ports?mac_address=` finds a port by any MAC form netaddr parses, as the port's own
+  `mac_address`; an invalid MAC's refusal quotes the converted value (`'ff:ff:ff:ff:ff:ff'`).
+- A security-group listing naming `project_id` ensures that project's `default` group for a caller
+  passing `create_default_security_group` (administrator, `service`, or a reader of that project), as
+  upstream; a service ensured its own project's.
+- An administrator naming `project_id` on a create may write it in any form a UUID parses from
+  (braced, `urn:uuid:`, without dashes); it is stored canonical.
+- An id that is not a UUID answers `404` on PostgreSQL for a bandwidth-limit rule, an address scope
+  show, a QoS policy show and a port forwarding show; it answered `500`.
+- A port's `binding:host_id` is honoured on create and update for an administrator or the `service`
+  role. A host that is not a Lightstack node is stored; the port reports `binding:vif_type`
+  `binding_failed` and status `DOWN`, and no node applies its firewall until the host becomes a node.
+  `binding:vif_type` (`unbound`, `bridge`, `binding_failed`) is shown to administrators and the
+  `service` role, and `GET /v2.0/ports?status=` filters on the reported status.
+- `allowed_address_pairs` answers `400` "Unrecognized attribute(s) 'allowed_address_pairs'"; it was
+  silently dropped. The extension is not advertised.
+- A router's `ha` and `distributed` are administrator-only on create and hidden from others' reads.
+- An update or delete of a resource the caller can read but not change — another project's shared or
+  external network, a subnet on one, a shared QoS policy, address scope or subnet pool, another
+  project's port on the caller's network — answers `403 PolicyNotAuthorized` "rule:<action> is
+  disallowed by policy", not `404`. A network's owner may delete another project's port on it.
+- Another project's shared address scopes are listed and shown.
+- Another project's shared metering label, and its rules, are no longer listed to non-administrators;
+  its show answers `404 MeteringLabelNotFound`.
+- A missing QoS bandwidth-limit rule answers `QosRuleNotFound`.
+- `…/auto-allocated-topology/{project_id}` acts on the project it names; it used to act on the
+  caller's own whatever the path said. Naming another project is an administrator's (`403`
+  `NotAuthorized` for anyone else), and the project must exist (`400` "invalid project_id"). `None`
+  names the caller's own project, as upstream.
+- An RBAC policy's `target_tenant` must be a project id or `*`; anything else answers `400`
+  `InvalidInput`. A wildcard policy is stored on PostgreSQL now (it answered `500`): the release
+  migration makes `rbac_policies.target_tenant` a `varchar(255)`. On SQLite it gains the same
+  255-character limit. A development database created at an earlier state of this release must be
+  recreated.
+
+### Image: what changes with the personas
+
+- Only an administrator makes an image `public`, on create or `PATCH` (`403` `publicize_image`);
+  `community` needs `member` of the image's owner (`403` `communitize_image`). A visibility refusal
+  answers `403`, never `404`.
+- `POST /v2/images` accepts `owner`: an administrator creates the image for that project; anyone else
+  naming another project answers `403` "You are not permitted to create images owned by '<owner>'";
+  an administrator's `owner` that is not a project id answers `400`. A non-administrator's
+  `PATCH` of `/owner` answers `403` "Owner can't be updated by non admin." whatever the value.
+  An `owner` of `null` creates an ownerless image for an administrator (it was owned by the caller's
+  project) and answers anyone else `403` "…owned by 'None'"; an administrator's `PATCH` setting
+  `/owner` to `null` makes the image ownerless (it answered `400`).
+- `GET /v2/images`, `POST /v2/images` and `POST /v2/metadefs/namespaces` check the query or body
+  before the policy: an invalid one answers `400`, not `403` — an `owner` over 255 characters
+  included.
+- Image bodies render `owner` in create, list and show (`null` for none), and the image schema lists
+  it; list entries also carry `checksum`.
+- A private image without an owner is hidden from non-administrators: show, download and writes
+  answer `404`, and Compute and Block Storage refuse to boot a server or create a volume from it.
+- `deactivate` acts on an `active` image only and `reactivate` on a `deactivated` one only. An image
+  already in the target status answers `204` with nothing changed; any other status `403` "Not
+  allowed to deactivate image in status '<status>'" (or `reactivate`). Both set the status from any
+  status before, so reactivating a `queued` image made it `active` without data.
+- Image members: a create without `member` answers `400` "Member to be added not specified", an
+  empty or `null` one `400` "Member can't be empty", a member already added `409` "Member <m> is
+  duplicated for image <id>" (it answered `500`). An update without `status` answers `400` before the
+  lookup; an invalid status answers `400` only after the policy, as upstream (it came first).
+- A refused metadef namespace list or resource-type list answers a bare `404`, as upstream; it
+  answered `403`.
+- A metadef namespace created without `owner` belongs to the caller's project (it stored `""`). An
+  update that omits `visibility` sets it `private`, and one that omits `owner` sets the caller's
+  project. A `visibility` other than `public` or `private` answers `400` before the policy. A
+  resource-type association without a `prefix` renders none (it rendered `""`).
+- A metadef namespace show of a missing namespace answers "Metadata definition namespace=<ns> was not
+  found.", as upstream.
+- `DELETE /v2/images/{id}/tags/{tag}` of a tag the image does not carry answers `404` (was `204`).
+- An administrator may download a deactivated image (it answered `409`); others still get `403`.
+- A non-administrator lists only their own and public metadef namespaces; another project's private
+  namespace answers `404` "Namespace <ns> not found" to `PUT` and `DELETE`.
+- Deleting a `protected` metadef namespace answers `403` "Metadata definition namespace <ns> is
+  protected and cannot be deleted.", administrators included; it was deleted.
+- `PUT /v2/metadefs/namespaces/{ns}` requires `namespace` (`400` "Provided object does not match
+  schema 'namespace': 'namespace' is a required property", before the lookup) and renames the
+  namespace to it, its resource-type associations with it; a name already taken answers `409`
+  "Invalid update. It would result in a duplicate metadata definition namespace with the same name of
+  <name>". The field used to be ignored.
+- The metadef namespace list renders each namespace's `resource_type_associations`.
+- An image member is found whatever the case and dashes of its id in the path (`GET`, `PUT`,
+  `DELETE …/members/{member_id}`), as the member list already matched; it answered `404`.
+
+### Action routes: upstream's `400`s
+
+Every Compute and Block Storage `…/action` route reads the body as upstream's dispatcher does, before
+the resource is looked up and before any policy. A body that is not JSON, or whose length is not 1
+(`{}`, two keys, `[]`), answers `400` "Malformed request body". A one-element array, a one-character
+string, a number, `true`, `false` or `null` answers `404` "The resource could not be found.". A key the
+route does not serve answers `400` "There is no such action: <key>"; Block Storage adds ". Verify the
+request body and Content-Type header and try again." Block Storage answers an empty body, or one sent
+without a Content-Type, with that text for the key `None`. The old texts ("invalid request body",
+"unknown action", "exactly one action per request") are gone.
+
+### Compute, Block Storage and Identity: request bodies over 114688 bytes
+
+Every Compute, Block Storage and Identity request whose body is larger than 114688 bytes (112 KiB,
+oslo's `max_request_body_size` default) answers `413`, as upstream's `sizelimit` filter does. A
+`Content-Length` over the limit is refused before authentication, with "Request is too large. Larger
+than max_request_body_size (%s).", the `%s` literal as upstream's reaches clients. A body without one
+is refused when it is read, after authentication — a request without a valid token answers `401` —
+with "Request is too large. Larger than 114688."; Identity's routes that need no token
+(`POST /v3/auth/tokens`, the password change) read it at once. Before, no body had a limit.
+
+### Block Storage: paths, bodies and quota
+
+- **Removed**, under both values: `PATCH /v3[/{project_id}]/volumes/{id}` and `…/snapshots/{id}` (use
+  `PUT`), and the eight `/v3[/{project_id}]/quota-sets/…` routes (use `os-quota-sets`). They answer
+  `404`. Block Storage never answers `405`: a method a served path does not route answers `404`
+  `itemNotFound`.
+- **Restore moved** to `POST /v3/backups/{id}/restore`, upstream's path. `{"restore": …}` on
+  `…/backups/{id}/action` answers `400` "There is no such action: restore. …"; that route serves no
+  keys. The body is checked before the backup is looked up, as upstream's schema checks it: an unknown
+  key, a wrong type, a `name` over 255 characters or a `volume_id` that is not a UUID answers `400`
+  (a non-UUID id answered `404`, a non-string one was ignored). The answer adds `volume_name`; a new
+  volume restored without a name is called `restore_backup_<backup id>` (was `restored-from-<8>`).
+  Restore checks what upstream checks, `400`: "Invalid backup: Backup status must be available",
+  "Invalid volume: Volume to be restored to must be available", "Invalid volume: volume size <n> is
+  too small to restore backup of size <m>.".
+- **Added**: `PUT /v3/{project_id}/volumes/{id}` (only the flat path was served) and
+  `PUT /v3[/{project_id}]/snapshots/{id}/metadata`, which replaces a snapshot's metadata.
+- **Snapshot metadata** follows Gazpacho:
+  - `POST …/snapshots/{id}/metadata` merges into the stored metadata; it replaced all of it before. To
+    replace all, use the new `PUT …/metadata`.
+  - Bodies are checked against upstream's schema: keys `^[a-zA-Z0-9-_:. ]{1,255}$` (no `/`), string
+    values of at most 255 characters, `meta` with exactly one key. A refused body answers `400` with
+    upstream's message and changes nothing (a 256-character key answered `500`; `POST {}` wiped the
+    metadata).
+  - `PUT …/metadata/{key}` whose `meta` does not name the URL's key answers `400` "Request body and
+    URI mismatch".
+  - `DELETE …/metadata/{key}` answers `200` (was `204`). A key the snapshot does not hold answers
+    `404` "Snapshot <id> has no metadata with key <key>." on `GET` and `DELETE`.
+- **Quota**: a request that would push a resource's usage above `2147483647` answers `413` "Quota usage
+  would overflow for resources: […]", unlimited quotas included; a server booted from a new volume answers it
+  with Compute's quota refusal (`403`), not `503`. A volume create's `size` or `os-extend`'s `new_size` above
+  `2147483647` answers `400` "Invalid input for field/attribute <field>. Value: <value>. <value> is greater than the
+  maximum of 2147483647" before any quota is read. Every Block Storage quota refusal carries `Retry-After: 0`, as
+  upstream's.
+- **Message and time formats**: a `400` quotes unexpected keys as Python does (`'force' was
+  unexpected`, was `"force"`) and a value in JSON on one line with Python's separators
+  (`{"x": 1, "a": 2}`); a string value appears bare, as Python's `str` prints it (`Value: abc.`, was
+  `Value: "abc".`). Backup, group and transfer bodies and the manage answers write `created_at` and
+  `updated_at` as `2026-12-22T12:03:13.000000`, as the volume and snapshot bodies do (they carried an
+  offset or `Z`). Every Block Storage time is in UTC, whatever the host's zone.
+- **A volume's `404`** reads "Volume <ref> could not be found." on every route, `<ref>` as the
+  request named it; it read "volume could not be found." or "target volume could not be found." on
+  some.
+- **Administrators** reach any project's resource by id, as upstream: the volume actions and
+  `PUT`, snapshot `PUT` and `os-reset_status`, a snapshot, backup or transfer created from another
+  project's volume, backup show, restore and delete, group show, `PUT` and delete, transfer show and
+  delete, snapshot manage, QoS spec show, update and delete, and the volume and snapshot metadata
+  routes. These answered `404`, `500` or `202` with nothing changed. A snapshot, backup or new volume
+  an administrator creates this way belongs to the administrator's own project. QoS specs belong to
+  the deployment, as upstream's: the list holds every spec (it held the caller's project's).
+- **Volume types named by a request**: a create or `os-retype` naming a type that does not exist,
+  or a private type the caller was not granted, answers `404` "Volume type with name <name> could not
+  be found." or "Volume type <id> could not be found."; `os-retype` created a public type of that
+  name, and a create stored any name. A type named by id is stored and shown by its name.
+- `os-vol-host-attr:host` is shown to administrators only. A type's extra specs are filtered for
+  non-administrators to the user-visible set (`RESKEY:availability_zones`, `multiattach`,
+  `replication_enabled`) in type bodies and `GET …/extra_specs`; `GET …/extra_specs/{key}` of another
+  key answers `404`.
+- The version documents (`GET /`, `GET /v3`) carry `updated` `2023-08-31T00:00:00Z`, upstream's
+  (was `2021-04-07T00:00:00Z`).
+- `os-extend` past the project's `per_volume_gigabytes` answers `413`.
+- `DELETE …/volumes/{id}/metadata/{key}` answers `200` (was `204`). A key the volume does not hold
+  answers `404` "Volume <id> has no metadata with key <key>." on `GET` and `DELETE`.
+- An id that is not a UUID answers `404` on PostgreSQL on the volume, snapshot, backup, group,
+  transfer and QoS spec routes by id; it answered `500`.
+- `POST …/volumes/{id}/metadata` and `POST …/types/{id}/extra_specs` merge into the stored values; they
+  replaced them. The metadata create answers the volume's whole metadata.
+- A volume create's `metadata` is stored with the volume and shown in the answer; it was dropped.
+- **Private volume types** are visible only to administrators and to projects granted access, in the
+  type list and on every route naming a type by id; any other id answers `404` "Volume type <id> could
+  not be found.". An administrator's `GET /v3/types` follows upstream's `is_public`: absent or true,
+  public types and those granted to the administrator's project; false, private types; `none`, every
+  type; any other value `400` "Invalid is_public filter [<value>]".
+- Volume create accepts `size` as a string of digits and `image_id` as an alias of `imageRef`. A `size`
+  or `os-extend` body that breaks upstream's schema answers upstream's jsonschema `400` before the
+  lookup and the policy; "invalid size format", "volume size must be at least 1 GB", "invalid request
+  body" and "os-extend must be an object" are gone. A create without a size answers "Invalid input
+  received: Volume size 'None' must be an integer and greater than 0".
+- `PUT /v3/types/{id}` no longer returns `os-volume-type-access:is_public`; `GET /v3/types/default`
+  includes `extra_specs` for callers allowed to see them.
+- Refusals name `volume:create_from_image` and `volume:extend_attached_volume` where upstream does.
+- `DELETE /v3/types/{id}/extra_specs/{key}` answers `202` (was `204`), as upstream. An `os-extend` to a
+  size not larger than the volume's answers `400` "Invalid input received: New size for extend must be
+  greater than current size. (current: <size>, extended: <new_size>)."
+- A database failure in a by-id lookup answers `500`, not `404`.
+- A volume or snapshot create that failed and could not remove its own row no longer stays `creating`
+  until a restart: the same process removes it, and its backing, within a minute. Nothing to do.
+- `DELETE` of a volume or a snapshot answers `202` (was `204`), as upstream.
+- Snapshot, backup, group and transfer `404`s name the id ("Snapshot <id> could not be found."); a QoS
+  spec's reads "No such QoS spec <id>.". A path id in a urn or braced UUID form answers `404`;
+  `os-attach`'s `instance_uuid` accepts any UUID form.
+- `os-reset_status` on a volume or snapshot checks the status against upstream's list before the
+  lookup (`400` "Volume status: <s> is invalid, valid statuses are: (…)."), stores it lowercased,
+  refuses `deleting`, and refuses `in-use` for a volume without an attachment; it stored any string.
+- Volume metadata — a create's `metadata`, `POST …/metadata` and `PUT …/metadata/{key}` — is checked
+  against upstream's schema before the lookup: keys `^[a-zA-Z0-9-_:. /]{1,255}$`, string values up to
+  255 characters (a long key answered `500`; empty or mis-patterned keys were stored). A key update
+  whose body does not name the URI's key answers "Request body and URI mismatch".
+- A size above `per_volume_gigabytes` (create, extend, transfer accept) answers "Requested volume size
+  <n>G is larger than maximum allowed limit <m>G." (status `413` unchanged).

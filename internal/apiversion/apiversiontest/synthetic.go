@@ -20,13 +20,13 @@ func Synthetic() apiversion.Release {
 			Version:    apiversion.Version{ID: "v2.0", Status: "SUPPORTED"},
 			Extensions: []string{"router", "quotas"},
 		},
-		BlockStorage: apiversion.Version{
+		BlockStorage: apiversion.BlockStorage{Version: apiversion.Version{
 			ID:      "v3.0",
 			Status:  "SUPPORTED",
 			Min:     apiversion.Microversion{Major: 3, Minor: 5},
 			Max:     apiversion.Microversion{Major: 3, Minor: 60},
 			Updated: "2030-01-01T00:00:00Z",
-		},
+		}},
 		// CURRENT not first, and neither id one a real entry lists first or as CURRENT: a handler
 		// that reads the first entry, or a hard-coded id, fails the synthetic run.
 		Image: apiversion.Image{Versions: []apiversion.Version{

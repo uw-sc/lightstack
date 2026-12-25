@@ -1,7 +1,7 @@
 package nova
 
 import (
-	"math"
+	"fmt"
 	"net/http"
 
 	"github.com/cobaltcore-dev/lightstack/internal/common"
@@ -11,63 +11,37 @@ import (
 	"github.com/rs/zerolog/log"
 )
 
-// CreateFlavor handles POST /v2.1/flavors
+// CreateFlavor handles POST /v2.1/flavors. The route has checked the body against upstream's schema
+// (flavorCreateSchema): a name, ram and vcpus from 1, disk and ephemeral from 0, each at most
+// 2147483647, an integer or a string of digits, and is_public a boolean or its string forms.
 func (svc *Service) CreateFlavor(c *gin.Context) {
-	// Admin-only: the flavor catalog is a shared,
-	// deployment-wide resource — members must not create, delete, or
-	// re-scope it (upstream: admin_api for all flavor management).
-	if !common.RequireAdmin(c, "flavor-create") {
-		return
-	}
-
 	var req struct {
 		Flavor struct {
-			Name      string `json:"name" binding:"required"`
-			RAM       int    `json:"ram" binding:"required"`
-			VCPUs     int    `json:"vcpus" binding:"required"`
-			Disk      *int   `json:"disk" binding:"required"`
-			Ephemeral int    `json:"OS-FLV-EXT-DATA:ephemeral"`
-			IsPublic  *bool  `json:"os-flavor-access:is_public"`
-		} `json:"flavor" binding:"required"`
+			Name      string `json:"name"`
+			RAM       any    `json:"ram"`
+			VCPUs     any    `json:"vcpus"`
+			Disk      any    `json:"disk"`
+			Ephemeral any    `json:"OS-FLV-EXT-DATA:ephemeral"`
+			IsPublic  any    `json:"os-flavor-access:is_public"`
+		} `json:"flavor"`
 	}
-
-	if err := c.ShouldBindJSON(&req); err != nil {
-		common.SendError(c, common.NewBadRequestError("invalid request body"))
-		return
-	}
-
-	// Flamingo's flavor schema uses signed 32-bit values. RAM/vCPUs must be
-	// positive; zero root disk is valid for a server booted from a volume.
-	if req.Flavor.RAM < 1 || req.Flavor.RAM > math.MaxInt32 {
-		common.SendError(c, common.NewBadRequestError("RAM must be between 1 and 2147483647 MB"))
-		return
-	}
-	if req.Flavor.VCPUs < 1 || req.Flavor.VCPUs > math.MaxInt32 {
-		common.SendError(c, common.NewBadRequestError("VCPUs must be between 1 and 2147483647"))
-		return
-	}
-	if *req.Flavor.Disk < 0 || *req.Flavor.Disk > math.MaxInt32 {
-		common.SendError(c, common.NewBadRequestError("Disk must be between 0 and 2147483647 GB"))
-		return
-	}
-	if req.Flavor.Ephemeral < 0 || req.Flavor.Ephemeral > math.MaxInt32 {
-		common.SendError(c, common.NewBadRequestError("Ephemeral disk must be between 0 and 2147483647 GB"))
-		return
+	_ = c.ShouldBindJSON(&req)
+	ram, _ := schemaInt(req.Flavor.RAM)
+	vcpus, _ := schemaInt(req.Flavor.VCPUs)
+	disk, _ := schemaInt(req.Flavor.Disk)
+	ephemeral, _ := schemaInt(req.Flavor.Ephemeral)
+	isPublic := true // public unless the request says otherwise
+	if req.Flavor.IsPublic != nil {
+		isPublic, _ = common.ParseQueryBool(fmt.Sprint(req.Flavor.IsPublic))
 	}
 
 	flavorID := uuid.New().String()
 	ctx := c.Request.Context()
 
-	// Default to public flavor if not specified
-	isPublic := true
-	if req.Flavor.IsPublic != nil {
-		isPublic = *req.Flavor.IsPublic
-	}
-
 	_, err := svc.pool.Exec(ctx,
 		`INSERT INTO flavors (id, name, vcpus, ram_mb, disk_gb, is_public)
 		 VALUES ($1, $2, $3, $4, $5, $6)`,
-		flavorID, req.Flavor.Name, req.Flavor.VCPUs, req.Flavor.RAM, *req.Flavor.Disk, isPublic,
+		flavorID, req.Flavor.Name, vcpus, ram, disk, isPublic,
 	)
 	if err != nil {
 		// Check for unique constraint violation (duplicate name)
@@ -89,10 +63,10 @@ func (svc *Service) CreateFlavor(c *gin.Context) {
 		"flavor": gin.H{
 			"id":                         flavorID,
 			"name":                       req.Flavor.Name,
-			"vcpus":                      req.Flavor.VCPUs,
-			"ram":                        req.Flavor.RAM,
-			"disk":                       *req.Flavor.Disk,
-			"OS-FLV-EXT-DATA:ephemeral":  req.Flavor.Ephemeral,
+			"vcpus":                      vcpus,
+			"ram":                        ram,
+			"disk":                       disk,
+			"OS-FLV-EXT-DATA:ephemeral":  ephemeral,
 			"OS-FLV-DISABLED:disabled":   false,
 			"os-flavor-access:is_public": isPublic,
 			"rxtx_factor":                1.0,
@@ -103,13 +77,6 @@ func (svc *Service) CreateFlavor(c *gin.Context) {
 
 // DeleteFlavor handles DELETE /v2.1/flavors/:id
 func (svc *Service) DeleteFlavor(c *gin.Context) {
-	// Admin-only: the flavor catalog is a shared,
-	// deployment-wide resource — members must not create, delete, or
-	// re-scope it (upstream: admin_api for all flavor management).
-	if !common.RequireAdmin(c, "flavor-delete") {
-		return
-	}
-
 	flavorID := c.Param("id")
 	ctx := c.Request.Context()
 
@@ -173,26 +140,16 @@ func (svc *Service) GetFlavorExtraSpecs(c *gin.Context) {
 
 // CreateFlavorExtraSpecs handles POST /v2.1/flavors/:id/os-extra_specs
 func (svc *Service) CreateFlavorExtraSpecs(c *gin.Context) {
-	// Admin-only: the flavor catalog is a shared,
-	// deployment-wide resource — members must not create, delete, or
-	// re-scope it (upstream: admin_api for all flavor management).
-	if !common.RequireAdmin(c, "flavor-extra-specs-create") {
-		return
-	}
-
 	flavorID := c.Param("id")
 
+	// The route has checked the body against upstream's schema (extraSpecsCreateSchema): extra specs
+	// of string or number values, which are stored as strings, as upstream stores them.
 	var req struct {
-		ExtraSpecs map[string]string `json:"extra_specs" binding:"required"`
+		ExtraSpecs map[string]any `json:"extra_specs"`
 	}
-
-	if err := c.ShouldBindJSON(&req); err != nil {
-		common.SendError(c, common.NewBadRequestError("invalid request body"))
-		return
-	}
-
-	// Insert or update extra specs
-	for key, value := range req.ExtraSpecs {
+	_ = c.ShouldBindJSON(&req)
+	specs := extraSpecStrings(req.ExtraSpecs)
+	for key, value := range specs {
 		_, err := svc.pool.Exec(c.Request.Context(),
 			`INSERT INTO flavor_extra_specs (flavor_id, key, value)
 			 VALUES ($1, $2, $3)
@@ -206,7 +163,17 @@ func (svc *Service) CreateFlavorExtraSpecs(c *gin.Context) {
 		}
 	}
 
-	c.JSON(http.StatusOK, gin.H{"extra_specs": req.ExtraSpecs})
+	c.JSON(http.StatusOK, gin.H{"extra_specs": specs})
+}
+
+// extraSpecStrings are extra specs as stored and answered: each value a string, a number as the
+// client wrote it.
+func extraSpecStrings(specs map[string]any) map[string]string {
+	out := make(map[string]string, len(specs))
+	for key, value := range specs {
+		out[key] = fmt.Sprint(value)
+	}
+	return out
 }
 
 // GetFlavorExtraSpecKey handles GET /v2.1/flavors/:id/os-extra_specs/:key
@@ -230,24 +197,14 @@ func (svc *Service) GetFlavorExtraSpecKey(c *gin.Context) {
 
 // UpdateFlavorExtraSpecKey handles PUT /v2.1/flavors/:id/os-extra_specs/:key
 func (svc *Service) UpdateFlavorExtraSpecKey(c *gin.Context) {
-	// Admin-only: the flavor catalog is a shared,
-	// deployment-wide resource — members must not create, delete, or
-	// re-scope it (upstream: admin_api for all flavor management).
-	if !common.RequireAdmin(c, "flavor-extra-specs-update") {
-		return
-	}
-
 	flavorID := c.Param("id")
 	key := c.Param("key")
 
-	var req map[string]string
-	if err := c.ShouldBindJSON(&req); err != nil {
-		common.SendError(c, common.NewBadRequestError("invalid request body"))
-		return
-	}
-
-	// Extract value for the specific key
-	value, ok := req[key]
+	// The route has checked the body against upstream's schema (extraSpecUpdateSchema): one extra
+	// spec, a string or a number.
+	var req map[string]any
+	_ = c.ShouldBindJSON(&req)
+	value, ok := extraSpecStrings(req)[key]
 	if !ok {
 		common.SendError(c, common.NewBadRequestError("Key in URL must match key in request body"))
 		return
@@ -271,13 +228,6 @@ func (svc *Service) UpdateFlavorExtraSpecKey(c *gin.Context) {
 
 // DeleteFlavorExtraSpecKey handles DELETE /v2.1/flavors/:id/os-extra_specs/:key
 func (svc *Service) DeleteFlavorExtraSpecKey(c *gin.Context) {
-	// Admin-only: the flavor catalog is a shared,
-	// deployment-wide resource — members must not create, delete, or
-	// re-scope it (upstream: admin_api for all flavor management).
-	if !common.RequireAdmin(c, "flavor-extra-specs-delete") {
-		return
-	}
-
 	flavorID := c.Param("id")
 	key := c.Param("key")
 
@@ -301,87 +251,61 @@ func (svc *Service) DeleteFlavorExtraSpecKey(c *gin.Context) {
 }
 
 // FlavorAction handles POST /v2.1/flavors/:id/action
+//
+// The route has answered a body naming no action, several or an unknown one 400, as upstream's
+// dispatcher does. The action's value is checked against its schema next, then its rule, on the
+// caller's project, before the flavor is touched (flavor_access.py).
 func (svc *Service) FlavorAction(c *gin.Context) {
-	// Admin-only: the flavor catalog is a shared,
-	// deployment-wide resource — members must not create, delete, or
-	// re-scope it (upstream: admin_api for all flavor management).
-	if !common.RequireAdmin(c, "flavor-access-modify") {
+	action, value, ok := checkedAction(c, flavorActionSchemas)
+	if !ok || !svc.authorize(c, common.CallerTarget(c)) {
 		return
 	}
+	access, _ := value.(map[string]any)
+	tenantID, _ := access["tenant"].(string)
+	if action == "addTenantAccess" {
+		svc.addTenantAccess(c, c.Param("id"), tenantID)
+	} else {
+		svc.removeTenantAccess(c, c.Param("id"), tenantID)
+	}
+}
 
-	flavorID := c.Param("id")
-
-	var req map[string]any
-	if err := c.ShouldBindJSON(&req); err != nil {
-		common.SendError(c, common.NewBadRequestError("invalid request body"))
+// addTenantAccess answers addTenantAccess: tenantID may use flavorID.
+func (svc *Service) addTenantAccess(c *gin.Context, flavorID, tenantID string) {
+	_, err := svc.pool.Exec(c.Request.Context(),
+		`INSERT INTO flavor_access (flavor_id, project_id)
+		 VALUES ($1, $2)
+		 ON CONFLICT (flavor_id, project_id) DO NOTHING`,
+		flavorID, tenantID,
+	)
+	if err != nil {
+		log.Error().Err(err).Str("operation", "add_tenant_access").Msg("database error")
+		common.SendError(c, common.NewInternalServerError("failed to add tenant access"))
 		return
 	}
+	c.JSON(http.StatusOK, gin.H{
+		"flavor_access": gin.H{
+			"flavor_id": flavorID,
+			"tenant_id": tenantID,
+		},
+	})
+}
 
-	// Handle addTenantAccess action
-	if addAccess, ok := req["addTenantAccess"].(map[string]any); ok {
-		tenantID, ok := addAccess["tenant"].(string)
-		if !ok {
-			common.SendError(c, common.NewBadRequestError("tenant is required"))
-			return
-		}
-
-		_, err := svc.pool.Exec(c.Request.Context(),
-			`INSERT INTO flavor_access (flavor_id, project_id)
-			 VALUES ($1, $2)
-			 ON CONFLICT (flavor_id, project_id) DO NOTHING`,
-			flavorID, tenantID,
-		)
-
-		if err != nil {
-			log.Error().Err(err).Str("operation", "add_tenant_access").Msg("database error")
-			common.SendError(c, common.NewInternalServerError("failed to add tenant access"))
-			return
-		}
-
-		c.JSON(http.StatusOK, gin.H{
-			"flavor_access": gin.H{
-				"flavor_id": flavorID,
-				"tenant_id": tenantID,
-			},
-		})
+// removeTenantAccess answers removeTenantAccess: tenantID may no longer use flavorID.
+func (svc *Service) removeTenantAccess(c *gin.Context, flavorID, tenantID string) {
+	_, err := svc.pool.Exec(c.Request.Context(),
+		"DELETE FROM flavor_access WHERE flavor_id = $1 AND project_id = $2",
+		flavorID, tenantID,
+	)
+	if err != nil {
+		log.Error().Err(err).Str("operation", "remove_tenant_access").Msg("database error")
+		common.SendError(c, common.NewInternalServerError("failed to remove tenant access"))
 		return
 	}
-
-	// Handle removeTenantAccess action
-	if removeAccess, ok := req["removeTenantAccess"].(map[string]any); ok {
-		tenantID, ok := removeAccess["tenant"].(string)
-		if !ok {
-			common.SendError(c, common.NewBadRequestError("tenant is required"))
-			return
-		}
-
-		_, err := svc.pool.Exec(c.Request.Context(),
-			"DELETE FROM flavor_access WHERE flavor_id = $1 AND project_id = $2",
-			flavorID, tenantID,
-		)
-
-		if err != nil {
-			log.Error().Err(err).Str("operation", "remove_tenant_access").Msg("database error")
-			common.SendError(c, common.NewInternalServerError("failed to remove tenant access"))
-			return
-		}
-
-		c.Status(http.StatusOK)
-		return
-	}
-
-	common.SendError(c, common.NewBadRequestError("Unknown action"))
+	c.Status(http.StatusOK)
 }
 
 // GetFlavorAccess handles GET /v2.1/flavors/:id/os-flavor-access
 func (svc *Service) GetFlavorAccess(c *gin.Context) {
-	// Admin-only: the flavor catalog is a shared,
-	// deployment-wide resource — members must not create, delete, or
-	// re-scope it (upstream: admin_api for all flavor management).
-	if !common.RequireAdmin(c, "flavor-access-list") {
-		return
-	}
-
 	flavorID := c.Param("id")
 
 	rows, err := svc.pool.Query(c.Request.Context(),

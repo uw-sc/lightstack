@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cobaltcore-dev/lightstack/internal/common/policytest"
 	"github.com/cobaltcore-dev/lightstack/internal/neutron"
 	"github.com/cobaltcore-dev/lightstack/pkg/hypervisor"
 	"github.com/cobaltcore-dev/lightstack/pkg/paths"
@@ -155,7 +156,7 @@ func (f *fakeNeutron) RefreshPortFilters(_ context.Context, portIDs, _ []string)
 }
 
 func (f *fakeNeutron) AllocatePortForInstance(_ context.Context, req neutron.InstancePort) (any, error) {
-	networkID, groups, copyFrom, admin := req.NetworkID, req.SecurityGroupIDs, req.CopyGroupsFrom, req.Admin
+	networkID, groups, copyFrom, admin := req.NetworkID, req.SecurityGroupIDs, req.CopyGroupsFrom, req.MayAttachExternal
 	f.mu.Lock()
 	f.allocAdmin = append(f.allocAdmin, admin)
 	f.allocs = append(f.allocs, allocCall{networkID: networkID, groups: append([]string(nil), groups...), copyFrom: copyFrom})
@@ -233,9 +234,7 @@ func newBootService(t *testing.T, neutron NeutronService) (*Service, *gin.Engine
 		if u := c.GetHeader("X-Test-User"); u != "" {
 			c.Set("user_id", u)
 		}
-		if roles := c.GetHeader("X-Test-Roles"); roles != "" {
-			c.Set("roles", strings.Split(roles, ","))
-		}
+		c.Set("roles", policytest.HeaderRoles(c))
 	})
 	svc.RegisterRoutes(&r.RouterGroup)
 	return svc, r

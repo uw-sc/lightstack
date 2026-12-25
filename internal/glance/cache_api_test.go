@@ -72,10 +72,10 @@ func TestCacheAPIAtUpstreamPaths(t *testing.T) {
 
 			t.Run("list", func(t *testing.T) {
 				id := cacheImage(t, "active", "public", 42, &at)
-				if code, _ := doReq(r, http.MethodGet, "/cache", memberHdr()); code != http.StatusForbidden {
+				if code, _ := doReq(r, http.MethodGet, "/v2/cache", memberHdr()); code != http.StatusForbidden {
 					t.Errorf("member list = %d; want 403", code)
 				}
-				code, body := doReq(r, http.MethodGet, "/cache", adminHdr())
+				code, body := doReq(r, http.MethodGet, "/v2/cache", adminHdr())
 				if code != http.StatusOK {
 					t.Fatalf("admin list = %d %s; want 200", code, body)
 				}
@@ -114,66 +114,66 @@ func TestCacheAPIAtUpstreamPaths(t *testing.T) {
 				for _, h := range []string{"queue", "QUEUE"} {
 					hd := adminHdr()
 					hd["x-image-cache-clear-target"] = h
-					if code, body := doReq(r, http.MethodDelete, "/cache", hd); code != http.StatusNoContent || !isCached(t, id) {
+					if code, body := doReq(r, http.MethodDelete, "/v2/cache", hd); code != http.StatusNoContent || !isCached(t, id) {
 						t.Errorf("clear target %s = %d %s, cached %v; want 204 and the cache unchanged", h, code, body, isCached(t, id))
 					}
 				}
 				bogus := adminHdr()
 				bogus["x-image-cache-clear-target"] = "bogus"
-				code, body := doReq(r, http.MethodDelete, "/cache", bogus)
+				code, body := doReq(r, http.MethodDelete, "/v2/cache", bogus)
 				if code != http.StatusBadRequest || !strings.Contains(body, "If provided 'x-image-cache-clear-target' must be 'cache', 'queue' or empty string.") || !isCached(t, id) {
 					t.Errorf("clear target bogus = %d %s; want 400 with upstream's message, nothing cleared", code, body)
 				}
-				if code, _ := doReq(r, http.MethodDelete, "/cache", memberHdr()); code != http.StatusForbidden || !isCached(t, id) {
+				if code, _ := doReq(r, http.MethodDelete, "/v2/cache", memberHdr()); code != http.StatusForbidden || !isCached(t, id) {
 					t.Errorf("member clear = %d; want 403, nothing cleared", code)
 				}
-				if code, _ := doReq(r, http.MethodDelete, "/cache", adminHdr()); code != http.StatusNoContent || isCached(t, id) {
+				if code, _ := doReq(r, http.MethodDelete, "/v2/cache", adminHdr()); code != http.StatusNoContent || isCached(t, id) {
 					t.Errorf("admin clear = %d, cached %v; want 204 and nothing cached", code, isCached(t, id))
 				}
 				id2 := cacheImage(t, "active", "public", 1, &at)
 				hd := adminHdr()
 				hd["x-image-cache-clear-target"] = "cache"
-				if code, _ := doReq(r, http.MethodDelete, "/cache", hd); code != http.StatusNoContent || isCached(t, id2) {
+				if code, _ := doReq(r, http.MethodDelete, "/v2/cache", hd); code != http.StatusNoContent || isCached(t, id2) {
 					t.Errorf("clear target cache = %d; want 204 and nothing cached", code)
 				}
 			})
 
 			t.Run("queue one image", func(t *testing.T) {
 				unknown := uuid.NewString()
-				if code, body := doReq(r, http.MethodPut, "/cache/"+unknown, adminHdr()); code != http.StatusNotFound || !strings.Contains(body, "Image "+unknown+" not found.") {
+				if code, body := doReq(r, http.MethodPut, "/v2/cache/"+unknown, adminHdr()); code != http.StatusNotFound || !strings.Contains(body, "Image "+unknown+" not found.") {
 					t.Errorf("queue an unknown image = %d %s; want 404 naming it", code, body)
 				}
 				private := cacheImage(t, "active", "private", 1, nil)
-				if code, _ := doReq(r, http.MethodPut, "/cache/"+private, hdr(otherCacheProject, "member")); code != http.StatusNotFound {
+				if code, _ := doReq(r, http.MethodPut, "/v2/cache/"+private, hdr(otherCacheProject, "member")); code != http.StatusNotFound {
 					t.Errorf("another project's private image as member = %d; want 404 before 403", code)
 				}
 				active := cacheImage(t, "active", "public", 1, nil)
-				if code, _ := doReq(r, http.MethodPut, "/cache/"+active, memberHdr()); code != http.StatusForbidden || isCached(t, active) {
+				if code, _ := doReq(r, http.MethodPut, "/v2/cache/"+active, memberHdr()); code != http.StatusForbidden || isCached(t, active) {
 					t.Errorf("member queue = %d; want 403, not cached", code)
 				}
 				queued := cacheImage(t, "queued", "public", 1, nil)
-				if code, body := doReq(r, http.MethodPut, "/cache/"+queued, adminHdr()); code != http.StatusBadRequest || !strings.Contains(body, "Only images with status active can be targeted for queueing") {
+				if code, body := doReq(r, http.MethodPut, "/v2/cache/"+queued, adminHdr()); code != http.StatusBadRequest || !strings.Contains(body, "Only images with status active can be targeted for queueing") {
 					t.Errorf("queue a queued image = %d %s; want 400 with upstream's message", code, body)
 				}
 				for range 2 {
-					if code, body := doReq(r, http.MethodPut, "/cache/"+active, adminHdr()); code != http.StatusAccepted || !isCached(t, active) {
+					if code, body := doReq(r, http.MethodPut, "/v2/cache/"+active, adminHdr()); code != http.StatusAccepted || !isCached(t, active) {
 						t.Errorf("admin queue = %d %s; want 202 and cached", code, body)
 					}
 				}
 			})
 
 			t.Run("delete one entry", func(t *testing.T) {
-				if code, _ := doReq(r, http.MethodDelete, "/cache/"+uuid.NewString(), adminHdr()); code != http.StatusNotFound {
+				if code, _ := doReq(r, http.MethodDelete, "/v2/cache/"+uuid.NewString(), adminHdr()); code != http.StatusNotFound {
 					t.Errorf("delete an entry neither cached nor an image = %d; want 404", code)
 				}
-				if code, _ := doReq(r, http.MethodDelete, "/cache/images", adminHdr()); code != http.StatusNotFound {
-					t.Errorf("DELETE /cache/images = %d; want 404 (an image id 'images')", code)
+				if code, _ := doReq(r, http.MethodDelete, "/v2/cache/images", adminHdr()); code != http.StatusNotFound {
+					t.Errorf("DELETE /v2/cache/images = %d; want 404 (an image id 'images')", code)
 				}
 				id := cacheImage(t, "active", "public", 1, &at)
-				if code, _ := doReq(r, http.MethodDelete, "/cache/"+id, memberHdr()); code != http.StatusForbidden || !isCached(t, id) {
+				if code, _ := doReq(r, http.MethodDelete, "/v2/cache/"+id, memberHdr()); code != http.StatusForbidden || !isCached(t, id) {
 					t.Errorf("member delete = %d; want 403, still cached", code)
 				}
-				if code, _ := doReq(r, http.MethodDelete, "/cache/"+id, adminHdr()); code != http.StatusNoContent || isCached(t, id) {
+				if code, _ := doReq(r, http.MethodDelete, "/v2/cache/"+id, adminHdr()); code != http.StatusNoContent || isCached(t, id) {
 					t.Errorf("admin delete = %d; want 204 and no longer cached", code)
 				}
 			})
@@ -193,10 +193,10 @@ func TestCacheMaintenance(t *testing.T) {
 		uncacheAll(t)
 		active := cacheImage(t, "active", "public", 1, ptr(time.Now()))
 		deactivated := cacheImage(t, "deactivated", "public", 1, ptr(time.Now()))
-		if code, _ := doReq(r, http.MethodPost, "/cache/clean", memberHdr()); code != http.StatusForbidden || !isCached(t, deactivated) {
+		if code, _ := doReq(r, http.MethodPost, "/v2/cache/clean", memberHdr()); code != http.StatusForbidden || !isCached(t, deactivated) {
 			t.Errorf("member clean = %d; want 403, nothing changed", code)
 		}
-		code, body := doReq(r, http.MethodPost, "/cache/clean", adminHdr())
+		code, body := doReq(r, http.MethodPost, "/v2/cache/clean", adminHdr())
 		if code != http.StatusOK || body != "" {
 			t.Errorf("admin clean = %d %q; want 200 with an empty body", code, body)
 		}
@@ -212,17 +212,17 @@ func TestCacheMaintenance(t *testing.T) {
 		oldest := cacheImage(t, "active", "public", 6*gib, ptr(base))
 		middle := cacheImage(t, "active", "public", 4*gib, ptr(base.Add(time.Minute)))
 		newest := cacheImage(t, "active", "public", 3*gib, ptr(base.Add(2*time.Minute)))
-		if code, _ := doReq(r, http.MethodPost, "/cache/prune", memberHdr()); code != http.StatusForbidden || !isCached(t, oldest) {
+		if code, _ := doReq(r, http.MethodPost, "/v2/cache/prune", memberHdr()); code != http.StatusForbidden || !isCached(t, oldest) {
 			t.Errorf("member prune = %d; want 403, nothing changed", code)
 		}
-		code, body := doReq(r, http.MethodPost, "/cache/prune", adminHdr())
+		code, body := doReq(r, http.MethodPost, "/v2/cache/prune", adminHdr())
 		if code != http.StatusOK || !jsonEqual(body, `{"total_files_pruned":1,"total_bytes_pruned":6442450944}`) {
 			t.Errorf("admin prune = %d %s; want 200 with one file of 6 GiB", code, body)
 		}
 		if isCached(t, oldest) || !isCached(t, middle) || !isCached(t, newest) {
 			t.Error("prune did not uncache exactly the oldest image")
 		}
-		if code, body := doReq(r, http.MethodPost, "/cache/prune", adminHdr()); code != http.StatusOK || !jsonEqual(body, `{"total_files_pruned":0,"total_bytes_pruned":0}`) {
+		if code, body := doReq(r, http.MethodPost, "/v2/cache/prune", adminHdr()); code != http.StatusOK || !jsonEqual(body, `{"total_files_pruned":0,"total_bytes_pruned":0}`) {
 			t.Errorf("prune within the maximum = %d %s; want 0 and 0", code, body)
 		}
 	})
@@ -242,7 +242,7 @@ func TestCacheMaintenance(t *testing.T) {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				_, results[i] = doReq(r, http.MethodPost, "/cache/prune", adminHdr())
+				_, results[i] = doReq(r, http.MethodPost, "/v2/cache/prune", adminHdr())
 			}()
 		}
 		wg.Wait()
@@ -263,10 +263,10 @@ func TestCacheMaintenance(t *testing.T) {
 		r := newGlanceTestRouterForService(t, newGlanceTestServiceFor(t, actual, "stub"))
 		existing := cacheImage(t, "active", "public", 1, nil)
 		for _, id := range []string{existing, uuid.NewString()} {
-			if code, body := doReq(r, http.MethodGet, "/cache/nodes/"+id, adminHdr()); code != http.StatusConflict || !strings.Contains(body, "Centralized caching is not enabled") {
+			if code, body := doReq(r, http.MethodGet, "/v2/cache/nodes/"+id, adminHdr()); code != http.StatusConflict || !strings.Contains(body, "Centralized caching is not enabled") {
 				t.Errorf("admin nodes for %s = %d %s; want 409", id, code, body)
 			}
-			if code, _ := doReq(r, http.MethodGet, "/cache/nodes/"+id, memberHdr()); code != http.StatusForbidden {
+			if code, _ := doReq(r, http.MethodGet, "/v2/cache/nodes/"+id, memberHdr()); code != http.StatusForbidden {
 				t.Errorf("member nodes = %d; want 403", code)
 			}
 		}
@@ -275,9 +275,9 @@ func TestCacheMaintenance(t *testing.T) {
 	t.Run("actual other methods", func(t *testing.T) {
 		r := newGlanceTestRouterForService(t, newGlanceTestServiceFor(t, actual, "stub"))
 		for _, tc := range []struct{ method, path, allow string }{
-			{http.MethodPut, "/cache/clean", "POST"},
-			{http.MethodGet, "/cache/prune", "POST"},
-			{http.MethodPost, "/cache/nodes/" + uuid.NewString(), "GET"},
+			{http.MethodPut, "/v2/cache/clean", "POST"},
+			{http.MethodGet, "/v2/cache/prune", "POST"},
+			{http.MethodPost, "/v2/cache/nodes/" + uuid.NewString(), "GET"},
 		} {
 			w := serve(r, tc.method, tc.path)
 			if w.Code != http.StatusMethodNotAllowed || w.Header().Get("Allow") != tc.allow {
@@ -290,7 +290,7 @@ func TestCacheMaintenance(t *testing.T) {
 		r := newGlanceTestRouterForService(t, newGlanceTestServiceFor(t, previous, "stub"))
 		uncacheAll(t)
 		cached := cacheImage(t, "deactivated", "public", 20*gib, ptr(time.Now()))
-		for _, path := range []string{"/cache/clean", "/cache/prune"} {
+		for _, path := range []string{"/v2/cache/clean", "/v2/cache/prune"} {
 			w := serve(r, http.MethodPost, path)
 			if w.Code != http.StatusMethodNotAllowed || !slices.Equal(allowSet(w.Header().Get("Allow")), []string{"DELETE", "PUT"}) {
 				t.Errorf("POST %s = %d, Allow %q; want 405, Allow DELETE, PUT", path, w.Code, w.Header().Get("Allow"))
@@ -299,8 +299,8 @@ func TestCacheMaintenance(t *testing.T) {
 		if !isCached(t, cached) {
 			t.Error("a previous-release POST changed the cache")
 		}
-		if w := serve(r, http.MethodGet, "/cache/nodes/"+uuid.NewString()); w.Code != http.StatusNotFound {
-			t.Errorf("GET /cache/nodes/{id} = %d; want 404", w.Code)
+		if w := serve(r, http.MethodGet, "/v2/cache/nodes/"+uuid.NewString()); w.Code != http.StatusNotFound {
+			t.Errorf("GET /v2/cache/nodes/{id} = %d; want 404", w.Code)
 		}
 	})
 }

@@ -190,8 +190,9 @@ func TestKeystoneUpdateCredentialRefusesOtherKeys_Contract(t *testing.T) {
 		} `json:"error"`
 	}
 	require.NoError(t, json.Unmarshal(b, &env))
-	assert.Equal(t, "Invalid input for field 'credential': Additional properties are not allowed "+
-		"('project_id' was unexpected)", env.Error.Message)
+	assert.Equal(t, `Invalid input for field/attribute credential. Value: {"blob": "moved", `+
+		`"project_id": "00000000-0000-0000-0000-0000000000ff"}. Additional properties are not allowed `+
+		`('project_id' was unexpected)`, env.Error.Message)
 
 	after := read()
 	assert.Equal(t, before["blob"], after["blob"], "blob must be unchanged")

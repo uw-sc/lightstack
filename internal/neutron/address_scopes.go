@@ -13,10 +13,12 @@ import (
 	"github.com/rs/zerolog/log"
 )
 
-// ListAddressScopes lists all address scopes
+// ListAddressScopes lists the address scopes the caller may read: its project's and the shared ones,
+// every project's for an administrator (SPEC-033 FR-057), as get_address_scope's
+// rule:shared_address_scopes has them.
 func (svc *Service) ListAddressScopes(c *gin.Context) {
 	f := &common.SQLFilter{}
-	projectScope(c, f, "project_id", ownedBy("project_id")) // every project's for an administrator (SPEC-033 FR-057)
+	projectScope(c, f, "project_id", ruleGetAddressScope, ownedOrShared)
 
 	rows, err := svc.pool.Query(c.Request.Context(), `
 		SELECT id, project_id, name, ip_version, shared, created_at, updated_at
@@ -88,8 +90,13 @@ func (svc *Service) CreateAddressScope(c *gin.Context) {
 		common.SendError(c, common.NewBadRequestError("invalid request body"))
 		return
 	}
+	// shared enters the match rule when true (§3.1).
+	var attributes []common.Rule
+	if req.AddressScope.Shared != nil && *req.AddressScope.Shared {
+		attributes = append(attributes, ruleCreateAddressScopeShared)
+	}
 	projectID, ok := svc.ownerOf(c, req.AddressScope.ProjectID, req.AddressScope.TenantID)
-	if !ok {
+	if !ok || !svc.authorize(c, targetOf(projectID), attributes...) {
 		return
 	}
 
@@ -126,7 +133,8 @@ func (svc *Service) CreateAddressScope(c *gin.Context) {
 	})
 }
 
-// GetAddressScope retrieves a specific address scope
+// GetAddressScope shows an address scope the caller may read: its project's or a shared one, any
+// project's for an administrator.
 func (svc *Service) GetAddressScope(c *gin.Context) {
 	scopeID := c.Param("id")
 	projectID := c.GetString("project_id")
@@ -142,8 +150,8 @@ func (svc *Service) GetAddressScope(c *gin.Context) {
 	err := svc.pool.QueryRow(c.Request.Context(), `
 		SELECT project_id, name, ip_version, shared, created_at, updated_at
 		FROM address_scopes
-		WHERE id = $1 AND `+common.OwnerOrAdmin("project_id", "$2", "$3")+`
-	`, scopeID, projectID, isAdmin(c)).Scan(&projectID, &name, &ipVersion, &shared, &createdAt, &updatedAt)
+		WHERE id::text = $1 AND `+scopeOrAdmin(ownedOrShared("$2"), "$3")+`
+	`, scopeID, projectID, globalScope(c)).Scan(&projectID, &name, &ipVersion, &shared, &createdAt, &updatedAt)
 
 	if errors.Is(err, database.ErrNoRows) {
 		common.SendError(c, common.NewNotFoundError("address scope"))
@@ -152,6 +160,9 @@ func (svc *Service) GetAddressScope(c *gin.Context) {
 	if err != nil {
 		log.Error().Err(err).Str("operation", "get_address_scope").Msg("failed to get address scope")
 		common.SendError(c, common.NewInternalServerError("failed to get address scope"))
+		return
+	}
+	if !svc.authorize(c, sharedTarget(shared, projectID)) {
 		return
 	}
 
@@ -172,7 +183,6 @@ func (svc *Service) GetAddressScope(c *gin.Context) {
 // UpdateAddressScope updates an address scope
 func (svc *Service) UpdateAddressScope(c *gin.Context) {
 	scopeID := c.Param("id")
-	projectID := c.GetString("project_id")
 
 	var req struct {
 		AddressScope struct {
@@ -186,26 +196,24 @@ func (svc *Service) UpdateAddressScope(c *gin.Context) {
 		return
 	}
 
-	// Check if scope exists
-	var exists bool
-	err := svc.pool.QueryRow(c.Request.Context(),
-		"SELECT EXISTS(SELECT 1 FROM address_scopes WHERE id = $1 AND "+common.OwnerOrAdmin("project_id", "$2", "$3")+")",
-		scopeID, projectID, isAdmin(c),
-	).Scan(&exists)
-
-	if err != nil || !exists {
-		common.SendError(c, common.NewNotFoundError("address scope"))
+	// The scope as the caller reads it; update_address_scope on its project, shared entering the match
+	// rule whatever its value (§3.1).
+	var attributes []common.Rule
+	if req.AddressScope.Shared != nil {
+		attributes = append(attributes, ruleUpdateAddressScopeShared)
+	}
+	if !svc.authorizeResource(c, addressScopeKind, scopeID, attributes...) {
 		return
 	}
 
 	// Update scope
-	_, err = svc.pool.Exec(c.Request.Context(), `
+	_, err := svc.pool.Exec(c.Request.Context(), `
 		UPDATE address_scopes
 		SET name = COALESCE($1, name),
 		    shared = COALESCE($2, shared),
 		    updated_at = $3
-		WHERE id = $4 AND `+common.OwnerOrAdmin("project_id", "$5", "$6")+`
-	`, req.AddressScope.Name, req.AddressScope.Shared, time.Now(), scopeID, projectID, isAdmin(c))
+		WHERE id = $4
+	`, req.AddressScope.Name, req.AddressScope.Shared, time.Now(), scopeID)
 
 	if err != nil {
 		log.Error().Err(err).Str("operation", "update_address_scope").Msg("failed to update address scope")
@@ -215,6 +223,7 @@ func (svc *Service) UpdateAddressScope(c *gin.Context) {
 
 	// Fetch updated scope
 	var (
+		projectID string
 		name      string
 		ipVersion int
 		shared    bool
@@ -225,8 +234,8 @@ func (svc *Service) UpdateAddressScope(c *gin.Context) {
 	err = svc.pool.QueryRow(c.Request.Context(), `
 		SELECT project_id, name, ip_version, shared, created_at, updated_at
 		FROM address_scopes
-		WHERE id = $1 AND `+common.OwnerOrAdmin("project_id", "$2", "$3")+`
-	`, scopeID, projectID, isAdmin(c)).Scan(&projectID, &name, &ipVersion, &shared, &createdAt, &updatedAt)
+		WHERE id = $1
+	`, scopeID).Scan(&projectID, &name, &ipVersion, &shared, &createdAt, &updatedAt)
 
 	if err != nil {
 		log.Error().Err(err).Str("operation", "update_address_scope_fetch").Msg("failed to fetch updated address scope")
@@ -251,12 +260,11 @@ func (svc *Service) UpdateAddressScope(c *gin.Context) {
 // DeleteAddressScope deletes an address scope
 func (svc *Service) DeleteAddressScope(c *gin.Context) {
 	scopeID := c.Param("id")
-	projectID := c.GetString("project_id")
 
-	result, err := svc.pool.Exec(c.Request.Context(),
-		"DELETE FROM address_scopes WHERE id = $1 AND "+common.OwnerOrAdmin("project_id", "$2", "$3"),
-		scopeID, projectID, isAdmin(c),
-	)
+	if !svc.authorizeResource(c, addressScopeKind, scopeID) {
+		return
+	}
+	result, err := svc.pool.Exec(c.Request.Context(), "DELETE FROM address_scopes WHERE id::text = $1", scopeID)
 
 	if err != nil {
 		log.Error().Err(err).Str("operation", "delete_address_scope").Msg("failed to delete address scope")

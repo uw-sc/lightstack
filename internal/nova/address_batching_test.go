@@ -354,7 +354,8 @@ func TestServerListIPFilterRequiresThePortToBelongToTheServer(t *testing.T) {
 
 // TestServerListIPFilterAcrossProjects: an administrator's cross-tenant listing filters
 // every project's servers by address; without all_tenants, and for anyone else, the
-// filter stays inside the caller's project.
+// filter stays inside the caller's project. A non-administrator's all_tenants is refused
+// (SPEC-039 FR-017a, subrules_test.go).
 func TestServerListIPFilterAcrossProjects(t *testing.T) {
 	requireDB(t)
 	const otherProject = "00000000-0000-0000-0000-0000000000e8"
@@ -377,7 +378,7 @@ func TestServerListIPFilterAcrossProjects(t *testing.T) {
 		{"admin across projects", "admin", "?all_tenants=1&ip=^10%5C.82%5C.", true, true},
 		{"admin across projects, one address", "admin", "?all_tenants=1&ip=10.82.1.21", false, true},
 		{"admin without all_tenants", "admin", "?ip=^10%5C.82%5C.", true, false},
-		{"member with all_tenants", "member", "?all_tenants=1&ip=^10%5C.82%5C.", true, false},
+		{"member", "member", "?ip=^10%5C.82%5C.", true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			hdr := map[string]string{"X-Test-Project": seededProjectID, "X-Test-User": seededUserID, "X-Test-Roles": tc.roles}

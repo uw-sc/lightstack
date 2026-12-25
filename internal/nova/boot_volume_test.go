@@ -8,7 +8,10 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/cobaltcore-dev/lightstack/internal/common/policytest"
+	"github.com/cobaltcore-dev/lightstack/internal/database/dbtest"
 	"github.com/cobaltcore-dev/lightstack/pkg/hypervisor"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
@@ -85,7 +88,7 @@ func newBootVolumeService(t *testing.T, cinder CinderService) (*Service, *gin.En
 	r.Use(func(c *gin.Context) {
 		c.Set("project_id", c.GetHeader("X-Test-Project"))
 		c.Set("user_id", c.GetHeader("X-Test-User"))
-		c.Set("roles", strings.Split(c.GetHeader("X-Test-Roles"), ","))
+		c.Set("roles", policytest.HeaderRoles(c))
 	})
 	svc.RegisterRoutes(&r.RouterGroup)
 	return svc, r
@@ -293,17 +296,22 @@ func TestBootVolumeFromAnUnknownImageIsRefused(t *testing.T) {
 }
 
 // A boot volume made for a request that then fails goes with the request: nothing is left
-// behind. The instance row cannot be written for a name longer than its column, and the
-// length is not checked up front, so the request fails after the volume exists.
+// behind. The instances table is made unavailable once the volume exists, so the request fails
+// after it.
 func TestBootVolumeIsRemovedWhenTheServerCannotBeRecorded(t *testing.T) {
 	requireDB(t)
+	release := func() {}
 	fake := &fakeCinder{t: t}
+	fake.afterCreate = func() { release = dbtest.Unavailable(t, testPool, "instances") }
 	_, r := newBootVolumeService(t, fake)
 
-	name := strings.Repeat("v", 300)
-	code, body := doReq(r, http.MethodPost, "/v2.1/servers", wizardBody(name, seededImageID(t), 4, true), bootHdr())
+	const name = "fr025-bfv-unrecorded"
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	code, body := doReqCtx(ctx, r, http.MethodPost, "/v2.1/servers", wizardBody(name, seededImageID(t), 4, true), bootHdr())
+	release()
 	if code != http.StatusInternalServerError {
-		t.Fatalf("create with a %d-character name = %d; this test needs the instance insert to fail. body: %s", len(name), code, body)
+		t.Fatalf("create with the instances table unavailable = %d; this test needs the instance insert to fail. body: %s", code, body)
 	}
 	if len(fake.calls) != 1 || fake.calls[0].volumeID == "" {
 		t.Fatalf("volume creations = %+v; want one, made before the instance row", fake.calls)

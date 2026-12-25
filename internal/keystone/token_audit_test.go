@@ -3,6 +3,7 @@ package keystone
 import (
 	"encoding/base64"
 	"encoding/json"
+	"github.com/cobaltcore-dev/lightstack/internal/common"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	"github.com/cobaltcore-dev/lightstack/internal/apiversion"
+	"github.com/cobaltcore-dev/lightstack/internal/common/policytest"
 	"github.com/gin-gonic/gin"
 	"github.com/golang-jwt/jwt/v5"
 )
@@ -47,14 +49,12 @@ func newTokenRouter(release apiversion.Release, authSvc *AuthService) *gin.Engin
 	r := gin.New()
 	r.HandleMethodNotAllowed = true
 	NewService(testPool, release, authSvc).RegisterRoutes(&r.RouterGroup, func(c *gin.Context) {
-		if roles := c.GetHeader("X-Test-Roles"); roles != "" {
-			c.Set("roles", strings.Split(roles, ","))
-		}
+		c.Set("roles", policytest.HeaderRoles(c))
 		if uid := c.GetHeader("X-Test-User"); uid != "" {
 			c.Set("user_id", uid)
 		}
 		c.Next()
-	})
+	}, passBody)
 	return r
 }
 
@@ -95,10 +95,12 @@ func issueFrom(t *testing.T, r *gin.Engine, parent string) (string, auditBody) {
 	return issue(t, r, tokenAuthBody(parent, ""))
 }
 
-// validate is GET /v3/auth/tokens for tok; it returns the status and the body.
+// validate is GET /v3/auth/tokens for tok, as a service (identity:validate_token, SPEC-039); it
+// returns the status and the body.
 func validate(r *gin.Engine, tok string) (int, auditBody) {
 	req := httptest.NewRequest(http.MethodGet, "/v3/auth/tokens", nil)
 	req.Header.Set("X-Subject-Token", tok)
+	req.Header.Set("X-Test-Roles", common.RoleService)
 	w := httptest.NewRecorder()
 	r.ServeHTTP(w, req)
 	var b auditBody

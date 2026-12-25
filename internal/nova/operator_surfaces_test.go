@@ -49,9 +49,9 @@ func seedAggregate(t *testing.T) string {
 	return id
 }
 
-// TestAggregateWritesRequireAdmin: O3 — the privilege escalation. Every one of
+// TestAggregateWritesAreAdminOnly: O3 — the privilege escalation. Every one of
 // these succeeded for any authenticated tenant before SPEC-023.
-func TestAggregateWritesRequireAdmin(t *testing.T) {
+func TestAggregateWritesAreAdminOnly(t *testing.T) {
 	requireDB(t)
 	seedAuthzFixtures(t)
 	id := seedAggregate(t)
@@ -65,9 +65,6 @@ func TestAggregateWritesRequireAdmin(t *testing.T) {
 		{"add_host", http.MethodPost, "/v2.1/os-aggregates/" + id + "/action", `{"add_host":{"host":"h1"}}`},
 		{"remove_host", http.MethodPost, "/v2.1/os-aggregates/" + id + "/action", `{"remove_host":{"host":"h1"}}`},
 		{"set_metadata", http.MethodPost, "/v2.1/os-aggregates/" + id + "/action", `{"set_metadata":{"metadata":{"k":"v"}}}`},
-		// The dispatcher's unrecognised-action branch must be gated too: a gate
-		// placed only on the three recognised actions would leave this open.
-		{"unknown action", http.MethodPost, "/v2.1/os-aggregates/" + id + "/action", `{"no_such_action":{}}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			code, body := doReq(r, tc.method, tc.path, tc.body, member)
@@ -76,12 +73,24 @@ func TestAggregateWritesRequireAdmin(t *testing.T) {
 			}
 		})
 	}
+	// An unrecognised action, or a body naming several, has no rule to check: it is 400
+	// before any, as upstream's dispatcher answers it, and so reaches no sub-handler.
+	for _, b := range []string{`{"no_such_action":{}}`, `{"add_host":{"host":"h1"},"no_such_action":{}}`} {
+		if code, body := doReq(r, http.MethodPost, "/v2.1/os-aggregates/"+id+"/action", b, member); code != http.StatusBadRequest {
+			t.Errorf("member action %s: code=%d, want 400. body: %s", b, code, body)
+		}
+	}
+	var hosts []string
+	if err := testPool.QueryRow(context.Background(),
+		"SELECT hosts FROM host_aggregates WHERE uuid = $1", id).Scan(&hosts); err != nil || len(hosts) != 0 {
+		t.Errorf("aggregate hosts after the refused actions: %v (err %v); want none", hosts, err)
+	}
 }
 
-// TestAggregateReadsRequireAdmin: O2. Reads are gated too — aggregate topology
+// TestAggregateReadsAreAdminOnly: O2. Reads are gated too — aggregate topology
 // tells a tenant how the deployment schedules, which is operator information.
 // Upstream gates the whole policy family.
-func TestAggregateReadsRequireAdmin(t *testing.T) {
+func TestAggregateReadsAreAdminOnly(t *testing.T) {
 	requireDB(t)
 	seedAuthzFixtures(t)
 	id := seedAggregate(t)
@@ -130,11 +139,11 @@ func TestAggregateAdminUnchanged(t *testing.T) {
 	_, _ = testPool.Exec(context.Background(), `DELETE FROM host_aggregates WHERE name = 'spec023-agg-2'`)
 }
 
-// TestDeploymentReadSurfacesRequireAdmin: the hypervisor and service views
+// TestDeploymentReadSurfacesAreAdminOnly: the hypervisor and service views
 // describe the whole deployment, not a project, so they are administrator-only
 // like the migration list and host aggregates. /os-hypervisors/statistics is
 // the sharp one: it reports a real deployment-wide running-VM count.
-func TestDeploymentReadSurfacesRequireAdmin(t *testing.T) {
+func TestDeploymentReadSurfacesAreAdminOnly(t *testing.T) {
 	requireDB(t)
 	seedAuthzFixtures(t)
 	r := newNovaTestRouter()
@@ -246,11 +255,12 @@ func TestServerMigrationsAreOwnershipScoped(t *testing.T) {
 		})
 	}
 
-	// The owner still reaches their own.
+	// The owner still reaches their own: a manager of it, as
+	// os_compute_api:servers:migrations:index requires (SPEC-039).
 	ownerB := map[string]string{
 		"X-Test-Project": authzProjectB,
 		"X-Test-User":    seededUserID,
-		"X-Test-Roles":   "member",
+		"X-Test-Roles":   "manager",
 	}
 	code, body := doReq(r, http.MethodGet, "/v2.1/servers/"+idB+"/migrations", "", ownerB)
 	if code != http.StatusOK {
@@ -266,7 +276,6 @@ func TestListServersAllTenants(t *testing.T) {
 	idA, idB := seedAuthzFixtures(t)
 	r := newNovaTestRouter()
 	admin := operatorHdr("admin")
-	member := operatorHdr("member")
 
 	ids := func(body string) map[string]bool {
 		out := map[string]bool{}
@@ -309,19 +318,8 @@ func TestListServersAllTenants(t *testing.T) {
 		})
 	}
 
-	t.Run("non-admin opt-in is ignored, not refused", func(t *testing.T) {
-		codeWith, bodyWith := doReq(r, http.MethodGet, "/v2.1/servers?all_tenants=1", "", member)
-		codeWithout, bodyWithout := doReq(r, http.MethodGet, "/v2.1/servers", "", member)
-		if codeWith != http.StatusOK {
-			t.Fatalf("member with all_tenants: code=%d, want 200 (ignored, never refused)", codeWith)
-		}
-		if bodyWith != bodyWithout {
-			t.Errorf("member's answer differs with and without all_tenants — that reveals the parameter is gated.\nwith:    %s\nwithout: %s", bodyWith, bodyWithout)
-		}
-		if codeWith != codeWithout {
-			t.Errorf("codes differ: %d vs %d", codeWith, codeWithout)
-		}
-	})
+	// A non-administrator's opt-in is refused 403 naming …:get_all_tenants (SPEC-039 FR-017a,
+	// subrules_test.go), no longer ignored.
 
 	t.Run("entries carry their owning project", func(t *testing.T) {
 		_, body := doReq(r, http.MethodGet, "/v2.1/servers?all_tenants=1", "", admin)

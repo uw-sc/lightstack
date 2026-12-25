@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cobaltcore-dev/lightstack/internal/common"
 	"github.com/cobaltcore-dev/lightstack/internal/database"
 
 	"github.com/gin-gonic/gin"
@@ -85,9 +86,9 @@ func authzCtx(projectID string, admin bool) *gin.Context {
 	c.Request = httptest.NewRequest("GET", "/v2.1/servers", nil)
 	c.Set("project_id", projectID)
 	if admin {
-		c.Set("roles", []string{"admin"})
+		c.Set("roles", common.ImpliedRoles([]string{common.RoleAdmin}))
 	} else {
-		c.Set("roles", []string{"member"})
+		c.Set("roles", common.ImpliedRoles([]string{common.RoleMember}))
 	}
 	return c
 }
@@ -220,8 +221,10 @@ func TestTargetInstance_UnscopedCallerIsNotFound(t *testing.T) {
 
 // TestUnscopedTokenOwnsNothing: the auth middleware accepts an unscoped token and
 // leaves the project empty. Such a caller owns nothing — a server lookup is 404,
-// as for an absent server and as upstream answers, and a listing is empty. Both
-// used to bind the empty project to the uuid column and answer 500.
+// as for an absent server and as upstream answers, and a listing, whose rule binds
+// to the caller's project, is refused 403 (SPEC-039: os_compute_api:servers:index
+// is a reader of the caller's project, and an unscoped caller has none). Both used
+// to bind the empty project to the uuid column and answer 500.
 func TestUnscopedTokenOwnsNothing(t *testing.T) {
 	requireDB(t)
 	idA, _ := seedAuthzFixtures(t)
@@ -231,21 +234,18 @@ func TestUnscopedTokenOwnsNothing(t *testing.T) {
 	if code, body := doReq(r, http.MethodGet, "/v2.1/servers/"+idA, "", unscoped); code != http.StatusNotFound {
 		t.Errorf("GET /servers/{id}: code=%d, want 404. body: %s", code, body)
 	}
-	for _, path := range []string{"/v2.1/servers", "/v2.1/servers/detail"} {
+	for path, rule := range map[string]string{
+		"/v2.1/servers": "os_compute_api:servers:index", "/v2.1/servers/detail": "os_compute_api:servers:detail",
+	} {
 		code, body := doReq(r, http.MethodGet, path, "", unscoped)
-		var resp struct {
-			Servers []json.RawMessage `json:"servers"`
-		}
-		if code != http.StatusOK || json.Unmarshal([]byte(body), &resp) != nil || len(resp.Servers) != 0 {
-			t.Errorf("GET %s: code=%d body=%s; want 200 with no servers", path, code, body)
-		}
+		assertNovaForbidden(t, "GET "+path, code, body, rule)
 	}
 }
 
 // TestUnscopedTokenServerGroups: the same rule for server groups. An unscoped
-// caller owns none, so the listing is empty and a lookup or delete is 404; with no
-// project to create into, creation is refused with 403. All but the lookup bound
-// the empty project to the uuid column and answered 500.
+// caller owns none, so a lookup or delete is 404; the listing and creation, whose
+// rules bind to the caller's project, are refused with 403. All but the lookup
+// bound the empty project to the uuid column and answered 500.
 func TestUnscopedTokenServerGroups(t *testing.T) {
 	requireDB(t)
 	r := newNovaTestRouter()
@@ -253,12 +253,7 @@ func TestUnscopedTokenServerGroups(t *testing.T) {
 	const group = "/v2.1/os-server-groups/11111111-1111-1111-1111-111111111111"
 
 	code, body := doReq(r, http.MethodGet, "/v2.1/os-server-groups", "", unscoped)
-	var resp struct {
-		Groups []json.RawMessage `json:"server_groups"`
-	}
-	if code != http.StatusOK || json.Unmarshal([]byte(body), &resp) != nil || len(resp.Groups) != 0 {
-		t.Errorf("list: code=%d body=%s; want 200 with no server groups", code, body)
-	}
+	assertNovaForbidden(t, "list", code, body, "os_compute_api:os-server-groups:index")
 	for _, tc := range []struct {
 		method, path, body string
 		want               int
@@ -307,11 +302,11 @@ func TestAdminOnlyActionsReachOtherProjects(t *testing.T) {
 	}
 }
 
-// TestResetStateAction_DatabaseErrorIs500: reset-state resolves its own target
-// and answered 404 for EVERY lookup error, so a database failure read as "no
-// such instance". Called directly: through the route, the dispatcher's own
-// resolve would fail first and hide this one. A cancelled request context forces
-// context.Canceled out of pgx without disturbing the shared pool.
+// TestResetStateAction_DatabaseErrorIs500: a database failure while reset-state writes
+// the state is a 500, never read as "no such instance". Called directly: through the
+// route, the dispatcher's own resolve would fail first and hide this one. A cancelled
+// request context forces context.Canceled out of the driver without disturbing the
+// shared pool.
 func TestResetStateAction_DatabaseErrorIs500(t *testing.T) {
 	requireDB(t)
 	idA, _ := seedAuthzFixtures(t)
@@ -323,10 +318,9 @@ func TestResetStateAction_DatabaseErrorIs500(t *testing.T) {
 	c.Request = httptest.NewRequest("POST", "/v2.1/servers/"+idA+"/action", nil).WithContext(ctx)
 	c.Params = gin.Params{{Key: "id", Value: idA}}
 	c.Set("project_id", authzProjectA)
-	c.Set("roles", []string{"admin"})
-	c.Set("action_data", map[string]any{"state": "error"})
+	c.Set("roles", common.ImpliedRoles([]string{common.RoleAdmin}))
 
-	NewService(testPool, testRelease, "", "stub", nil).ResetStateAction(c, idA, authzProjectA)
+	NewService(testPool, testRelease, "", "stub", nil).ResetStateAction(c, map[string]any{"state": "error"}, idA)
 	if w.Code != http.StatusInternalServerError {
 		t.Errorf("status = %d, want 500 — a database failure must not be answered as 404, "+
 			"or an outage reads as an authorization result", w.Code)
@@ -911,7 +905,6 @@ func TestInstanceActionNamesFollowUpstream(t *testing.T) {
 		"changePassword": "changePassword", "createImage": "createImage", "createBackup": "createBackup",
 		// No upstream record exists for these; they keep their own names.
 		"addSecurityGroup": "addSecurityGroup", "removeSecurityGroup": "removeSecurityGroup",
-		"os-resetNetwork": "resetNetwork",
 	}
 	dispatched := []string{}
 	for action := range serverActions {
@@ -1026,7 +1019,7 @@ func TestResolveServerOr404_DatabaseErrorIs500(t *testing.T) {
 	cancel()
 	c.Request = httptest.NewRequest("GET", "/v2.1/servers/"+idA, nil).WithContext(ctx)
 	c.Set("project_id", authzProjectA)
-	c.Set("roles", []string{"member"})
+	c.Set("roles", common.ImpliedRoles([]string{common.RoleMember}))
 
 	id, owner, ok := resolveServerOr404(c, testPool, idA)
 	if ok {

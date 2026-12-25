@@ -14,7 +14,7 @@ import (
 
 // UpdateServer handles PATCH /v2.1/servers/:id
 func (svc *Service) UpdateServer(c *gin.Context) {
-	instanceID, projectID, authorized := resolveServerOr404(c, svc.pool, c.Param("id"))
+	instanceID, projectID, authorized := svc.resolveServer(c, c.Param("id"))
 	if !authorized {
 		return
 	}

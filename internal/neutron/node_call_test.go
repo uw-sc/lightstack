@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"slices"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -258,6 +259,27 @@ func TestNodeCallDeadlines(t *testing.T) {
 			t.Errorf("a target that never answers: err=%v after %s; want an error within about a second", err, elapsed)
 		}
 	})
+}
+
+// TestNodeCallPortsOfNoNode: a ports unit for a host that is no registered node has no node to
+// converge it, as upstream's failed binding has no agent to wire it: the call answers nil and dials
+// nothing. A registered node that is not active is a node, and the call to it fails.
+func TestNodeCallPortsOfNoNode(t *testing.T) {
+	requireDB(t)
+	dialed := 0
+	target := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { dialed++ }))
+	defer target.Close()
+	svc, _ := callerTo(t, target)
+	caller := newHTTPNodeCaller(svc)
+	if err := caller.converge(context.Background(), "spec039-no-node", unitRequest{Unit: unitPorts}); err != nil || dialed != 0 {
+		t.Errorf("a host that is no node: err=%v, %d call(s) made; want nil and none", err, dialed)
+	}
+	inactive := "spec039-node-" + uuid.NewString()[:8]
+	seedComputeNode(t, inactive, "127.0.0.1", "active", time.Now().Add(-time.Hour))
+	if err := caller.converge(context.Background(), inactive, unitRequest{Unit: unitPorts}); err == nil ||
+		!strings.Contains(err.Error(), "is not an active node") || dialed != 0 {
+		t.Errorf("a registered node silent for an hour: err=%v, %d call(s) made; want \"not an active node\" and none", err, dialed)
+	}
 }
 
 // callerTo registers the test server's address as an active node and returns a service on another

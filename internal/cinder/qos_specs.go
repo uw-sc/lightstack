@@ -1,11 +1,8 @@
 package cinder
 
 import (
-	"errors"
 	"net/http"
 	"time"
-
-	"github.com/cobaltcore-dev/lightstack/internal/database"
 
 	"github.com/cobaltcore-dev/lightstack/internal/common"
 	"github.com/gin-gonic/gin"
@@ -13,16 +10,18 @@ import (
 	"github.com/rs/zerolog/log"
 )
 
+// QoS specs belong to the deployment, not to a project: upstream's have no project at all
+// (qos_specs_manage, every rule admin_api). Every caller that reaches these handlers is an
+// administrator, so the list holds every spec and a lookup by id (ownerOrAdmin, bound true) reaches
+// any; the project_id column only records who created it.
+
 // ListQoSSpecs lists all QoS specifications
 func (svc *Service) ListQoSSpecs(c *gin.Context) {
-	projectID := c.GetString("project_id")
-
 	rows, err := svc.pool.Query(c.Request.Context(), `
 		SELECT id, name, consumer, specs, created_at
 		FROM qos_specs
-		WHERE project_id = $1
 		ORDER BY created_at DESC
-	`, projectID)
+	`)
 	if err != nil {
 		log.Error().Err(err).Str("operation", "list_qos_specs").Msg("failed to query QoS specs")
 		common.SendError(c, common.NewInternalServerError("failed to list QoS specs"))
@@ -66,15 +65,6 @@ func (svc *Service) ListQoSSpecs(c *gin.Context) {
 
 // CreateQoSSpec creates a new QoS specification
 func (svc *Service) CreateQoSSpec(c *gin.Context) {
-	// Admin-only: volume types, QoS specs and the
-	// manage/unmanage surface shape storage for every tenant and address
-	// host-level backends (upstream: volume_extension:* and
-	// volume_extension:volume_admin_actions:*, all admin_api). Checked before
-	// the body is bound so a non-admin gets 403, not a 400.
-	if !common.RequireAdmin(c, "cinder:CreateQoSSpec") {
-		return
-	}
-
 	var req struct {
 		QosSpecs struct {
 			Name     string            `json:"name" binding:"required"`
@@ -124,28 +114,13 @@ func (svc *Service) CreateQoSSpec(c *gin.Context) {
 // GetQoSSpec retrieves a specific QoS specification
 func (svc *Service) GetQoSSpec(c *gin.Context) {
 	qosID := c.Param("id")
-	projectID := c.GetString("project_id")
-
 	var (
-		name      string
-		consumer  string
-		specs     map[string]string
-		createdAt time.Time
+		name     string
+		consumer string
+		specs    map[string]string
 	)
-
-	err := svc.pool.QueryRow(c.Request.Context(), `
-		SELECT name, consumer, specs, created_at
-		FROM qos_specs
-		WHERE id = $1 AND project_id = $2
-	`, qosID, projectID).Scan(&name, &consumer, &specs, &createdAt)
-
-	if errors.Is(err, database.ErrNoRows) {
-		common.SendError(c, common.NewNotFoundError("QoS spec"))
-		return
-	}
-	if err != nil {
-		log.Error().Err(err).Str("operation", "get_qos_spec").Str("qos_id", qosID).Msg("failed to query QoS spec")
-		common.SendError(c, common.NewInternalServerError("failed to get QoS spec"))
+	if !svc.scanReachable(c, "SELECT name, consumer, specs FROM qos_specs WHERE id = $1 AND "+ownerOrAdmin,
+		qosID, qosNotFound(qosID), &name, &consumer, &specs) {
 		return
 	}
 
@@ -161,17 +136,7 @@ func (svc *Service) GetQoSSpec(c *gin.Context) {
 
 // UpdateQoSSpec updates a QoS specification
 func (svc *Service) UpdateQoSSpec(c *gin.Context) {
-	// Admin-only: volume types, QoS specs and the
-	// manage/unmanage surface shape storage for every tenant and address
-	// host-level backends (upstream: volume_extension:* and
-	// volume_extension:volume_admin_actions:*, all admin_api). Checked before
-	// the body is bound so a non-admin gets 403, not a 400.
-	if !common.RequireAdmin(c, "cinder:UpdateQoSSpec") {
-		return
-	}
-
 	qosID := c.Param("id")
-	projectID := c.GetString("project_id")
 
 	var req struct {
 		QosSpecs map[string]string `json:"qos_specs" binding:"required"`
@@ -182,20 +147,9 @@ func (svc *Service) UpdateQoSSpec(c *gin.Context) {
 		return
 	}
 
-	// Check if QoS spec exists and get current specs
 	var currentSpecs map[string]string
-	err := svc.pool.QueryRow(c.Request.Context(),
-		"SELECT specs FROM qos_specs WHERE id = $1 AND project_id = $2",
-		qosID, projectID,
-	).Scan(&currentSpecs)
-
-	if errors.Is(err, database.ErrNoRows) {
-		common.SendError(c, common.NewNotFoundError("QoS spec"))
-		return
-	}
-	if err != nil {
-		log.Error().Err(err).Str("operation", "update_qos_spec_check").Str("qos_id", qosID).Msg("failed to query QoS spec")
-		common.SendError(c, common.NewInternalServerError("failed to update QoS spec"))
+	if !svc.scanReachable(c, "SELECT specs FROM qos_specs WHERE id = $1 AND "+ownerOrAdmin,
+		qosID, qosNotFound(qosID), &currentSpecs) {
 		return
 	}
 
@@ -208,11 +162,11 @@ func (svc *Service) UpdateQoSSpec(c *gin.Context) {
 	}
 
 	// Update database
-	_, err = svc.pool.Exec(c.Request.Context(), `
+	_, err := svc.pool.Exec(c.Request.Context(), `
 		UPDATE qos_specs
 		SET specs = $1, updated_at = $2
-		WHERE id = $3 AND project_id = $4
-	`, currentSpecs, time.Now(), qosID, projectID)
+		WHERE id = $3
+	`, currentSpecs, time.Now(), qosID)
 
 	if err != nil {
 		log.Error().Err(err).Str("operation", "update_qos_spec").Str("qos_id", qosID).Msg("failed to update QoS spec")
@@ -251,22 +205,12 @@ func (svc *Service) UpdateQoSSpec(c *gin.Context) {
 
 // DeleteQoSSpec deletes a QoS specification
 func (svc *Service) DeleteQoSSpec(c *gin.Context) {
-	// Admin-only: volume types, QoS specs and the
-	// manage/unmanage surface shape storage for every tenant and address
-	// host-level backends (upstream: volume_extension:* and
-	// volume_extension:volume_admin_actions:*, all admin_api). Checked before
-	// the body is bound so a non-admin gets 403, not a 400.
-	if !common.RequireAdmin(c, "cinder:DeleteQoSSpec") {
+	qosID := c.Param("id")
+	if !svc.ownRow(c, "qos_specs", qosID, qosNotFound(qosID)) {
 		return
 	}
 
-	qosID := c.Param("id")
-	projectID := c.GetString("project_id")
-
-	result, err := svc.pool.Exec(c.Request.Context(),
-		"DELETE FROM qos_specs WHERE id = $1 AND project_id = $2",
-		qosID, projectID,
-	)
+	result, err := svc.pool.Exec(c.Request.Context(), "DELETE FROM qos_specs WHERE id = $1", qosID)
 
 	if err != nil {
 		log.Error().Err(err).Str("operation", "delete_qos_spec").Str("qos_id", qosID).Msg("failed to delete QoS spec")
@@ -275,7 +219,7 @@ func (svc *Service) DeleteQoSSpec(c *gin.Context) {
 	}
 
 	if result.RowsAffected() == 0 {
-		common.SendError(c, common.NewNotFoundError("QoS spec"))
+		common.SendError(c, qosNotFound(qosID))
 		return
 	}
 

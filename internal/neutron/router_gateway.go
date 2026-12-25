@@ -75,19 +75,11 @@ func (g gatewayRequest) stored() map[string]any {
 
 // parseGatewayRequest reads a gateway gatewayNetworkID has checked. external_fixed_ips is a list of
 // {subnet_id, ip_address} objects, each naming at least one. Requesting them, and setting enable_snat,
-// is an administrator's, whatever the value, as upstream's policy matches on the key being given
-// (FR-038; SPEC-033 T183).
-func parseGatewayRequest(gateway map[string]any, admin bool, rule string) (gatewayRequest, *common.OpenStackError) {
+// is an administrator's, whatever the value: the request's match rule carries their attribute rules
+// (gatewayKeys, gatewayRules; FR-038, SPEC-033 T183).
+func parseGatewayRequest(gateway map[string]any) (gatewayRequest, *common.OpenStackError) {
 	req := gatewayRequest{enableSNAT: gatewaySNATOn(gateway)}
 	req.networkID, _ = gateway["network_id"].(string)
-	if !admin {
-		for _, key := range []string{"external_fixed_ips", "enable_snat"} {
-			if value, given := gateway[key]; given && value != nil {
-				return req, common.NewNeutronError(http.StatusForbidden, "PolicyNotAuthorized",
-					fmt.Sprintf("(rule:%s:external_gateway_info:%s) is disallowed by policy", rule, key))
-			}
-		}
-	}
 	raw, given := gateway["external_fixed_ips"]
 	if !given || raw == nil {
 		return req, nil
@@ -110,6 +102,18 @@ func parseGatewayRequest(gateway map[string]any, admin bool, rule string) (gatew
 		req.fixedIPs = append(req.fixedIPs, requestedFixedIP{subnetID: subnet, ipAddress: ip})
 	}
 	return req, duplicateAddress("external_gateway_info", req.fixedIPs)
+}
+
+// gatewayKeys are the keys of external_gateway_info whose attribute rules a request's match rule carries:
+// those it gives a value, null counting as absent.
+func gatewayKeys(gateway map[string]any) []string {
+	var keys []string
+	for key, value := range gateway {
+		if value != nil {
+			keys = append(keys, key)
+		}
+	}
+	return keys
 }
 
 // subnetGatewayRouters reads the routers whose gateway port has an address on the subnet: the subnet's

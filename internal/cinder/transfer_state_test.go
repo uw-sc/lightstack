@@ -130,7 +130,7 @@ func TestTransferHoldsTheVolumeUntilAcceptedOrCancelled(t *testing.T) {
 		{"attach", http.MethodPost, "/v3/volumes/" + vol + "/action", fmt.Sprintf(`{"os-attach":{"instance_uuid":%q,"mountpoint":"/dev/vdb"}}`, uuid.NewString())},
 		{"snapshot", http.MethodPost, "/v3/snapshots", fmt.Sprintf(`{"snapshot":{"volume_id":%q,"name":"s"}}`, vol)},
 		{"backup", http.MethodPost, "/v3/backups", fmt.Sprintf(`{"backup":{"volume_id":%q,"name":"b"}}`, vol)},
-		{"restore onto", http.MethodPost, "/v3/backups/" + backup.Backup.ID + "/action", fmt.Sprintf(`{"restore":{"volume_id":%q}}`, vol)},
+		{"restore onto", http.MethodPost, "/v3/backups/" + backup.Backup.ID + "/restore", fmt.Sprintf(`{"restore":{"volume_id":%q}}`, vol)},
 	} {
 		if code, body := doReq(r, op.method, op.path, op.body, hdr); code != http.StatusBadRequest {
 			t.Errorf("%s while awaiting transfer = %d; want 400. body: %.200s", op.name, code, body)

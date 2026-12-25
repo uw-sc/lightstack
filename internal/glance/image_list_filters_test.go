@@ -72,7 +72,7 @@ func TestListImagesNameFilter(t *testing.T) {
 	insertListFilterImage(t, "spec028-name-b", "raw", 2048)
 	r := newGlanceTestRouter(t)
 
-	code, body := doReq(r, http.MethodGet, "/images?name=spec028-name-a", hdr(seededProjectID, "admin"))
+	code, body := doReq(r, http.MethodGet, "/v2/images?name=spec028-name-a", hdr(seededProjectID, "admin"))
 	if code != http.StatusOK {
 		t.Fatalf("list by name: code=%d body=%s; want 200", code, body)
 	}
@@ -82,7 +82,7 @@ func TestListImagesNameFilter(t *testing.T) {
 	}
 
 	// A name that matches nothing must return an empty list, not everything.
-	code, body = doReq(r, http.MethodGet, "/images?name=spec028-name-nope", hdr(seededProjectID, "admin"))
+	code, body = doReq(r, http.MethodGet, "/v2/images?name=spec028-name-nope", hdr(seededProjectID, "admin"))
 	if code != http.StatusOK {
 		t.Fatalf("list by missing name: code=%d body=%s; want 200", code, body)
 	}
@@ -109,7 +109,7 @@ func TestListImagesPropertyFilters(t *testing.T) {
 
 	listImages := func(query string) []map[string]any {
 		t.Helper()
-		code, body := doReq(r, http.MethodGet, "/images?"+query, hdr(seededProjectID, "admin"))
+		code, body := doReq(r, http.MethodGet, "/v2/images?"+query, hdr(seededProjectID, "admin"))
 		if code != http.StatusOK {
 			t.Fatalf("list %s: code=%d body=%s; want 200", query, code, body)
 		}
@@ -177,7 +177,7 @@ func TestCreateImagePersistsTags(t *testing.T) {
 	r := newGlanceTestRouter(t)
 	ctx := context.Background()
 
-	code, body := doReqBody(r, http.MethodPost, "/images",
+	code, body := doReqBody(r, http.MethodPost, "/v2/images",
 		`{"name":"spec028-tags-img","disk_format":"raw","container_format":"bare","tags":["alpha","beta"]}`,
 		hdr(seededProjectID, "member"))
 	if code != http.StatusCreated {
@@ -195,7 +195,7 @@ func TestCreateImagePersistsTags(t *testing.T) {
 		t.Errorf("create response tags: got %v; want [alpha beta]", created.Tags)
 	}
 
-	code, body = doReq(r, http.MethodGet, "/images/"+created.ID, hdr(seededProjectID, "member"))
+	code, body = doReq(r, http.MethodGet, "/v2/images/"+created.ID, hdr(seededProjectID, "member"))
 	if code != http.StatusOK {
 		t.Fatalf("show image: code=%d body=%s; want 200", code, body)
 	}
@@ -212,7 +212,7 @@ func TestCreateImagePersistsTags(t *testing.T) {
 	// Duplicate tags in one request must not violate image_tags' UNIQUE
 	// constraint — the dedicated PUT uses ON CONFLICT DO NOTHING, and a
 	// create request with repeats is legal input.
-	code, _ = doReqBody(r, http.MethodPost, "/images",
+	code, _ = doReqBody(r, http.MethodPost, "/v2/images",
 		`{"name":"spec028-tags-dup","tags":["same","same"]}`,
 		hdr(seededProjectID, "member"))
 	if code != http.StatusCreated {
@@ -231,7 +231,7 @@ func TestImageTagLengthValidated(t *testing.T) {
 	longTag := strings.Repeat("t", 256)
 
 	// Create path: refused before anything is written.
-	code, body := doReqBody(r, http.MethodPost, "/images",
+	code, body := doReqBody(r, http.MethodPost, "/v2/images",
 		`{"name":"spec028-longtag","tags":["`+longTag+`"]}`, hdr)
 	if code != http.StatusBadRequest {
 		t.Fatalf("create with over-long tag: code=%d; want 400 (body=%s)", code, body)
@@ -239,13 +239,13 @@ func TestImageTagLengthValidated(t *testing.T) {
 
 	// Dedicated PUT path: same refusal.
 	id := insertListFilterImage(t, "spec028-longtag-put", "qcow2", 0)
-	code, body = doReqBody(r, http.MethodPut, "/images/"+id+"/tags/"+longTag, "", hdr)
+	code, body = doReqBody(r, http.MethodPut, "/v2/images/"+id+"/tags/"+longTag, "", hdr)
 	if code != http.StatusBadRequest {
 		t.Fatalf("put over-long tag: code=%d; want 400 (body=%s)", code, body)
 	}
 
 	// A maximal tag stays legal on both paths.
-	code, body = doReqBody(r, http.MethodPost, "/images",
+	code, body = doReqBody(r, http.MethodPost, "/v2/images",
 		`{"name":"spec028-maxtag","tags":["`+strings.Repeat("t", 255)+`"]}`, hdr)
 	if code != http.StatusCreated {
 		t.Errorf("create with 255-char tag: code=%d; want 201 (body=%s)", code, body)
@@ -261,7 +261,7 @@ func TestImageTagLengthValidated(t *testing.T) {
 			}
 		})
 	}
-	code, _ = doReqBody(r, http.MethodPut, "/images/"+id+"/tags/"+strings.Repeat("t", 255), "", hdr)
+	code, _ = doReqBody(r, http.MethodPut, "/v2/images/"+id+"/tags/"+strings.Repeat("t", 255), "", hdr)
 	if code != http.StatusNoContent {
 		t.Errorf("put 255-char tag: code=%d; want 204", code)
 	}

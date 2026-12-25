@@ -57,7 +57,7 @@ func TestImageMarkerPagingDoesNotDropTiedRows(t *testing.T) {
 	seen := map[string]int{}
 	marker := ""
 	for page := 0; page < 12; page++ {
-		path := "/images?limit=1&name=" + name
+		path := "/v2/images?limit=1&name=" + name
 		if marker != "" {
 			path += "&marker=" + marker
 		}
@@ -117,7 +117,7 @@ func TestImageMarkerResolvesOnlyAnImageTheCallerMayRead(t *testing.T) {
 		{"another project's community image, readable though not listed", f.ids["foreign-community"], http.StatusOK},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if code, body := doReq(r, http.MethodGet, "/images?limit=5&marker="+tc.marker, hdr(f.caller, "member")); code != tc.want {
+			if code, body := doReq(r, http.MethodGet, "/v2/images?limit=5&marker="+tc.marker, hdr(f.caller, "member")); code != tc.want {
 				t.Errorf("code=%d body=%s, want %d", code, body, tc.want)
 			}
 		})

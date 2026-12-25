@@ -1,6 +1,7 @@
 package glance
 
 import (
+	"cmp"
 	"context"
 	"crypto/md5"
 	"database/sql"
@@ -50,7 +51,10 @@ type Service struct {
 	// (web_download.go).
 	importFilter *importFilter
 	importClient *http.Client
-	inFlight     writeHolds
+	inFlight     reservation.Holds
+	// routes is the policy wrapper the routes were registered through (RegisterRoutes); handlers
+	// check their route's rule through it after their lookup.
+	routes *common.Router
 }
 
 const defaultMaxImageUploadBytes int64 = 10 << 30
@@ -95,105 +99,124 @@ func (svc *Service) ImageStore() *storage.ImageStore {
 	return svc.imageStore
 }
 
-// RegisterRoutes registers Glance routes (excluding version discovery which is handled separately)
-func (svc *Service) RegisterRoutes(r *gin.RouterGroup) {
-	// Note: Version discovery (GET / and GET /v2) are registered separately
-	// in main.go without auth middleware to comply with OpenStack spec
-	//
-	// gophercloud's NewImageServiceV2() ALWAYS appends /v2 to the catalog endpoint,
-	// so we register routes WITHOUT /v2 prefix to avoid /v2/v2 doubling
+// RegisterRoutes registers Image's routes through the policy wrapper on r: the version documents at
+// the root without authentication, as upstream, and the API under /v2 behind auth.
+func (svc *Service) RegisterRoutes(r *gin.RouterGroup, auth gin.HandlerFunc) {
+	root := common.Routes(r, policyEnforcer())
+	svc.routes = root
+	const (
+		before      = common.Before
+		afterLookup = common.AfterLookup
+		unenforced  = common.Unenforced
+	)
+	none := common.Rule{}
+
+	// Version discovery: no authentication, no rule.
+	root.GET("/", none, unenforced, svc.GetVersions)
+	root.GET("/v2", none, unenforced, svc.GetVersionV2)
+
+	p := root.Group("/v2", auth)
 
 	// Images
-	r.GET("/images", svc.ListImages)
-	r.POST("/images", svc.CreateImage)
-	r.GET("/images/:id", svc.GetImage)
-	r.DELETE("/images/:id", svc.DeleteImage)
-	r.PATCH("/images/:id", svc.UpdateImage)
+	p.GET("/images", ruleGetImages, afterLookup, svc.ListImages)
+	p.POST("/images", ruleAddImage, afterLookup, svc.CreateImage)
+	p.GET("/images/:id", ruleGetImage, afterLookup, svc.GetImage)
+	p.DELETE("/images/:id", ruleDeleteImage, afterLookup, svc.DeleteImage)
+	p.PATCH("/images/:id", ruleModifyImage, afterLookup, svc.UpdateImage)
 
 	// Image data
-	r.PUT("/images/:id/file", svc.UploadImageData)
-	r.GET("/images/:id/file", svc.DownloadImageData)
+	p.PUT("/images/:id/file", ruleUploadImage, afterLookup, svc.UploadImageData)
+	p.GET("/images/:id/file", ruleDownloadImage, afterLookup, svc.DownloadImageData)
 
 	// Image import: upstream stages with PUT only, and lists the import methods at /info/import.
-	r.PUT("/images/:id/stage", svc.StageImageData)
-	r.POST("/images/:id/import", svc.ImportImage)
+	// Staging has no rule of its own: modify_image.
+	p.PUT("/images/:id/stage", ruleModifyImage, afterLookup, svc.StageImageData)
+	p.POST("/images/:id/import", ruleModifyImage, afterLookup, svc.ImportImage)
 
-	// Image members (sharing)
-	r.POST("/images/:id/members", svc.CreateImageMember)
-	r.GET("/images/:id/members", svc.ListImageMembers)
-	r.GET("/images/:id/members/:member_id", svc.GetImageMember)
-	r.PUT("/images/:id/members/:member_id", svc.UpdateImageMember)
-	r.DELETE("/images/:id/members/:member_id", svc.DeleteImageMember)
+	// Image members (sharing): get_image, then the route's rule (get_member before the row for the
+	// update and the delete).
+	p.POST("/images/:id/members", ruleAddMember, afterLookup, svc.CreateImageMember)
+	p.GET("/images/:id/members", ruleGetMembers, afterLookup, svc.ListImageMembers)
+	p.GET("/images/:id/members/:member_id", ruleShowMember, afterLookup, svc.GetImageMember)
+	p.PUT("/images/:id/members/:member_id", ruleModifyMember, afterLookup, svc.UpdateImageMember)
+	p.DELETE("/images/:id/members/:member_id", ruleDeleteMember, afterLookup, svc.DeleteImageMember)
 
 	// Image tags
-	r.PUT("/images/:id/tags/:tag", svc.AddImageTag)
-	r.DELETE("/images/:id/tags/:tag", svc.DeleteImageTag)
+	p.PUT("/images/:id/tags/:tag", ruleModifyImage, afterLookup, svc.AddImageTag)
+	p.DELETE("/images/:id/tags/:tag", ruleModifyImage, afterLookup, svc.DeleteImageTag)
 
 	// Image actions
-	r.POST("/images/:id/actions/deactivate", svc.DeactivateImage)
-	r.POST("/images/:id/actions/reactivate", svc.ReactivateImage)
+	p.POST("/images/:id/actions/deactivate", ruleDeactivate, afterLookup, svc.DeactivateImage)
+	p.POST("/images/:id/actions/reactivate", ruleReactivate, afterLookup, svc.ReactivateImage)
 
-	// Schemas
-	r.GET("/schemas/image", svc.GetImageSchema)
-	r.GET("/schemas/images", svc.GetImagesSchema)
-	r.GET("/schemas/member", svc.GetMemberSchema)
-	r.GET("/schemas/members", svc.GetMembersSchema)
+	// Schemas: no rule, any authenticated caller.
+	p.GET("/schemas/image", none, unenforced, svc.GetImageSchema)
+	p.GET("/schemas/images", none, unenforced, svc.GetImagesSchema)
+	p.GET("/schemas/member", none, unenforced, svc.GetMemberSchema)
+	p.GET("/schemas/members", none, unenforced, svc.GetMembersSchema)
 	// Metadefs schema documents (Horizon Create Image loads /schemas/metadefs/namespace).
-	r.GET("/schemas/metadefs/namespace", svc.GetMetadefNamespaceSchema)
-	r.GET("/schemas/metadefs/namespaces", svc.GetMetadefNamespacesSchema)
-	r.GET("/schemas/metadefs/resource_type", svc.GetMetadefResourceTypeSchema)
-	r.GET("/schemas/metadefs/resource_types", svc.GetMetadefResourceTypesSchema)
-	r.GET("/schemas/metadefs/object", svc.GetMetadefObjectSchema)
-	r.GET("/schemas/metadefs/objects", svc.GetMetadefObjectsSchema)
-	r.GET("/schemas/metadefs/property", svc.GetMetadefPropertySchema)
-	r.GET("/schemas/metadefs/properties", svc.GetMetadefPropertiesSchema)
-	r.GET("/schemas/metadefs/tag", svc.GetMetadefTagSchema)
-	r.GET("/schemas/metadefs/tags", svc.GetMetadefTagsSchema)
+	p.GET("/schemas/metadefs/namespace", none, unenforced, svc.GetMetadefNamespaceSchema)
+	p.GET("/schemas/metadefs/namespaces", none, unenforced, svc.GetMetadefNamespacesSchema)
+	p.GET("/schemas/metadefs/resource_type", none, unenforced, svc.GetMetadefResourceTypeSchema)
+	p.GET("/schemas/metadefs/resource_types", none, unenforced, svc.GetMetadefResourceTypesSchema)
+	p.GET("/schemas/metadefs/object", none, unenforced, svc.GetMetadefObjectSchema)
+	p.GET("/schemas/metadefs/objects", none, unenforced, svc.GetMetadefObjectsSchema)
+	p.GET("/schemas/metadefs/property", none, unenforced, svc.GetMetadefPropertySchema)
+	p.GET("/schemas/metadefs/properties", none, unenforced, svc.GetMetadefPropertiesSchema)
+	p.GET("/schemas/metadefs/tag", none, unenforced, svc.GetMetadefTagSchema)
+	p.GET("/schemas/metadefs/tags", none, unenforced, svc.GetMetadefTagsSchema)
 
-	// Tasks and import
-	r.POST("/tasks", svc.CreateTask)
-	r.GET("/tasks", svc.ListTasks)
-	r.GET("/tasks/:id", svc.GetTask)
+	// Tasks: tasks_api_access, checked before anything else (tasks.py).
+	p.POST("/tasks", ruleTasksAPIAccess, before, svc.CreateTask)
+	p.GET("/tasks", ruleTasksAPIAccess, before, svc.ListTasks)
+	p.GET("/tasks/:id", ruleTasksAPIAccess, before, svc.GetTask)
 
 	// Discovery, at upstream's paths (SPEC-038 FR-013)
-	r.GET("/info/import", svc.GetImageImportInfo)
-	r.GET("/info/stores", svc.ListStores)
-	r.GET("/info/stores/detail", svc.GetStoresDetail)
+	p.GET("/info/import", none, unenforced, svc.GetImageImportInfo)
+	p.GET("/info/stores", none, unenforced, svc.ListStores)
+	p.GET("/info/stores/detail", ruleStoresDetail, before, svc.GetStoresDetail)
 
 	// Metadefs
-	r.GET("/metadefs/namespaces", svc.ListMetadefNamespaces)
-	r.POST("/metadefs/namespaces", svc.CreateMetadefNamespace)
-	r.GET("/metadefs/namespaces/:namespace", svc.GetMetadefNamespace)
-	r.PUT("/metadefs/namespaces/:namespace", svc.UpdateMetadefNamespace)
-	r.DELETE("/metadefs/namespaces/:namespace", svc.DeleteMetadefNamespace)
-	r.GET("/metadefs/resource_types", svc.ListMetadefResourceTypes)
+	p.GET("/metadefs/namespaces", ruleGetNamespaces, before, svc.ListMetadefNamespaces)
+	p.POST("/metadefs/namespaces", ruleAddNamespace, afterLookup, svc.CreateMetadefNamespace)
+	p.GET("/metadefs/namespaces/:namespace", ruleGetNamespace, afterLookup, svc.GetMetadefNamespace)
+	p.PUT("/metadefs/namespaces/:namespace", ruleModifyNamespace, afterLookup, svc.UpdateMetadefNamespace)
+	p.DELETE("/metadefs/namespaces/:namespace", ruleDeleteNamespace, afterLookup, svc.DeleteMetadefNamespace)
+	p.GET("/metadefs/resource_types", ruleListResourceTypes, before, svc.ListMetadefResourceTypes)
 
 	// Cache management, at upstream's paths (SPEC-038 FR-013)
-	r.GET("/cache", svc.ListCache)
-	r.DELETE("/cache", svc.ClearCache)
-	r.PUT("/cache/:id", svc.CacheImage)
-	r.DELETE("/cache/:id", svc.DeleteCacheEntry)
+	p.GET("/cache", ruleCacheList, before, svc.ListCache)
+	p.DELETE("/cache", ruleCacheDelete, before, svc.ClearCache)
+	p.PUT("/cache/:id", ruleCacheImage, afterLookup, svc.CacheImage)
+	p.DELETE("/cache/:id", ruleCacheDelete, afterLookup, svc.DeleteCacheEntry)
 	if svc.release.Image.CacheMaintenance {
-		r.POST("/cache/clean", svc.CleanCache)
-		r.POST("/cache/prune", svc.PruneCache)
-		r.GET("/cache/nodes/:id", svc.CachedNodes)
+		p.POST("/cache/clean", ruleCacheClean, before, svc.CleanCache)
+		p.POST("/cache/prune", ruleCachePrune, before, svc.PruneCache)
+		p.GET("/cache/nodes/:id", ruleListCachedNodes, before, svc.CachedNodes)
 		// Upstream answers any other method on these paths with 405 naming only theirs; gin alone
 		// would also name /cache/:id's PUT and DELETE (research R3).
-		rejectOtherMethods(r, "/cache/clean", http.MethodPost)
-		rejectOtherMethods(r, "/cache/prune", http.MethodPost)
-		rejectOtherMethods(r, "/cache/nodes/:id", http.MethodGet)
+		rejectOtherMethods(p, "/cache/clean", http.MethodPost)
+		rejectOtherMethods(p, "/cache/prune", http.MethodPost)
+		rejectOtherMethods(p, "/cache/nodes/:id", http.MethodGet)
 	}
 }
 
-// rejectOtherMethods answers every method but allowed on path with 405, Allow: allowed.
-func rejectOtherMethods(r gin.IRoutes, path, allowed string) {
+// rejectOtherMethods answers every method but allowed on path with 405, Allow: allowed. The
+// rejections carry no rule.
+func rejectOtherMethods(p *common.Router, path, allowed string) {
 	reject := func(c *gin.Context) {
 		c.Header("Allow", allowed)
 		common.SendError(c, common.NewMethodNotAllowedError(c.Request.Method))
 	}
-	for _, method := range []string{http.MethodGet, http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete} {
-		if method != allowed {
-			r.Handle(method, path, reject)
+	for _, m := range []struct {
+		method string
+		handle func(string, common.Rule, common.When, ...gin.HandlerFunc)
+	}{
+		{http.MethodGet, p.GET}, {http.MethodPost, p.POST}, {http.MethodPut, p.PUT},
+		{http.MethodPatch, p.PATCH}, {http.MethodDelete, p.DELETE},
+	} {
+		if m.method != allowed {
+			m.handle(path, common.Rule{}, common.Unenforced, reject)
 		}
 	}
 }
@@ -208,6 +231,9 @@ type CreateImageRequest struct {
 	MinRAM          int      `json:"min_ram"`
 	Protected       bool     `json:"protected"`
 	Tags            []string `json:"tags"`
+	// Owner is the `owner` as sent: nil when absent (the caller's project), `null` for an ownerless
+	// image. Only an administrator names another project, or none (add_image binds to it).
+	Owner json.RawMessage `json:"owner"`
 }
 
 // GetVersions returns all available API versions: the selected release's list, in order
@@ -245,130 +271,136 @@ func (svc *Service) GetVersionV2(c *gin.Context) {
 	})
 }
 
-// CreateImage creates a new image
+// CreateImage creates a new image: the body, as upstream's deserializer checks it, then add_image on
+// the owner as sent and the rule the visibility needs of its own (authorizeCreateOwner), then the
+// image and its tags.
 func (svc *Service) CreateImage(c *gin.Context) {
 	var req CreateImageRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
+	if err := c.ShouldBindBodyWithJSON(&req); err != nil {
 		common.SendError(c, common.NewBadRequestError("invalid request body"))
 		return
 	}
-
-	projectID := c.GetString("project_id")
-	imageID := uuid.New().String()
-
-	// Set defaults
-	visibility := "private"
-	if req.Visibility != "" {
-		// Same vocabulary as the patch path, through the same predicate. This path had no
-		// domain check at all, so `{"visibility":"nonsense"}` was answered 201 and stored a
-		// value nothing honours.
-		if !validImageVisibility(req.Visibility) {
-			common.SendError(c, common.NewInvalidValueError("visibility", req.Visibility,
-				strings.Join(imageVisibilities, " or ")))
-			return
-		}
-		visibility = req.Visibility
-	}
-
-	diskFormat := "qcow2"
-	if req.DiskFormat != "" {
-		diskFormat = req.DiskFormat
-	}
-
-	containerFormat := "bare"
-	if req.ContainerFormat != "" {
-		containerFormat = req.ContainerFormat
-	}
-
-	// Name length is validated with the tags, for the same reason: the
-	// column is VARCHAR(255) and upstream's schema answers 400, not a 500
-	// from the overflow after (part of) the write failed.
-	if utf8.RuneCountInString(req.Name) > 255 {
-		common.SendError(c, common.NewBadRequestError("image name too long (max 255 characters)"))
+	visibility, perr := req.checkedVisibility()
+	if perr != nil {
+		common.SendError(c, perr)
 		return
 	}
-
-	// Tag length is validated BEFORE the image row is written — upstream's
-	// schema caps a tag at 255 characters and answers 400, while the column's
-	// VARCHAR(255) would turn an over-long tag into a 500 after the image was
-	// already committed.
-	for _, tag := range req.Tags {
-		if utf8.RuneCountInString(tag) > 255 {
-			common.SendError(c, common.NewBadRequestError("image tag too long (max 255 characters)"))
-			return
-		}
+	owner, ok := svc.authorizeCreateOwner(c, req.Owner, visibility)
+	if !ok {
+		return
 	}
-
-	// Insert into database. Record the owning project for images of EVERY visibility,
-	// not just private ones — visibility governs who can see an image, ownership governs
-	// who can delete it (F6, FR-014). Storing public images ownerless (project_id NULL)
-	// was the root cause of the delete no-op.
-	now := time.Now()
-	// Image and tags land in ONE transaction: a tag-insert failure used to
-	// answer 500 with the image row already committed, so the client's
-	// retry created a duplicate image (upstream creates them atomically).
-	tx, err := svc.pool.Begin(c.Request.Context())
+	created, err := svc.insertImage(c.Request.Context(), req, owner, visibility)
 	if err != nil {
-		log.Error().Err(err).Str("operation", "create_image").Msg("failed to begin transaction")
+		log.Error().Err(err).Str("operation", "create_image").Msg("failed to create image")
 		common.SendError(c, common.NewInternalServerError("failed to create image"))
 		return
 	}
-	defer func() { _ = tx.Rollback(c.Request.Context()) }() // no-op once committed
-
-	_, err = tx.Exec(c.Request.Context(), `
-		INSERT INTO images (id, name, project_id, status, visibility, disk_format, container_format, min_disk_gb, min_ram_mb, rbd_pool, rbd_image, created_at, updated_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
-	`, imageID, req.Name, sql.NullString{String: projectID, Valid: projectID != ""}, "queued", visibility, diskFormat, containerFormat, req.MinDisk, req.MinRAM, svc.cephPool, "image-"+imageID, now, now)
-
-	if err != nil {
-		log.Error().Err(err).Str("operation", "create_image").Msg("failed to insert image into database")
-		common.SendError(c, common.NewInternalServerError("failed to create image"))
-		return
-	}
-
-	// Persist the requested tags. The 201 response below echoes req.Tags, but
-	// the rows were never written before, so a follow-up show returned `tags: []`
-	// — `openstack image create --tag` silently dropped them (SPEC-031). The
-	// dedicated PUT uses the same ON CONFLICT DO NOTHING, so a request repeating
-	// a tag stays legal. Length was validated above, before the image row.
-	for _, tag := range req.Tags {
-		if _, err := tx.Exec(c.Request.Context(), `
-			INSERT INTO image_tags (image_id, tag)
-			VALUES ($1, $2)
-			ON CONFLICT (image_id, tag) DO NOTHING
-		`, imageID, tag); err != nil {
-			log.Error().Err(err).Str("operation", "create_image").Str("image_id", imageID).Msg("failed to insert image tag")
-			common.SendError(c, common.NewInternalServerError("failed to create image"))
-			return
-		}
-	}
-
-	if err := tx.Commit(c.Request.Context()); err != nil {
-		log.Error().Err(err).Str("operation", "create_image").Msg("failed to commit image transaction")
-		common.SendError(c, common.NewInternalServerError("failed to create image"))
-		return
-	}
-
-	c.JSON(http.StatusCreated, gin.H{
-		"id":               imageID,
-		"name":             req.Name,
-		"status":           "queued",
-		"visibility":       visibility,
-		"disk_format":      diskFormat,
-		"container_format": containerFormat,
-		"min_disk":         req.MinDisk,
-		"min_ram":          req.MinRAM,
-		"protected":        req.Protected,
-		"tags":             req.Tags,
-		"created_at":       now.Format(time.RFC3339),
-		"updated_at":       now.Format(time.RFC3339),
-		"self":             fmt.Sprintf("/v2/images/%s", imageID),
-		"file":             fmt.Sprintf("/v2/images/%s/file", imageID),
-		"schema":           "/v2/schemas/image",
-	})
+	c.JSON(http.StatusCreated, created)
 }
 
-// ListImages lists all images
+// checkedVisibility checks the body's visibility, name and tags as upstream's schema does, before
+// any rule, and answers the visibility, private when absent. The name and tag columns are
+// VARCHAR(255): upstream's 400, not a 500 from the overflow after (part of) the write.
+func (req CreateImageRequest) checkedVisibility() (string, *common.OpenStackError) {
+	// The patch path's vocabulary, through the same predicate.
+	if req.Visibility != "" && !validImageVisibility(req.Visibility) {
+		return "", common.NewInvalidValueError("visibility", req.Visibility, strings.Join(imageVisibilities, " or "))
+	}
+	if utf8.RuneCountInString(req.Name) > 255 {
+		return "", common.NewBadRequestError("image name too long (max 255 characters)")
+	}
+	for _, tag := range req.Tags {
+		if utf8.RuneCountInString(tag) > 255 {
+			return "", common.NewBadRequestError("image tag too long (max 255 characters)")
+		}
+	}
+	return cmp.Or(req.Visibility, "private"), nil
+}
+
+// authorizeCreateOwner checks a create's owner, raw as sent: upstream's schema (a string of at most
+// 255 characters, or null), then add_image on the owner as upstream's controller sees it — the
+// caller's project when absent, none when null (images.py:97-102) — with upstream's text when it is
+// not the caller's (v2/policy.py:243-258); then the owner as Lightstack stores it, a project id or
+// NULL, and the rule visibility needs of its own on it. ok is false once the answer is written.
+func (svc *Service) authorizeCreateOwner(c *gin.Context, raw json.RawMessage, visibility string) (sql.NullString, bool) {
+	asSent, perr := createOwnerAsSent(c, raw)
+	if perr != nil {
+		common.SendError(c, perr)
+		return sql.NullString{}, false
+	}
+	project, _ := asSent.(string)
+	if !withRefusalText(c, foreignOwnerRefusal(c, asSent), func() bool {
+		return svc.authorize(c, common.Target{Projects: []string{project}})
+	}) {
+		return sql.NullString{}, false
+	}
+	owner := sql.NullString{String: project, Valid: project != ""}
+	if raw != nil {
+		if owner, perr = storedOwner("owner", asSent); perr != nil {
+			common.SendError(c, perr)
+			return sql.NullString{}, false
+		}
+	}
+	return owner, svc.authorizeVisibility(c, common.Target{Projects: []string{owner.String}}, visibility)
+}
+
+// createOwnerAsSent is a create's owner as upstream's controller sees it: the caller's project when
+// raw is absent, else raw's value — a string or nil — checked against upstream's schema.
+func createOwnerAsSent(c *gin.Context, raw json.RawMessage) (any, *common.OpenStackError) {
+	if raw == nil {
+		return c.GetString("project_id"), nil
+	}
+	var asSent any
+	_ = json.Unmarshal(raw, &asSent) // raw is a value of the JSON body bound
+	return asSent, checkOwnerValue("owner", asSent)
+}
+
+// insertImage stores an authorized create — the image, queued, with its formats defaulted, and its
+// tags, in one transaction, so a failed tag leaves no image for the client's retry to duplicate —
+// and answers it as the create renders it. Every image records its owner, whatever its visibility:
+// ownership governs who may delete it (F6, FR-014).
+func (svc *Service) insertImage(ctx context.Context, req CreateImageRequest, owner sql.NullString, visibility string) (gin.H, error) {
+	record := imageRecord{
+		id: uuid.New().String(), name: req.Name, status: "queued", visibility: visibility, owner: owner,
+		diskFormat: new(cmp.Or(req.DiskFormat, "qcow2")), containerFormat: new(cmp.Or(req.ContainerFormat, "bare")),
+		minDisk: req.MinDisk, minRAM: req.MinRAM, createdAt: time.Now(),
+	}
+	record.updatedAt = record.createdAt
+	err := database.WithTx(ctx, svc.pool, func(tx database.Tx) error {
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO images (id, name, project_id, status, visibility, disk_format, container_format, min_disk_gb, min_ram_mb, rbd_pool, rbd_image, created_at, updated_at)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+		`, record.id, record.name, owner, record.status, visibility, *record.diskFormat, *record.containerFormat,
+			req.MinDisk, req.MinRAM, svc.cephPool, "image-"+record.id, record.createdAt, record.updatedAt); err != nil {
+			return fmt.Errorf("insert image: %w", err)
+		}
+		return insertTags(ctx, tx, record.id, req.Tags)
+	})
+	if err != nil {
+		return nil, err
+	}
+	created := record.view()
+	created["protected"] = req.Protected
+	created["tags"] = req.Tags
+	return created, nil
+}
+
+// insertTags stores a new image's tags. The dedicated PUT uses the same ON CONFLICT DO NOTHING, so
+// a create repeating a tag stays legal (SPEC-031).
+func insertTags(ctx context.Context, tx database.Tx, imageID string, tags []string) error {
+	for _, tag := range tags {
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO image_tags (image_id, tag) VALUES ($1, $2)
+			ON CONFLICT (image_id, tag) DO NOTHING
+		`, imageID, tag); err != nil {
+			return fmt.Errorf("insert tag of image %s: %w", imageID, err)
+		}
+	}
+	return nil
+}
+
+// ListImages lists the images the caller may read: the query as upstream's deserializer checks it
+// (images.py:1663-1690), then get_images on the caller's project (:549-553), then the list.
 func (svc *Service) ListImages(c *gin.Context) {
 	projectID := c.GetString("project_id")
 
@@ -385,6 +417,9 @@ func (svc *Service) ListImages(c *gin.Context) {
 	case "pending", "accepted", "rejected", "all":
 	default:
 		common.SendError(c, common.NewBadRequestError("Invalid status: "+memberStatus))
+		return
+	}
+	if !svc.authorize(c, common.CallerTarget(c)) {
 		return
 	}
 
@@ -422,7 +457,7 @@ func (svc *Service) ListImages(c *gin.Context) {
 		OR (i.visibility = 'shared' AND ` + caller + ` <> '' AND EXISTS (
 			SELECT 1 FROM image_members m
 			WHERE m.image_id = i.id
-			  AND replace(lower(m.member_id), '-', '') = replace(` + caller + `, '-', '')
+			  AND ` + common.MemberIDMatches("m.member_id", caller) + `
 			  AND (` + membership + ` = 'all' OR m.status = ` + membership + `))))`)
 	switch visibility {
 	case "":
@@ -511,7 +546,7 @@ func (svc *Service) ListImages(c *gin.Context) {
 	where := f.Where()
 	limitOffset := fmt.Sprintf(" LIMIT %s OFFSET %s", f.Arg(limit), f.Arg(offset))
 	rows, err := svc.pool.Query(c.Request.Context(), `
-		SELECT i.id, i.name, i.status, i.visibility, i.size_bytes, i.disk_format, i.container_format, i.min_disk_gb, i.min_ram_mb, i.created_at, i.updated_at
+		SELECT `+imageRecordColumns+`
 		FROM images i`+where+`
 		ORDER BY i.created_at DESC, i.id DESC`+limitOffset, f.Args()...)
 
@@ -524,40 +559,13 @@ func (svc *Service) ListImages(c *gin.Context) {
 
 	var images []gin.H
 	for rows.Next() {
-		var id, name, status, visibility string
-		// Nullable, and null in upstream's schema until set. A plain string would make pgx
-		// end the whole result set on one image without formats, failing every caller's list.
-		var diskFormat, containerFormat *string
-		var sizeBytes sql.NullInt64
-		var minDisk, minRAM int
-		var createdAt, updatedAt time.Time
-
-		if err := rows.Scan(&id, &name, &status, &visibility, &sizeBytes, &diskFormat, &containerFormat, &minDisk, &minRAM, &createdAt, &updatedAt); err != nil {
-			log.Warn().Err(err).Str("operation", "ListImages").Msg("failed to scan row")
-			continue
+		row, err := scanImageRecord(rows)
+		if err != nil {
+			log.Error().Err(err).Str("operation", "list_images").Msg("failed to scan an image row")
+			common.SendError(c, common.NewInternalServerError("failed to read results"))
+			return
 		}
-
-		image := gin.H{
-			"id":               id,
-			"name":             name,
-			"status":           status,
-			"visibility":       visibility,
-			"disk_format":      diskFormat,
-			"container_format": containerFormat,
-			"min_disk":         minDisk,
-			"min_ram":          minRAM,
-			"created_at":       createdAt.Format(time.RFC3339),
-			"updated_at":       updatedAt.Format(time.RFC3339),
-			"self":             fmt.Sprintf("/v2/images/%s", id),
-			"file":             fmt.Sprintf("/v2/images/%s/file", id),
-			"schema":           "/v2/schemas/image",
-		}
-
-		if sizeBytes.Valid {
-			image["size"] = sizeBytes.Int64
-		}
-
-		images = append(images, image)
+		images = append(images, row.view())
 	}
 	if err := rows.Err(); err != nil {
 		log.Error().Err(err).Msg("rows iteration error")
@@ -593,123 +601,202 @@ func imageCacheKey(projectID string, admin bool, imageID string) string {
 	return "image:" + projectID + ":" + scope + ":" + imageID
 }
 
-// GetImage returns a single image
+// noImageFound is upstream's 404 for an image the caller cannot see, on show, patch, data, staging,
+// import and the actions (glance/api/v2/images.py, image_data.py, image_actions.py).
+func noImageFound(imageID string) *common.OpenStackError {
+	return common.NewItemNotFoundError("No image found with ID " + imageID)
+}
+
+// imageNotFound is upstream's 404 for an image the caller cannot see, on tags, members and the cache
+// (image_tags.py, image_members.py, cached_images.py).
+func imageNotFound(imageID string) *common.OpenStackError {
+	return common.NewItemNotFoundError(fmt.Sprintf("Image %s not found.", imageID))
+}
+
+// lookupImage is the visibility lookup each route on one image starts with, before any rule
+// (common.ImageVisibleSQL, upstream's image_repo.get): an image the caller cannot see answers
+// notFound, as one that does not exist. ok is false once the answer is written.
+func (svc *Service) lookupImage(c *gin.Context, imageID string, notFound *common.OpenStackError) (imageRef, bool) {
+	img, err := svc.readImageRef(c, imageID)
+	switch {
+	case errors.Is(err, database.ErrNoRows):
+		common.SendError(c, notFound)
+	case err != nil:
+		log.Error().Err(err).Str("image_id", imageID).Msg("failed to look up image")
+		common.SendError(c, common.NewInternalServerError("failed to look up image"))
+	default:
+		return img, true
+	}
+	return imageRef{}, false
+}
+
+// readImageRef reads what the visibility lookup reads of an image the caller may see.
+func (svc *Service) readImageRef(c *gin.Context, imageID string) (img imageRef, err error) {
+	var owner sql.NullString
+	err = svc.pool.QueryRow(c.Request.Context(),
+		`SELECT i.id, i.project_id, i.visibility, i.status, i.size_bytes,
+		        COALESCE(i.disk_format, ''), COALESCE(i.container_format, '')
+		 FROM images i WHERE i.id::text = $1 AND `+common.ImageVisibleSQL("i", 2, 3),
+		imageID, common.CallerProjectID(c.GetString("project_id")), common.HasRole(c, common.RoleAdmin),
+	).Scan(&img.id, &owner, &img.visibility, &img.status, &img.size, &img.diskFormat, &img.containerFormat)
+	img.owner = owner.String
+	img.consumer = consumerOf(c, img.owner, img.visibility)
+	return img, err
+}
+
+// authorizeImage is lookupImage, then the route's rule on the image's owner (member@owner), preceded
+// by before. ok is false once a refusal is written.
+func (svc *Service) authorizeImage(c *gin.Context, imageID string, notFound *common.OpenStackError, before ...common.Rule) (imageRef, bool) {
+	img, ok := svc.lookupImage(c, imageID, notFound)
+	if !ok || !svc.authorize(c, img.ownerTarget(), before...) {
+		return imageRef{}, false
+	}
+	return img, true
+}
+
+// GetImage returns a single image: the visibility lookup, then get_image.
 func (svc *Service) GetImage(c *gin.Context) {
-	imageID := c.Param("id")
-	projectID := c.GetString("project_id")
-	admin := common.HasRole(c, common.RoleAdmin)
-	ctx := c.Request.Context()
+	svc.showImage(c, true)
+}
 
-	// Try cache first. The key is scoped to the caller (see imageCacheKey): this lookup
-	// happens before the visibility predicate below, so an unscoped key would serve one
-	// tenant's private image to another.
-	if svc.cache != nil {
-		var cached gin.H
-		if err := svc.cache.Get(ctx, imageCacheKey(projectID, admin, imageID), &cached); err == nil {
-			c.JSON(http.StatusOK, cached)
-			return
-		}
-	}
-
-	// Cache miss - query database
-	var id, name, status, visibility string
-	var diskFormat, containerFormat *string // nullable, see ListImages
-	var checksum sql.NullString
-	var sizeBytes sql.NullInt64
-	var minDisk, minRAM int
-	var createdAt, updatedAt time.Time
-
-	// By id or by name (a Lightstack extension), and only an image the caller may read, by
-	// upstream's rule for reading one image (SPEC-020 FR-026).
-	err := svc.pool.QueryRow(ctx, `
-		SELECT i.id, i.name, i.status, i.visibility, i.size_bytes, i.disk_format, i.container_format, i.min_disk_gb, i.min_ram_mb, i.checksum, i.created_at, i.updated_at
-		FROM images i
-		WHERE (i.id::text = $1 OR i.name = $1) AND `+common.ImageVisibleSQL("i", 2, 3)+`
-		LIMIT 1
-	`, imageID, common.CallerProjectID(projectID), admin).Scan(&id, &name, &status, &visibility, &sizeBytes, &diskFormat, &containerFormat, &minDisk, &minRAM, &checksum, &createdAt, &updatedAt)
-
-	if errors.Is(err, database.ErrNoRows) {
-		common.SendError(c, common.NewNotFoundError("image"))
+// showImage answers an image the caller may read; authorize checks get_image after the lookup, as
+// GetImage does. A patch shows the image it has just written, authorized already.
+func (svc *Service) showImage(c *gin.Context, authorize bool) {
+	image, cached, ok := svc.imageView(c, c.Param("id"))
+	if !ok || authorize && !svc.authorize(c, viewTarget(image)) {
 		return
 	}
-	if err != nil {
-		log.Error().Err(err).Str("operation", "get_image").Str("image_id", imageID).Msg("failed to query image")
-		common.SendError(c, common.NewInternalServerError("failed to get image"))
-		return
+	if !cached && svc.cache != nil {
+		svc.cache.TrySet(c.Request.Context(), callerImageCacheKey(c, image["id"].(string)), image, 1*time.Hour)
 	}
-
-	image := gin.H{
-		"id":               id,
-		"name":             name,
-		"status":           status,
-		"visibility":       visibility,
-		"disk_format":      diskFormat,
-		"container_format": containerFormat,
-		"min_disk":         minDisk,
-		"min_ram":          minRAM,
-		"created_at":       createdAt.Format(time.RFC3339),
-		"updated_at":       updatedAt.Format(time.RFC3339),
-		"self":             fmt.Sprintf("/v2/images/%s", id),
-		"file":             fmt.Sprintf("/v2/images/%s/file", id),
-		"schema":           "/v2/schemas/image",
-	}
-
-	if sizeBytes.Valid {
-		image["size"] = sizeBytes.Int64
-	}
-
-	if checksum.Valid && checksum.String != "" {
-		image["checksum"] = checksum.String
-	}
-
-	// Load tags
-	rows, err := svc.pool.Query(ctx,
-		"SELECT tag FROM image_tags WHERE image_id = $1 ORDER BY tag",
-		id,
-	)
-	if err == nil {
-		defer rows.Close()
-		var tags []string
-		for rows.Next() {
-			var tag string
-			if err := rows.Scan(&tag); err != nil {
-				log.Warn().Err(err).Str("operation", "GetImage").Msg("failed to scan row")
-			} else {
-				tags = append(tags, tag)
-			}
-		}
-		if err := rows.Err(); err != nil {
-			log.Error().Err(err).Msg("rows iteration error")
-			common.SendError(c, common.NewInternalServerError("failed to read results"))
-			return
-		}
-		if tags == nil {
-			tags = []string{}
-		}
-		image["tags"] = tags
-	}
-
-	// Store in cache (1h TTL per config)
-	if svc.cache != nil {
-		svc.cache.TrySet(ctx, imageCacheKey(projectID, admin, id), image, 1*time.Hour)
-	}
-
 	c.JSON(http.StatusOK, image)
 }
 
-// imageDeleteAuthz applies upstream Glance's delete authorization (F6): the image's
-// owner, or an admin, may delete it. Returns 0 to proceed; http.StatusForbidden when
-// the caller can see the image (it is public) but does not own it; http.StatusNotFound
-// to hide an image the caller cannot see (private and not owned). Visibility controls
-// who can see the image, ownership controls who can delete it.
-func imageDeleteAuthz(isAdmin bool, owner sql.NullString, caller, visibility string) int {
-	if isAdmin || (owner.Valid && owner.String == caller) {
-		return 0
+// callerImageCacheKey is imageCacheKey for the caller of c.
+func callerImageCacheKey(c *gin.Context, imageID string) string {
+	return imageCacheKey(c.GetString("project_id"), common.HasRole(c, common.RoleAdmin), imageID)
+}
+
+// imageView is the view of an image the caller may read, cached or read, and whether it came from
+// the cache. The cache is tried first. Its key is scoped to the caller (imageCacheKey): the entry is
+// read before any visibility predicate, so an unscoped key would serve one tenant's private image to
+// another. A cached view was visible to the key's callers, and carries what get_image binds to
+// (viewTarget). ok is false once the answer is written.
+func (svc *Service) imageView(c *gin.Context, imageID string) (image gin.H, cached, ok bool) {
+	if svc.cache != nil && svc.cache.Get(c.Request.Context(), callerImageCacheKey(c, imageID), &image) == nil {
+		return image, true, true
 	}
-	if visibility == "public" {
-		return http.StatusForbidden
+	image, err := svc.queryImageView(c, imageID)
+	switch {
+	case errors.Is(err, database.ErrNoRows):
+		common.SendError(c, noImageFound(imageID))
+	case err != nil:
+		log.Error().Err(err).Str("operation", "get_image").Str("image_id", imageID).Msg("failed to read image")
+		common.SendError(c, common.NewInternalServerError("failed to get image"))
+	default:
+		return image, false, true
 	}
-	return http.StatusNotFound
+	return nil, false, false
+}
+
+// queryImageView reads the view of an image the caller may read, by id or by name (a Lightstack
+// extension), by upstream's rule for reading one image (SPEC-020 FR-026), with its tags.
+func (svc *Service) queryImageView(c *gin.Context, imageID string) (gin.H, error) {
+	row, err := scanImageRecord(svc.pool.QueryRow(c.Request.Context(), `
+		SELECT `+imageRecordColumns+`
+		FROM images i
+		WHERE (i.id::text = $1 OR i.name = $1) AND `+common.ImageVisibleSQL("i", 2, 3)+`
+		LIMIT 1
+	`, imageID, common.CallerProjectID(c.GetString("project_id")), common.HasRole(c, common.RoleAdmin)))
+	if err != nil {
+		return nil, err
+	}
+	tags, err := svc.imageTags(c.Request.Context(), row.id)
+	image := row.view()
+	image["tags"] = tags
+	return image, err
+}
+
+// imageTags reads an image's tags, in order; never nil.
+func (svc *Service) imageTags(ctx context.Context, imageID string) ([]string, error) {
+	rows, err := svc.pool.Query(ctx, "SELECT tag FROM image_tags WHERE image_id = $1 ORDER BY tag", imageID)
+	if err != nil {
+		return nil, fmt.Errorf("query tags of image %s: %w", imageID, err)
+	}
+	defer rows.Close()
+	tags := []string{}
+	for rows.Next() {
+		var tag string
+		if err := rows.Scan(&tag); err != nil {
+			return nil, fmt.Errorf("scan a tag of image %s: %w", imageID, err)
+		}
+		tags = append(tags, tag)
+	}
+	return tags, rows.Err()
+}
+
+// imageRecord is an image's row as its views render it.
+type imageRecord struct {
+	id, name, status, visibility string
+	owner                        sql.NullString // NULL for an ownerless image
+	// Nullable, and null in upstream's schema until set. A plain string would make pgx end the whole
+	// result set on one image without formats, failing every caller's list.
+	diskFormat, containerFormat *string
+	size                        sql.NullInt64
+	checksum                    sql.NullString
+	minDisk, minRAM             int
+	createdAt, updatedAt        time.Time
+}
+
+// imageRecordColumns are the columns scanImageRecord reads, in its order, of the images row aliased i.
+const imageRecordColumns = `i.id, i.name, i.status, i.visibility, i.project_id, i.disk_format, i.container_format,
+	i.size_bytes, i.checksum, i.min_disk_gb, i.min_ram_mb, i.created_at, i.updated_at`
+
+// scanImageRecord reads one row of imageRecordColumns.
+func scanImageRecord(row interface{ Scan(dest ...any) error }) (imageRecord, error) {
+	var r imageRecord
+	err := row.Scan(&r.id, &r.name, &r.status, &r.visibility, &r.owner, &r.diskFormat, &r.containerFormat,
+		&r.size, &r.checksum, &r.minDisk, &r.minRAM, &r.createdAt, &r.updatedAt)
+	return r, err
+}
+
+// view is the image as its views render it (images.py _format_image), tags aside. owner is null for
+// an ownerless image, as upstream renders an owner of None.
+func (r imageRecord) view() gin.H {
+	image := gin.H{
+		"id":               r.id,
+		"name":             r.name,
+		"status":           r.status,
+		"visibility":       r.visibility,
+		"owner":            nil,
+		"disk_format":      r.diskFormat,
+		"container_format": r.containerFormat,
+		"min_disk":         r.minDisk,
+		"min_ram":          r.minRAM,
+		"created_at":       r.createdAt.Format(time.RFC3339),
+		"updated_at":       r.updatedAt.Format(time.RFC3339),
+		"self":             fmt.Sprintf("/v2/images/%s", r.id),
+		"file":             fmt.Sprintf("/v2/images/%s/file", r.id),
+		"schema":           "/v2/schemas/image",
+	}
+	if r.owner.Valid {
+		image["owner"] = r.owner.String
+	}
+	if r.size.Valid {
+		image["size"] = r.size.Int64
+	}
+	if r.checksum.Valid && r.checksum.String != "" {
+		image["checksum"] = r.checksum.String
+	}
+	return image
+}
+
+// viewTarget is the target of an image as its view renders it: what a show, cached or not, binds
+// get_image to.
+func viewTarget(image gin.H) common.Target {
+	owner, _ := image["owner"].(string)
+	visibility, _ := image["visibility"].(string)
+	return imageRef{owner: owner, visibility: visibility}.ownerTarget()
 }
 
 // imageInUse reports whether any instance boots from the image (instances.image_id)
@@ -728,38 +815,15 @@ func (svc *Service) imageInUse(ctx context.Context, imageID string) (bool, error
 	return inUse, err
 }
 
-// DeleteImage removes an image, authorized owner-or-admin per upstream Glance (F6):
-// 404 when it doesn't exist or the caller cannot see it, 403 when visible but not
-// owned, 409 when in use, 204 on success.
+// DeleteImage removes an image: the visibility lookup, then delete_image on the image's owner
+// (member@owner; 403 for a visible image, 404 for an invisible one), 409 when in use, 204 on
+// success.
 func (svc *Service) DeleteImage(c *gin.Context) {
 	imageID := c.Param("id")
-	projectID := c.GetString("project_id")
 	ctx := c.Request.Context()
 
-	// Look up the image's owner and visibility; a missing row is 404. Authorization
-	// then follows upstream Glance — owner-or-admin may delete (F6, FR-014a).
-	var owner sql.NullString
-	var visibility string
-	err := svc.pool.QueryRow(ctx,
-		"SELECT project_id, visibility FROM images WHERE id = $1",
-		imageID,
-	).Scan(&owner, &visibility)
-	if errors.Is(err, database.ErrNoRows) {
-		common.SendError(c, common.NewNotFoundError("image"))
-		return
-	}
-	if err != nil {
-		log.Error().Err(err).Str("operation", "delete_image_lookup").Str("image_id", imageID).Msg("failed to look up image")
-		common.SendError(c, common.NewInternalServerError("failed to delete image"))
-		return
-	}
-
-	switch imageDeleteAuthz(common.HasRole(c, common.RoleAdmin), owner, projectID, visibility) {
-	case http.StatusNotFound:
-		common.SendError(c, common.NewNotFoundError("image"))
-		return
-	case http.StatusForbidden:
-		common.SendError(c, common.NewForbiddenError("not authorized to delete this image"))
+	if _, ok := svc.authorizeImage(c, imageID,
+		common.NewItemNotFoundError(fmt.Sprintf("Failed to find image %s to delete", imageID))); !ok {
 		return
 	}
 
@@ -814,6 +878,14 @@ type imageFieldKind int
 const (
 	imageFieldString imageFieldKind = iota
 	imageFieldInt
+	imageFieldProject // a project id: the owner
+)
+
+// ownerColumn is the column `/owner` writes, which only an administrator may (UpdateImage), and
+// visibilityColumn the one `/visibility` writes, which some values need a rule of their own for.
+const (
+	ownerColumn      = "project_id"
+	visibilityColumn = "visibility"
 )
 
 type imageUpdateField struct {
@@ -845,17 +917,20 @@ func validImageVisibility(v string) bool {
 
 // imageUpdateFields is the set of paths a patch may write. Unchanged by
 // SPEC-025-followup: this feature makes the handler honest about what it will NOT write,
-// it does not widen what can be written.
+// it does not widen what can be written. SPEC-039 adds /owner, upstream's administrator-only
+// write.
 //
-// All four are Glance BASE properties carrying a schema-defined default, which is why
+// All of them are Glance BASE properties carrying a schema-defined default, which is why
 // `remove` is refused for every one of them (FR-011) — there is no absent state to restore
 // them to, and resetting one to its default would make `remove` a synonym for a write the
 // client never asked for.
 var imageUpdateFields = map[string]imageUpdateField{
 	"/name":       {"name", imageFieldString, nil},
-	"/visibility": {"visibility", imageFieldString, imageVisibilities},
+	"/visibility": {visibilityColumn, imageFieldString, imageVisibilities},
 	"/min_disk":   {"min_disk_gb", imageFieldInt, nil},
 	"/min_ram":    {"min_ram_mb", imageFieldInt, nil},
+	// The owner: an administrator's write only (UpdateImage). Lightstack's owner is a project id.
+	"/owner": {ownerColumn, imageFieldProject, nil},
 }
 
 func allowedImageUpdateField(path string) (string, bool) {
@@ -886,7 +961,6 @@ func allowedImageUpdateField(path string) (string, bool) {
 //     the wrong reason — the UPDATE matched nothing and nobody looked.
 func (svc *Service) UpdateImage(c *gin.Context) {
 	imageID := c.Param("id")
-	projectID := c.GetString("project_id")
 
 	var updates []map[string]any
 	if err := c.ShouldBindJSON(&updates); err != nil {
@@ -894,42 +968,52 @@ func (svc *Service) UpdateImage(c *gin.Context) {
 		return
 	}
 
-	order, assignments, perr := planImagePatch(updates)
+	ops, perr := planImagePatch(updates)
 	if perr != nil {
 		common.SendError(c, perr)
 		return
 	}
 
-	if len(order) == 0 {
-		// An empty document changes nothing and is not an error; the client still gets the
-		// image, which is what upstream returns. Nothing was written, so nothing is evicted.
-		svc.GetImage(c)
+	img, ok := svc.lookupImage(c, imageID, noImageFound(imageID))
+	if !ok {
+		return
+	}
+	if len(ops) == 0 {
+		// An empty document changes nothing, checks no rule and is not an error; the client still
+		// gets the image, which is what upstream returns (images.py:623-628). Nothing was written,
+		// so nothing is evicted.
+		common.MarkEvaluated(c)
+		svc.showImage(c, false)
+		return
+	}
+	if !svc.authorizePatch(c, img, ops) {
+		return
+	}
+	if perr := resolveOwners(ops); perr != nil {
+		common.SendError(c, perr)
 		return
 	}
 
-	matched, err := applyImagePatch(c.Request.Context(), svc.pool, imageID, projectID, order, assignments)
+	matched, err := applyImagePatch(c.Request.Context(), svc.pool, img.id, ops)
 	if err != nil {
 		log.Error().Err(err).Str("operation", "update_image").Str("image_id", imageID).Msg("failed to apply image patch")
 		common.SendError(c, common.NewInternalServerError("failed to update image"))
 		return
 	}
 	if !matched {
-		// The image does not exist, or belongs to another project. Answered here rather
-		// than left to the read below, so the reason is the write that matched nothing.
-		common.SendError(c, common.NewNotFoundError("image"))
+		// The image went between the lookup and the write.
+		common.SendError(c, noImageFound(imageID))
 		return
 	}
 
-	// Evict before re-reading. GetImage below tries the cache first, so without this the
+	// Evict before re-reading. showImage below tries the cache first, so without this the
 	// response is the pre-patch body and every caller's view stays stale for the whole TTL.
 	// Entries are keyed per caller (imageCacheKey), so evicting this image means evicting
 	// every project's view of it, not just the patcher's — same as DeleteImage.
-	if svc.cache != nil {
-		svc.cache.TryDeletePattern(c.Request.Context(), "image:*:"+imageID)
-	}
+	svc.evictImage(c.Request.Context(), imageID)
 
 	// The response reports the applied state (FR-016).
-	svc.GetImage(c)
+	svc.showImage(c, false)
 }
 
 // planPatchOperation validates ONE operation and reports the field it writes and the
@@ -980,47 +1064,84 @@ func planPatchOperation(update map[string]any) (imageUpdateField, any, *common.O
 	return field, value, nil
 }
 
-// planImagePatch validates the ENTIRE document and reports the columns to assign, in
-// first-seen order, with their values.
+// patchOp is one validated operation of a patch document: the field it writes and the value.
+type patchOp struct {
+	field imageUpdateField
+	value any
+}
+
+// authorizePatch checks a patch document's operations in order, as upstream's update does
+// (images.py:617-721): `/owner` is the administrator's, context_is_admin before any rule (:668-669,
+// :689-690); `/visibility` checks the rule its value needs of its own, then modify_image; every
+// other path modify_image.
+func (svc *Service) authorizePatch(c *gin.Context, img imageRef, ops []patchOp) bool {
+	for _, op := range ops {
+		if !svc.authorizeOperation(c, img, op) {
+			return false
+		}
+	}
+	return true
+}
+
+// authorizeOperation checks one operation of a patch document (authorizePatch).
+func (svc *Service) authorizeOperation(c *gin.Context, img imageRef, op patchOp) bool {
+	switch op.field.column {
+	case ownerColumn:
+		if !svc.requireAdmin(c, "Owner can't be updated by non admin.") {
+			return false
+		}
+	case visibilityColumn:
+		visibility, _ := op.value.(string)
+		if !svc.authorizeVisibility(c, img.ownerTarget(), visibility) {
+			return false
+		}
+	}
+	return svc.authorize(c, img.ownerTarget())
+}
+
+// planImagePatch validates the ENTIRE document and reports its operations, in order.
 //
 // Validating everything before returning is what makes the operation atomic: a refusal
 // happens before any statement is built, so there is no partial state to roll back. The
 // previous form ran an Exec per operation and logged-and-continued on failure, which is
 // how a half-applied patch was reachable.
-func planImagePatch(updates []map[string]any) ([]string, map[string]any, *common.OpenStackError) {
-	assignments := make(map[string]any, len(updates))
-	order := make([]string, 0, len(updates))
-
+func planImagePatch(updates []map[string]any) ([]patchOp, *common.OpenStackError) {
+	ops := make([]patchOp, 0, len(updates))
 	for _, update := range updates {
 		field, value, err := planPatchOperation(update)
 		if err != nil {
-			return nil, nil, err
+			return nil, err
 		}
-		if _, seen := assignments[field.column]; !seen {
-			order = append(order, field.column)
-		}
-		// Last write wins for a repeated path. PostgreSQL rejects two assignments to one
-		// column in a single SET, so the document is collapsed rather than passed through.
-		assignments[field.column] = value
+		ops = append(ops, patchOp{field, value})
 	}
-	return order, assignments, nil
+	return ops, nil
 }
 
 // applyImagePatch writes the plan as ONE statement and reports whether a row matched.
 //
-// The bool is not a convenience: a zero-row UPDATE means the image does not exist or
-// belongs to another project, and the caller has to answer 404 for it (FR-015). The
-// previous form checked nothing and let the trailing read produce the 404 — the right
-// answer for the wrong reason, since the write had already matched nothing and nobody
-// looked.
-func applyImagePatch(ctx context.Context, pool database.DB, imageID, projectID string, order []string, assignments map[string]any) (bool, error) {
+// The bool is not a convenience: a zero-row UPDATE means the image went after the lookup, and
+// the caller has to answer 404 for it (FR-015). Who may write it, the lookup and modify_image
+// decided.
+func applyImagePatch(ctx context.Context, pool database.DB, imageID string, ops []patchOp) (bool, error) {
+	// Last write wins for a repeated path, at its first position. PostgreSQL rejects two
+	// assignments to one column in a single SET, so the document is collapsed rather than
+	// passed through.
+	assignments := make(map[string]any, len(ops))
+	order := make([]string, 0, len(ops))
+	for _, op := range ops {
+		if _, seen := assignments[op.field.column]; !seen {
+			order = append(order, op.field.column)
+		}
+		assignments[op.field.column] = op.value
+	}
+
 	var upd common.SQLUpdate
 	for _, column := range order {
 		upd.Set(column, assignments[column])
 	}
 	upd.Set("updated_at", time.Now())
-	query := fmt.Sprintf("UPDATE images SET %s WHERE id::text = %s AND project_id = %s",
-		upd.Assignments(), upd.Arg(imageID), upd.Arg(projectID))
+	query := fmt.Sprintf("UPDATE images SET %s WHERE id::text = %s",
+		upd.Assignments(), upd.Arg(imageID))
 
 	tag, err := pool.Exec(ctx, query, upd.Args()...)
 	if err != nil {
@@ -1067,8 +1188,55 @@ func coerceImagePatchValue(field imageUpdateField, path string, raw any) (any, *
 			return nil, common.NewInvalidValueError(path, s, strings.Join(field.allowed, " or "))
 		}
 		return s, nil
+	case imageFieldProject:
+		// Whether it names a project is Lightstack's own check, after the administrator's
+		// (storedOwner).
+		if err := checkOwnerValue(path, raw); err != nil {
+			return nil, err
+		}
+		return raw, nil
 	}
 	return nil, common.NewBadRequestError(fmt.Sprintf("unhandled property %s", path))
+}
+
+// checkOwnerValue is upstream's schema for an owner: a string of at most 255 characters, or null
+// (images.py:1943-1947), checked before any rule on a create and on a patch.
+func checkOwnerValue(path string, raw any) *common.OpenStackError {
+	if s, ok := raw.(string); raw != nil && (!ok || utf8.RuneCountInString(s) > 255) {
+		return common.NewInvalidValueError(path, fmt.Sprintf("%v", raw), "a string of at most 255 characters")
+	}
+	return nil
+}
+
+// storedOwner is an owner, raw a string or nil (checkOwnerValue), as Lightstack stores it: a project
+// id, or NULL for none. Upstream stores any string; the owner column is a UUID, so anything else is
+// refused, after every check upstream makes.
+func storedOwner(path string, raw any) (sql.NullString, *common.OpenStackError) {
+	if raw == nil {
+		return sql.NullString{}, nil
+	}
+	s, _ := raw.(string)
+	p, err := uuid.Parse(s)
+	if err != nil {
+		return sql.NullString{}, common.NewInvalidValueError(path, s, "a project id")
+	}
+	return sql.NullString{String: p.String(), Valid: true}, nil
+}
+
+// resolveOwners turns each `/owner` value of an authorized patch into the owner it stores, a project
+// id or NULL.
+func resolveOwners(ops []patchOp) *common.OpenStackError {
+	for i := range ops {
+		if ops[i].field.column != ownerColumn {
+			continue
+		}
+		owner, err := storedOwner("/owner", ops[i].value)
+		if err != nil {
+			return err
+		}
+		ops[i].value = owner
+	}
+	return nil
 }
 
 // patchInt narrows a bound JSON value to an integer, accepting every shape the decoder can
@@ -1092,11 +1260,12 @@ func patchInt(raw any) (int64, bool) {
 	return 0, false
 }
 
-// UploadImageData uploads image data
+// UploadImageData uploads image data: the visibility lookup, then upload_image on the image's owner.
+// Ownership, not visibility: seeing a public image must not grant write access to its bytes —
+// otherwise anyone could poison an operator-staged public base image that every tenant boots from.
 func (svc *Service) UploadImageData(c *gin.Context) {
 	imageID := c.Param("id")
-	if refusal := svc.uploadRefusal(c, imageID); refusal != nil {
-		common.SendError(c, refusal)
+	if _, ok := svc.authorizeImage(c, imageID, noImageFound(imageID)); !ok {
 		return
 	}
 
@@ -1106,7 +1275,7 @@ func (svc *Service) UploadImageData(c *gin.Context) {
 	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, svc.uploadCap)
 
 	// Claim the queued image atomically: only one request may write its bytes.
-	defer svc.inFlight.hold(imageID)()
+	defer svc.inFlight.Hold(imageID)()
 	claimed, err := svc.claimImageData(c.Request.Context(), imageID, "saving")
 	if err != nil {
 		log.Error().Err(err).Str("image_id", imageID).Msg("failed to mark image as saving")
@@ -1132,31 +1301,6 @@ func (svc *Service) UploadImageData(c *gin.Context) {
 	}
 	active = true
 	c.Status(http.StatusNoContent)
-}
-
-// uploadRefusal checks who may write an image's data. Ownership, not visibility: seeing a public
-// image must not grant write access to its bytes — otherwise anyone could poison an
-// operator-staged public base image that every tenant boots from. Same rule as delete (F6): owner
-// or admin, 403 for a visible-but-foreign image, 404 for an invisible one.
-func (svc *Service) uploadRefusal(c *gin.Context, imageID string) *common.OpenStackError {
-	var owner sql.NullString
-	var visibility string
-	err := svc.pool.QueryRow(c.Request.Context(),
-		"SELECT project_id, visibility FROM images WHERE id = $1", imageID).Scan(&owner, &visibility)
-	if errors.Is(err, database.ErrNoRows) {
-		return common.NewNotFoundError("image")
-	}
-	if err != nil {
-		log.Error().Err(err).Str("operation", "upload_image_lookup").Str("image_id", imageID).Msg("failed to look up image")
-		return common.NewInternalServerError("failed to upload image")
-	}
-	switch imageDeleteAuthz(common.HasRole(c, common.RoleAdmin), owner, c.GetString("project_id"), visibility) {
-	case http.StatusForbidden:
-		return common.NewForbiddenError("not authorized to upload data to this image")
-	case http.StatusNotFound:
-		return common.NewNotFoundError("image")
-	}
-	return nil
 }
 
 // uploadFailure is the answer to an upload whose write failed: 413 over the cap (upstream's answer
@@ -1330,30 +1474,16 @@ func (svc *Service) finishImageData(ctx context.Context, imageID, from string, s
 	return nil
 }
 
-// DownloadImageData downloads image data
+// DownloadImageData downloads image data: the visibility lookup; a deactivated image refused to
+// anyone but an administrator; then download_image (member@visible), as upstream
+// (image_data.py:479-508).
 func (svc *Service) DownloadImageData(c *gin.Context) {
 	imageID := c.Param("id")
-	projectID := c.GetString("project_id")
 
-	// Check if image exists and is active
-	var status string
-	var sizeBytes sql.NullInt64
-	// Downloadable by whoever may read the image (SPEC-020 FR-026).
-	err := svc.pool.QueryRow(c.Request.Context(),
-		"SELECT i.status, i.size_bytes FROM images i WHERE i.id::text = $1 AND "+common.ImageVisibleSQL("i", 2, 3),
-		imageID, common.CallerProjectID(projectID), common.HasRole(c, common.RoleAdmin),
-	).Scan(&status, &sizeBytes)
-
-	if errors.Is(err, database.ErrNoRows) {
-		common.SendError(c, common.NewNotFoundError("image"))
+	img, ok := svc.lookupImage(c, imageID, noImageFound(imageID))
+	if !ok || !svc.authorizeDownload(c, img) {
 		return
 	}
-	if err != nil {
-		log.Error().Err(err).Str("operation", "download_image").Str("image_id", imageID).Msg("failed to query image")
-		common.SendError(c, common.NewInternalServerError("failed to download image"))
-		return
-	}
-
 	// Stores before state, as upstream: a store that is not configured is refused right after the
 	// lookup and the download authorization (SPEC-038 FR-009).
 	order, refusal := svc.downloadOrder(c.Query("prefer"))
@@ -1361,24 +1491,33 @@ func (svc *Service) DownloadImageData(c *gin.Context) {
 		common.SendError(c, refusal)
 		return
 	}
+	svc.writeImageData(c, img, order)
+}
 
-	if status != "active" {
+// authorizeDownload refuses a deactivated image to anyone but an administrator, then checks
+// download_image on the image.
+func (svc *Service) authorizeDownload(c *gin.Context, img imageRef) bool {
+	if img.status == "deactivated" && !svc.requireAdmin(c, "The requested image has been deactivated. Image data download is forbidden.") {
+		return false
+	}
+	return svc.authorize(c, img.ownerTarget())
+}
+
+// writeImageData answers an authorized download: the image's data from the stores in order. An
+// active image has data to serve, and so has a deactivated one, which only an administrator gets
+// this far with; any other is 409.
+func (svc *Service) writeImageData(c *gin.Context, img imageRef, order []string) {
+	if img.status != "active" && img.status != "deactivated" {
 		common.SendError(c, common.NewConflictError("image is not active"))
 		return
 	}
-
-	// Set headers
 	c.Header("Content-Type", "application/octet-stream")
-	if sizeBytes.Valid {
-		c.Header("Content-Length", fmt.Sprintf("%d", sizeBytes.Int64))
+	if img.size.Valid {
+		c.Header("Content-Length", fmt.Sprintf("%d", img.size.Int64))
 	}
-
-	// Download from storage
-	writer := c.Writer
-	if err := svc.imageStore.DownloadImageFrom(c.Request.Context(), imageID, writer, order); err != nil {
-		// Cannot send JSON error here as we've already started sending data
+	if err := svc.imageStore.DownloadImageFrom(c.Request.Context(), img.id, c.Writer, order); err != nil {
+		// The data has started already: no JSON error can follow it.
 		c.AbortWithStatus(http.StatusInternalServerError)
-		return
 	}
 }
 
@@ -1396,6 +1535,7 @@ func (svc *Service) GetImageSchema(c *gin.Context) {
 			"container_format": gin.H{"type": "string"},
 			"min_disk":         gin.H{"type": "integer"},
 			"min_ram":          gin.H{"type": "integer"},
+			"owner":            gin.H{"type": []string{"null", "string"}, "maxLength": 255},
 			"created_at":       gin.H{"type": "string"},
 			"updated_at":       gin.H{"type": "string"},
 		},
@@ -1418,334 +1558,291 @@ func (svc *Service) GetImagesSchema(c *gin.Context) {
 	})
 }
 
-// CreateImageMember creates a new image member (share image with another project)
+// memberImage is the lookup each member route starts with, then upstream's first check, before any
+// rule: only a shared image has members (image_members.py:75-79). notShared is the route's own
+// refusal of any other image.
+func (svc *Service) memberImage(c *gin.Context, imageID string, notShared *common.OpenStackError) (imageRef, bool) {
+	img, ok := svc.lookupImage(c, imageID, imageNotFound(imageID))
+	if !ok {
+		return imageRef{}, false
+	}
+	if img.visibility != "shared" {
+		common.SendError(c, notShared)
+		return imageRef{}, false
+	}
+	return img, true
+}
+
+// seesEveryMember reports whether the caller reads every member row of img: an administrator, and
+// the owner (a shared image has no consumer for its owner). Anyone else reads only its own row
+// (glance/db/sqlalchemy/api.py:1433-1439).
+func seesEveryMember(c *gin.Context, img imageRef) bool {
+	return common.HasRole(c, common.RoleAdmin) || img.consumer == ""
+}
+
+// memberNotFound is upstream's 404 for a member row the caller cannot read.
+func memberNotFound(memberID, imageID string) *common.OpenStackError {
+	return common.NewItemNotFoundError(fmt.Sprintf("%s not found in the member list of the image %s.", memberID, imageID))
+}
+
+// imageMember is one member row of an image.
+type imageMember struct {
+	memberID, status     string
+	createdAt, updatedAt time.Time
+}
+
+// memberColumns are the columns scanMember reads, in its order.
+const memberColumns = `member_id, status, created_at, updated_at`
+
+// scanMember reads one row of memberColumns.
+func scanMember(row interface{ Scan(dest ...any) error }) (imageMember, error) {
+	var m imageMember
+	err := row.Scan(&m.memberID, &m.status, &m.createdAt, &m.updatedAt)
+	return m, err
+}
+
+func (m imageMember) view(imageID string) gin.H {
+	return gin.H{
+		"member_id":  m.memberID,
+		"image_id":   imageID,
+		"status":     m.status,
+		"created_at": m.createdAt.Format(time.RFC3339),
+		"updated_at": m.updatedAt.Format(time.RFC3339),
+		"schema":     "/v2/schemas/member",
+	}
+}
+
+// memberRow reads img's row for memberID as the caller may read it (seesEveryMember). ok is false
+// once the answer is written: 404 for a row the caller cannot read or that does not exist.
+func (svc *Service) memberRow(c *gin.Context, img imageRef, memberID string) (imageMember, bool) {
+	m, err := imageMember{}, database.ErrNoRows
+	if seesEveryMember(c, img) || common.CallerProjectID(memberID) == img.consumer {
+		m, err = scanMember(svc.pool.QueryRow(c.Request.Context(),
+			`SELECT `+memberColumns+` FROM image_members WHERE image_id = $1 AND `+common.MemberIDMatches("member_id", "$2"),
+			img.id, memberID))
+	}
+	switch {
+	case errors.Is(err, database.ErrNoRows):
+		common.SendError(c, memberNotFound(memberID, img.id))
+	case err != nil:
+		log.Error().Err(err).Str("operation", "get_image_member").Str("image_id", img.id).Msg("failed to query image member")
+		common.SendError(c, common.NewInternalServerError("failed to get image member"))
+	default:
+		return m, true
+	}
+	return m, false
+}
+
+// memberBodyField reads key of a member request's body as upstream's deserializer does
+// (image_members.py:358-387), before the lookup: the body must be a JSON object, refused with form
+// otherwise, holding key, refused with missing otherwise. ok is false once the answer is written.
+func memberBodyField(c *gin.Context, key, missing, form string) (any, bool) {
+	var body any
+	err := c.ShouldBindJSON(&body)
+	obj, isObject := body.(map[string]any)
+	v, present := obj[key]
+	switch {
+	case err != nil:
+		common.SendError(c, common.NewBadRequestError("invalid request body"))
+	case !isObject:
+		common.SendError(c, common.NewBadRequestError(form))
+	case !present:
+		common.SendError(c, common.NewBadRequestError(missing))
+	default:
+		return v, true
+	}
+	return nil, false
+}
+
+// bindMember is a member create's `member`: a non-empty string, refused as upstream refuses an
+// empty one (image_members.py:358-374). Lightstack's member is a project id, so a value of any other
+// type is refused with the form of the body. ok is false once the answer is written.
+func bindMember(c *gin.Context) (string, bool) {
+	const form = `Expected a member in the form: {"member": "image_id"}`
+	v, ok := memberBodyField(c, "member", "Member to be added not specified", form)
+	if !ok {
+		return "", false
+	}
+	member, isString := v.(string)
+	switch {
+	case v == nil || isString && member == "":
+		common.SendError(c, common.NewBadRequestError("Member can't be empty"))
+		return "", false
+	case !isString:
+		common.SendError(c, common.NewBadRequestError(form))
+		return "", false
+	}
+	return member, true
+}
+
+// CreateImageMember shares an image with another project: the body, the lookup, the shared check,
+// get_image, then add_member on the image's owner. A member the image has already is 409
+// (image_members.py:172-177).
 func (svc *Service) CreateImageMember(c *gin.Context) {
 	imageID := c.Param("id")
-	projectID := c.GetString("project_id")
-
-	var req struct {
-		Member string `json:"member"` // member_id is the project ID to share with
-	}
-	if err := c.ShouldBindJSON(&req); err != nil {
-		common.SendError(c, common.NewBadRequestError("invalid request body"))
+	member, ok := bindMember(c)
+	if !ok {
 		return
 	}
-
-	// Check if image exists and is owned by requester
-	var ownerID sql.NullString
-	err := svc.pool.QueryRow(c.Request.Context(),
-		"SELECT project_id FROM images WHERE id = $1",
-		imageID,
-	).Scan(&ownerID)
-
-	if errors.Is(err, database.ErrNoRows) {
-		common.SendError(c, common.NewNotFoundError("image"))
+	img, ok := svc.memberImage(c, imageID,
+		common.NewForbiddenError(fmt.Sprintf("Not allowed to create members for image %s.", imageID)))
+	if !ok || !svc.authorize(c, img.ownerTarget(), ruleGetImage) {
 		return
 	}
-	if err != nil {
-		log.Error().Err(err).Str("operation", "create_image_member_check").Str("image_id", imageID).Msg("failed to query image")
-		common.SendError(c, common.NewInternalServerError("failed to create image member"))
-		return
-	}
+	svc.addMember(c, img, member)
+}
 
-	if !ownerID.Valid || ownerID.String != projectID {
-		common.SendError(c, common.NewForbiddenError("not authorized to share this image"))
-		return
-	}
-
-	// Insert image member
-	memberID := uuid.New().String()
-	now := time.Now()
-	_, err = svc.pool.Exec(c.Request.Context(), `
+// addMember stores an authorized membership, pending, and answers it.
+func (svc *Service) addMember(c *gin.Context, img imageRef, member string) {
+	m := imageMember{memberID: member, status: "pending", createdAt: time.Now()}
+	m.updatedAt = m.createdAt
+	if _, err := svc.pool.Exec(c.Request.Context(), `
 		INSERT INTO image_members (id, image_id, member_id, status, created_at, updated_at)
 		VALUES ($1, $2, $3, $4, $5, $6)
-	`, memberID, imageID, req.Member, "pending", now, now)
-
-	if err != nil {
-		log.Error().Err(err).Str("operation", "create_image_member").Str("image_id", imageID).Msg("failed to insert image member")
-		common.SendError(c, common.NewInternalServerError("failed to create image member"))
+	`, uuid.New().String(), img.id, m.memberID, m.status, m.createdAt, m.updatedAt); err != nil {
+		common.SendError(c, memberInsertFailure(err, member, img.id))
 		return
 	}
-	svc.evictImage(c.Request.Context(), imageID)
-
-	c.JSON(http.StatusOK, gin.H{
-		"member_id":  req.Member,
-		"image_id":   imageID,
-		"status":     "pending",
-		"created_at": now.Format(time.RFC3339),
-		"updated_at": now.Format(time.RFC3339),
-		"schema":     "/v2/schemas/member",
-	})
+	svc.evictImage(c.Request.Context(), img.id)
+	c.JSON(http.StatusOK, m.view(img.id))
 }
 
-// ListImageMembers lists all members for an image
+// memberInsertFailure is the answer to a failed member insert: 409 for a member the image has,
+// upstream's text, else a logged 500.
+func memberInsertFailure(err error, member, imageID string) *common.OpenStackError {
+	if database.IsUniqueViolation(err) {
+		return common.NewConflictError(fmt.Sprintf("Member %s is duplicated for image %s", member, imageID))
+	}
+	log.Error().Err(err).Str("operation", "create_image_member").Str("image_id", imageID).Msg("failed to insert image member")
+	return common.NewInternalServerError("failed to create image member")
+}
+
+// ListImageMembers lists an image's members: the lookup, the shared check, get_image, then
+// get_members on the owner and the consumer; a consumer lists its own row only.
 func (svc *Service) ListImageMembers(c *gin.Context) {
 	imageID := c.Param("id")
-	projectID := c.GetString("project_id")
-
-	// Check if image exists and requester has access
-	var ownerID sql.NullString
-	err := svc.pool.QueryRow(c.Request.Context(),
-		"SELECT project_id FROM images WHERE id = $1",
-		imageID,
-	).Scan(&ownerID)
-
-	if errors.Is(err, database.ErrNoRows) {
-		common.SendError(c, common.NewNotFoundError("image"))
+	img, ok := svc.memberImage(c, imageID, common.NewForbiddenError(
+		fmt.Sprintf("Not allowed to list members for image %s: Only shared images have members.", imageID)))
+	if !ok || !svc.authorize(c, img.memberTarget(), ruleGetImage) {
 		return
 	}
+	members, err := svc.listMembers(c.Request.Context(), img, seesEveryMember(c, img))
 	if err != nil {
-		log.Error().Err(err).Str("operation", "list_image_members_check").Str("image_id", imageID).Msg("failed to query image")
+		log.Error().Err(err).Str("operation", "list_image_members").Str("image_id", imageID).Msg("failed to list image members")
 		common.SendError(c, common.NewInternalServerError("failed to list image members"))
 		return
 	}
-
-	// Only owner can list members
-	if !ownerID.Valid || ownerID.String != projectID {
-		common.SendError(c, common.NewForbiddenError("not authorized to view image members"))
-		return
-	}
-
-	rows, err := svc.pool.Query(c.Request.Context(), `
-		SELECT member_id, status, created_at, updated_at
-		FROM image_members
-		WHERE image_id = $1
-		ORDER BY created_at DESC
-	`, imageID)
-
-	if err != nil {
-		log.Error().Err(err).Str("operation", "list_image_members").Str("image_id", imageID).Msg("failed to query image members")
-		common.SendError(c, common.NewInternalServerError("failed to list image members"))
-		return
-	}
-	defer rows.Close()
-
-	var members []gin.H
-	for rows.Next() {
-		var memberID, status string
-		var createdAt, updatedAt time.Time
-
-		if err := rows.Scan(&memberID, &status, &createdAt, &updatedAt); err != nil {
-			log.Warn().Err(err).Msg("failed to scan image member row")
-			continue
-		}
-
-		members = append(members, gin.H{
-			"member_id":  memberID,
-			"image_id":   imageID,
-			"status":     status,
-			"created_at": createdAt.Format(time.RFC3339),
-			"updated_at": updatedAt.Format(time.RFC3339),
-			"schema":     "/v2/schemas/member",
-		})
-	}
-	if err := rows.Err(); err != nil {
-		log.Error().Err(err).Msg("rows iteration error")
-		common.SendError(c, common.NewInternalServerError("failed to read results"))
-		return
-	}
-
-	if members == nil {
-		members = []gin.H{}
-	}
-
-	c.JSON(http.StatusOK, gin.H{
-		"members": members,
-		"schema":  "/v2/schemas/members",
-	})
+	c.JSON(http.StatusOK, gin.H{"members": members, "schema": "/v2/schemas/members"})
 }
 
-// GetImageMember gets a specific image member
+// listMembers reads img's member rows, newest first: every row when all, else the consumer's only.
+func (svc *Service) listMembers(ctx context.Context, img imageRef, all bool) ([]gin.H, error) {
+	rows, err := svc.pool.Query(ctx, `SELECT `+memberColumns+` FROM image_members
+		WHERE image_id = $1 AND ($2 OR `+common.MemberIDMatches("member_id", "$3")+`)
+		ORDER BY created_at DESC`, img.id, all, img.consumer)
+	if err != nil {
+		return nil, fmt.Errorf("query members of image %s: %w", img.id, err)
+	}
+	defer rows.Close()
+	members := []gin.H{}
+	for rows.Next() {
+		m, err := scanMember(rows)
+		if err != nil {
+			return nil, fmt.Errorf("scan a member of image %s: %w", img.id, err)
+		}
+		members = append(members, m.view(img.id))
+	}
+	return members, rows.Err()
+}
+
+// GetImageMember shows one member row: the lookup, the shared check, get_image and get_member, then
+// the row. Every refusal is a 404, as upstream's member show (image_members.py:299-312).
 func (svc *Service) GetImageMember(c *gin.Context) {
 	imageID := c.Param("id")
 	memberID := c.Param("member_id")
-	projectID := c.GetString("project_id")
 
-	// Check if image exists and requester has access
-	var ownerID sql.NullString
-	err := svc.pool.QueryRow(c.Request.Context(),
-		"SELECT project_id FROM images WHERE id = $1",
-		imageID,
-	).Scan(&ownerID)
-
-	if errors.Is(err, database.ErrNoRows) {
-		common.SendError(c, common.NewNotFoundError("image"))
+	img, ok := svc.memberImage(c, imageID, common.NewItemNotFoundError("Only shared images have members."))
+	if !ok || !svc.authorize(c, img.memberTarget(), ruleGetImage) {
 		return
 	}
-	if err != nil {
-		log.Error().Err(err).Str("operation", "get_image_member_check").Str("image_id", imageID).Msg("failed to query image")
-		common.SendError(c, common.NewInternalServerError("failed to get image member"))
+	m, ok := svc.memberRow(c, img, memberID)
+	if !ok {
 		return
 	}
-
-	// Only owner or member can view membership
-	if (!ownerID.Valid || ownerID.String != projectID) && memberID != projectID {
-		common.SendError(c, common.NewForbiddenError("not authorized"))
-		return
-	}
-
-	var status string
-	var createdAt, updatedAt time.Time
-	err = svc.pool.QueryRow(c.Request.Context(), `
-		SELECT status, created_at, updated_at
-		FROM image_members
-		WHERE image_id = $1 AND member_id = $2
-	`, imageID, memberID).Scan(&status, &createdAt, &updatedAt)
-
-	if errors.Is(err, database.ErrNoRows) {
-		common.SendError(c, common.NewNotFoundError("member"))
-		return
-	}
-	if err != nil {
-		log.Error().Err(err).Str("operation", "get_image_member").Str("image_id", imageID).Msg("failed to query image member")
-		common.SendError(c, common.NewInternalServerError("failed to get image member"))
-		return
-	}
-
-	c.JSON(http.StatusOK, gin.H{
-		"member_id":  memberID,
-		"image_id":   imageID,
-		"status":     status,
-		"created_at": createdAt.Format(time.RFC3339),
-		"updated_at": updatedAt.Format(time.RFC3339),
-		"schema":     "/v2/schemas/member",
-	})
+	c.JSON(http.StatusOK, m.view(img.id))
 }
 
-// UpdateImageMember updates image member status
+// authorizeMemberWrite is a member write's checks after its body: the lookup, the shared check
+// (refused "Not allowed to <verb> members for image <id>."), get_image and get_member, the row, then
+// the route's rule on target's project. ok is false once the answer is written.
+func (svc *Service) authorizeMemberWrite(c *gin.Context, verb string, target func(imageRef) common.Target) (imageRef, bool) {
+	imageID := c.Param("id")
+	img, ok := svc.memberImage(c, imageID,
+		common.NewForbiddenError(fmt.Sprintf("Not allowed to %s members for image %s.", verb, imageID)))
+	if !ok || !svc.check(c, img.memberTarget(), ruleGetImage, ruleGetMember) {
+		return imageRef{}, false
+	}
+	if _, ok := svc.memberRow(c, img, c.Param("member_id")); !ok || !svc.authorize(c, target(img)) {
+		return imageRef{}, false
+	}
+	return img, true
+}
+
+// memberStatuses are the statuses a membership takes (ImageMembership.status).
+var memberStatuses = []string{"pending", "accepted", "rejected"}
+
+// UpdateImageMember sets a membership's status. The body needs `status` before the lookup
+// (image_members.py:377-387); then the member write's checks with modify_member on the consumer —
+// the owner, whose member_id is None, is refused — and only then the status's value, as upstream
+// sets it after the rule (:204-221).
 func (svc *Service) UpdateImageMember(c *gin.Context) {
-	imageID := c.Param("id")
-	memberID := c.Param("member_id")
-	projectID := c.GetString("project_id")
-
-	var req struct {
-		Status string `json:"status"`
-	}
-	if err := c.ShouldBindJSON(&req); err != nil {
-		common.SendError(c, common.NewBadRequestError("invalid request body"))
+	status, ok := memberBodyField(c, "status", "Status not specified", `Expected a status in the form: {"status": "status"}`)
+	if !ok {
 		return
 	}
-
-	// Validate status
-	if req.Status != "accepted" && req.Status != "rejected" && req.Status != "pending" {
-		common.SendError(c, common.NewBadRequestError("invalid status"))
+	img, ok := svc.authorizeMemberWrite(c, "update", imageRef.consumerTarget)
+	if !ok {
 		return
 	}
-
-	// Check if image exists
-	var ownerID sql.NullString
-	err := svc.pool.QueryRow(c.Request.Context(),
-		"SELECT project_id FROM images WHERE id = $1",
-		imageID,
-	).Scan(&ownerID)
-
-	if errors.Is(err, database.ErrNoRows) {
-		common.SendError(c, common.NewNotFoundError("image"))
+	value, _ := status.(string)
+	if !slices.Contains(memberStatuses, value) {
+		common.SendError(c, common.NewBadRequestError(`Incorrect request: Status must be "pending", "accepted" or "rejected".`))
 		return
 	}
-	if err != nil {
-		log.Error().Err(err).Str("operation", "update_image_member_check").Str("image_id", imageID).Msg("failed to query image")
-		common.SendError(c, common.NewInternalServerError("failed to update image member"))
-		return
-	}
-
-	// Both owner and member can update status:
-	// - Owner can set to "pending"
-	// - Member can set to "accepted" or "rejected"
-	isOwner := ownerID.Valid && ownerID.String == projectID
-	isMember := memberID == projectID
-
-	if !isOwner && !isMember {
-		common.SendError(c, common.NewForbiddenError("not authorized"))
-		return
-	}
-
-	// Owner can only set status to "pending"
-	if isOwner && !isMember && req.Status != "pending" {
-		common.SendError(c, common.NewForbiddenError("owner can only set status to pending"))
-		return
-	}
-
-	// Update member status
-	_, err = svc.pool.Exec(c.Request.Context(), `
-		UPDATE image_members
-		SET status = $1, updated_at = $2
-		WHERE image_id = $3 AND member_id = $4
-	`, req.Status, time.Now(), imageID, memberID)
-
-	if err != nil {
-		log.Error().Err(err).Str("operation", "update_image_member").Str("image_id", imageID).Msg("failed to update image member")
-		common.SendError(c, common.NewInternalServerError("failed to update image member"))
-		return
-	}
-
-	// Return updated member
-	var status string
-	var createdAt, updatedAt time.Time
-	err = svc.pool.QueryRow(c.Request.Context(), `
-		SELECT status, created_at, updated_at
-		FROM image_members
-		WHERE image_id = $1 AND member_id = $2
-	`, imageID, memberID).Scan(&status, &createdAt, &updatedAt)
-
-	if err != nil {
-		log.Error().Err(err).Str("operation", "update_image_member_fetch").Str("image_id", imageID).Msg("failed to fetch updated image member")
-		common.SendError(c, common.NewInternalServerError("failed to fetch updated image member"))
-		return
-	}
-	svc.evictImage(c.Request.Context(), imageID)
-
-	c.JSON(http.StatusOK, gin.H{
-		"member_id":  memberID,
-		"image_id":   imageID,
-		"status":     status,
-		"created_at": createdAt.Format(time.RFC3339),
-		"updated_at": updatedAt.Format(time.RFC3339),
-		"schema":     "/v2/schemas/member",
-	})
+	svc.setMemberStatus(c, img, c.Param("member_id"), value)
 }
 
-// DeleteImageMember deletes an image member (unshare)
+// setMemberStatus writes an authorized membership's status and answers the row as written.
+func (svc *Service) setMemberStatus(c *gin.Context, img imageRef, memberID, status string) {
+	if _, err := svc.pool.Exec(c.Request.Context(), `
+		UPDATE image_members SET status = $1, updated_at = $2
+		WHERE image_id = $3 AND `+common.MemberIDMatches("member_id", "$4"),
+		status, time.Now(), img.id, memberID); err != nil {
+		log.Error().Err(err).Str("operation", "update_image_member").Str("image_id", img.id).Msg("failed to update image member")
+		common.SendError(c, common.NewInternalServerError("failed to update image member"))
+		return
+	}
+	svc.evictImage(c.Request.Context(), img.id)
+	if m, ok := svc.memberRow(c, img, memberID); ok {
+		c.JSON(http.StatusOK, m.view(img.id))
+	}
+}
+
+// DeleteImageMember unshares an image: the member write's checks with delete_member on the image's
+// owner.
 func (svc *Service) DeleteImageMember(c *gin.Context) {
-	imageID := c.Param("id")
-	memberID := c.Param("member_id")
-	projectID := c.GetString("project_id")
-
-	// Check if image exists and requester is owner
-	var ownerID sql.NullString
-	err := svc.pool.QueryRow(c.Request.Context(),
-		"SELECT project_id FROM images WHERE id = $1",
-		imageID,
-	).Scan(&ownerID)
-
-	if errors.Is(err, database.ErrNoRows) {
-		common.SendError(c, common.NewNotFoundError("image"))
+	img, ok := svc.authorizeMemberWrite(c, "delete", imageRef.ownerTarget)
+	if !ok {
 		return
 	}
-	if err != nil {
-		log.Error().Err(err).Str("operation", "delete_image_member_check").Str("image_id", imageID).Msg("failed to query image owner")
+	if _, err := svc.pool.Exec(c.Request.Context(),
+		"DELETE FROM image_members WHERE image_id = $1 AND "+common.MemberIDMatches("member_id", "$2"), img.id, c.Param("member_id"),
+	); err != nil {
+		log.Error().Err(err).Str("operation", "delete_image_member").Str("image_id", img.id).Msg("failed to delete image member")
 		common.SendError(c, common.NewInternalServerError("failed to delete image member"))
 		return
 	}
-
-	// Only owner can delete members
-	if !ownerID.Valid || ownerID.String != projectID {
-		common.SendError(c, common.NewForbiddenError("not authorized"))
-		return
-	}
-
-	// Delete member
-	_, err = svc.pool.Exec(c.Request.Context(),
-		"DELETE FROM image_members WHERE image_id = $1 AND member_id = $2",
-		imageID, memberID,
-	)
-	if err != nil {
-		log.Error().Err(err).Str("operation", "delete_image_member").Str("image_id", imageID).Msg("failed to delete image member")
-		common.SendError(c, common.NewInternalServerError("failed to delete image member"))
-		return
-	}
-	svc.evictImage(c.Request.Context(), imageID)
-
+	svc.evictImage(c.Request.Context(), img.id)
 	c.Status(http.StatusNoContent)
 }
 
@@ -1759,48 +1856,29 @@ func (svc *Service) evictImage(ctx context.Context, imageID string) {
 	}
 }
 
-// AddImageTag adds a tag to an image
+// AddImageTag adds a tag to an image: the tag's schema, the lookup, then modify_image on the
+// image's owner.
 func (svc *Service) AddImageTag(c *gin.Context) {
 	imageID := c.Param("id")
 	tag := c.Param("tag")
-	projectID := c.GetString("project_id")
 
-	// Check image exists and user has permission
-	var ownerID sql.NullString
-	err := svc.pool.QueryRow(c.Request.Context(),
-		"SELECT project_id FROM images WHERE id = $1",
-		imageID,
-	).Scan(&ownerID)
-
-	if errors.Is(err, database.ErrNoRows) {
-		common.SendError(c, common.NewNotFoundError("image"))
-		return
-	}
-	if err != nil {
-		log.Error().Err(err).Str("operation", "add_image_tag_check").Str("image_id", imageID).Msg("failed to query image owner")
-		common.SendError(c, common.NewInternalServerError("failed to add image tag"))
-		return
-	}
-
-	// Only owner can add tags
-	if !ownerID.Valid || ownerID.String != projectID {
-		common.SendError(c, common.NewForbiddenError("not authorized"))
-		return
-	}
-
-	// Upstream's schema caps a tag at 255 characters and answers 400; the
+	// Upstream's schema caps a tag at 255 characters and answers 400 before the lookup; the
 	// column's VARCHAR(255) would instead surface as a 500.
 	if utf8.RuneCountInString(tag) > 255 {
 		common.SendError(c, common.NewBadRequestError("image tag too long (max 255 characters)"))
 		return
 	}
+	img, ok := svc.authorizeImage(c, imageID, imageNotFound(imageID))
+	if !ok {
+		return
+	}
 
 	// Add tag (ignore if already exists due to UNIQUE constraint)
-	_, err = svc.pool.Exec(c.Request.Context(), `
+	_, err := svc.pool.Exec(c.Request.Context(), `
 		INSERT INTO image_tags (image_id, tag)
 		VALUES ($1, $2)
 		ON CONFLICT (image_id, tag) DO NOTHING
-	`, imageID, tag)
+	`, img.id, tag)
 
 	if err != nil {
 		log.Error().Err(err).Str("operation", "add_image_tag").Str("image_id", imageID).Msg("failed to add image tag")
@@ -1813,142 +1891,110 @@ func (svc *Service) AddImageTag(c *gin.Context) {
 	// stays invisible to `image show` for the cache's whole TTL (SPEC-031).
 	// evictImage drops every caller's view via the one key family that
 	// exists (image:<project>:<scope>:<id>).
-	svc.evictImage(c.Request.Context(), imageID)
+	svc.evictImage(c.Request.Context(), img.id)
 
 	c.Status(http.StatusNoContent)
 }
 
-// DeleteImageTag removes a tag from an image
+// DeleteImageTag removes a tag from an image: the lookup, then modify_image on the image's owner, then
+// a tag the image does not carry answers the bare 404 (image_tags.py:75-83).
 func (svc *Service) DeleteImageTag(c *gin.Context) {
 	imageID := c.Param("id")
 	tag := c.Param("tag")
-	projectID := c.GetString("project_id")
 
-	// Check image exists and user has permission
-	var ownerID sql.NullString
-	err := svc.pool.QueryRow(c.Request.Context(),
-		"SELECT project_id FROM images WHERE id = $1",
-		imageID,
-	).Scan(&ownerID)
-
-	if errors.Is(err, database.ErrNoRows) {
-		common.SendError(c, common.NewNotFoundError("image"))
-		return
-	}
-	if err != nil {
-		log.Error().Err(err).Str("operation", "delete_image_tag_check").Str("image_id", imageID).Msg("failed to query image owner")
-		common.SendError(c, common.NewInternalServerError("failed to delete image tag"))
+	img, ok := svc.authorizeImage(c, imageID, imageNotFound(imageID))
+	if !ok {
 		return
 	}
 
-	// Only owner can delete tags
-	if !ownerID.Valid || ownerID.String != projectID {
-		common.SendError(c, common.NewForbiddenError("not authorized"))
-		return
-	}
-
-	// Delete tag
-	_, err = svc.pool.Exec(c.Request.Context(),
+	result, err := svc.pool.Exec(c.Request.Context(),
 		"DELETE FROM image_tags WHERE image_id = $1 AND tag = $2",
-		imageID, tag,
+		img.id, tag,
 	)
 	if err != nil {
 		log.Error().Err(err).Str("operation", "delete_image_tag").Str("image_id", imageID).Msg("failed to delete image tag")
 		common.SendError(c, common.NewInternalServerError("failed to delete image tag"))
 		return
 	}
+	if result.RowsAffected() == 0 {
+		common.SendError(c, common.NewItemNotFoundError(resourceNotFound))
+		return
+	}
 
 	// Evict like every other image mutation — the cached image body carries
 	// the tags array, and a removal must not linger in `image show` either.
-	svc.evictImage(c.Request.Context(), imageID)
+	svc.evictImage(c.Request.Context(), img.id)
 
 	c.Status(http.StatusNoContent)
 }
 
-// DeactivateImage deactivates an image
+// statusAction is an image action that moves an image between two statuses
+// (glance/domain/__init__.py deactivate, reactivate).
+type statusAction struct{ name, from, to string }
+
+var (
+	deactivateAction = statusAction{"deactivate", "active", "deactivated"}
+	reactivateAction = statusAction{"reactivate", "deactivated", "active"}
+)
+
+// DeactivateImage deactivates an active image: the lookup, then deactivate on the image's owner.
 func (svc *Service) DeactivateImage(c *gin.Context) {
+	svc.setImageStatus(c, deactivateAction)
+}
+
+// ReactivateImage reactivates a deactivated image: the lookup, then reactivate on the image's owner.
+func (svc *Service) ReactivateImage(c *gin.Context) {
+	svc.setImageStatus(c, reactivateAction)
+}
+
+// setImageStatus is an image action: the lookup, the action's rule on the image's owner, then the
+// move, compare-and-set on the action's source status. An image already in the target status is a
+// no-op; any other status is refused 403, as upstream (image_actions.py; the domain's
+// deactivate/reactivate).
+func (svc *Service) setImageStatus(c *gin.Context, a statusAction) {
 	imageID := c.Param("id")
-	projectID := c.GetString("project_id")
-
-	// Check image exists and user has permission
-	var ownerID sql.NullString
-	err := svc.pool.QueryRow(c.Request.Context(),
-		"SELECT project_id FROM images WHERE id = $1",
-		imageID,
-	).Scan(&ownerID)
-
-	if errors.Is(err, database.ErrNoRows) {
-		common.SendError(c, common.NewNotFoundError("image"))
+	img, ok := svc.authorizeImage(c, imageID, noImageFound(imageID))
+	if !ok {
 		return
 	}
-	if err != nil {
-		log.Error().Err(err).Str("operation", "deactivate_image_check").Str("image_id", imageID).Msg("failed to query image owner")
-		common.SendError(c, common.NewInternalServerError("failed to deactivate image"))
+	status, err := svc.moveImageStatus(c.Request.Context(), img, a)
+	if refusal := statusMoveRefusal(a, imageID, status, err); refusal != nil {
+		common.SendError(c, refusal)
 		return
 	}
-
-	// Only owner can deactivate
-	if !ownerID.Valid || ownerID.String != projectID {
-		common.SendError(c, common.NewForbiddenError("not authorized"))
-		return
-	}
-
-	// Update status to deactivated
-	_, err = svc.pool.Exec(c.Request.Context(),
-		"UPDATE images SET status = $1, updated_at = $2 WHERE id = $3",
-		"deactivated", time.Now(), imageID,
-	)
-	if err != nil {
-		log.Error().Err(err).Str("operation", "deactivate_image").Str("image_id", imageID).Msg("failed to deactivate image")
-		common.SendError(c, common.NewInternalServerError("failed to deactivate image"))
-		return
-	}
-	svc.evictImage(c.Request.Context(), imageID)
-
 	c.Status(http.StatusNoContent)
 }
 
-// ReactivateImage reactivates a deactivated image
-func (svc *Service) ReactivateImage(c *gin.Context) {
-	imageID := c.Param("id")
-	projectID := c.GetString("project_id")
-
-	// Check image exists and user has permission
-	var ownerID sql.NullString
-	err := svc.pool.QueryRow(c.Request.Context(),
-		"SELECT project_id FROM images WHERE id = $1",
-		imageID,
-	).Scan(&ownerID)
-
-	if errors.Is(err, database.ErrNoRows) {
-		common.SendError(c, common.NewNotFoundError("image"))
-		return
+// statusMoveRefusal is the answer to a move that left the image in status with err, or nil when the
+// image has the action's target status.
+func statusMoveRefusal(a statusAction, imageID, status string, err error) *common.OpenStackError {
+	switch {
+	case errors.Is(err, database.ErrNoRows):
+		return noImageFound(imageID)
+	case err != nil:
+		log.Error().Err(err).Str("operation", a.name).Str("image_id", imageID).Msg("failed to set the image's status")
+		return common.NewInternalServerError("failed to update image status")
+	case status != a.to:
+		return common.NewForbiddenError(fmt.Sprintf("Not allowed to %s image in status '%s'", a.name, status))
 	}
-	if err != nil {
-		log.Error().Err(err).Str("operation", "reactivate_image_check").Str("image_id", imageID).Msg("failed to query image owner")
-		common.SendError(c, common.NewInternalServerError("failed to reactivate image"))
-		return
-	}
+	return nil
+}
 
-	// Only owner can reactivate
-	if !ownerID.Valid || ownerID.String != projectID {
-		common.SendError(c, common.NewForbiddenError("not authorized"))
-		return
+// moveImageStatus moves img from a.from to a.to, compare-and-set, and reports the status the image
+// has after: a.to once moved or when it had it already, else the one that stopped the move — read
+// again when the image left a.from after the lookup. database.ErrNoRows: the image is gone.
+func (svc *Service) moveImageStatus(ctx context.Context, img imageRef, a statusAction) (string, error) {
+	if img.status != a.from {
+		return img.status, nil
 	}
-
-	// Update status to active
-	_, err = svc.pool.Exec(c.Request.Context(),
-		"UPDATE images SET status = $1, updated_at = $2 WHERE id = $3",
-		"active", time.Now(), imageID,
-	)
-	if err != nil {
-		log.Error().Err(err).Str("operation", "reactivate_image").Str("image_id", imageID).Msg("failed to reactivate image")
-		common.SendError(c, common.NewInternalServerError("failed to reactivate image"))
-		return
+	tag, err := svc.pool.Exec(ctx, "UPDATE images SET status = $1, updated_at = $2 WHERE id = $3 AND status = $4",
+		a.to, time.Now(), img.id, a.from)
+	if err != nil || tag.RowsAffected() == 1 {
+		svc.evictImage(ctx, img.id)
+		return a.to, err
 	}
-	svc.evictImage(c.Request.Context(), imageID)
-
-	c.Status(http.StatusNoContent)
+	var status string
+	return status, svc.pool.QueryRow(ctx, "SELECT status FROM images WHERE id = $1", img.id).Scan(&status)
 }
 
 // GetMemberSchema returns the member schema

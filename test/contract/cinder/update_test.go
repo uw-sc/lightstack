@@ -12,7 +12,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// TestCinderVolumeUpdate_Contract tests PATCH /v3/{project_id}/volumes/{id}
+// TestCinderVolumeUpdate_Contract tests PUT /v3/volumes/{id}
 func TestCinderVolumeUpdate_Contract(t *testing.T) {
 	skipIfLightstackNotRunning(t)
 
@@ -50,7 +50,7 @@ func TestCinderVolumeUpdate_Contract(t *testing.T) {
 		http.DefaultClient.Do(deleteReq)
 	}()
 
-	// Test: Update volume name and description using PATCH
+	// Test: Update volume name and description using PUT
 	newName := volumeName + "-updated"
 	newDesc := "Updated description"
 	updateBody := map[string]interface{}{
@@ -60,7 +60,7 @@ func TestCinderVolumeUpdate_Contract(t *testing.T) {
 		},
 	}
 	updateBodyJSON, _ := json.Marshal(updateBody)
-	updateReq, _ := http.NewRequest("PATCH", client.ServiceURL("volumes", volumeID), bytes.NewReader(updateBodyJSON))
+	updateReq, _ := http.NewRequest("PUT", client.ServiceURL("volumes", volumeID), bytes.NewReader(updateBodyJSON))
 	updateReq.Header.Set("X-Auth-Token", client.TokenID)
 	updateReq.Header.Set("Content-Type", "application/json")
 
@@ -87,7 +87,7 @@ func TestCinderVolumeUpdate_Contract(t *testing.T) {
 	assert.Equal(t, volumeID, updateResult.Volume.ID, "Volume ID should not change")
 }
 
-// TestCinderSnapshotUpdate_Contract tests PATCH /v3/{project_id}/snapshots/{id}
+// TestCinderSnapshotUpdate_Contract tests PUT /v3/snapshots/{id}
 func TestCinderSnapshotUpdate_Contract(t *testing.T) {
 	skipIfLightstackNotRunning(t)
 
@@ -157,7 +157,7 @@ func TestCinderSnapshotUpdate_Contract(t *testing.T) {
 		http.DefaultClient.Do(deleteReq)
 	}()
 
-	// Test: Update snapshot name and description using PATCH
+	// Test: Update snapshot name and description using PUT
 	newName := snapName + "-updated"
 	newDesc := "Updated snapshot description"
 	updateBody := map[string]interface{}{
@@ -167,7 +167,7 @@ func TestCinderSnapshotUpdate_Contract(t *testing.T) {
 		},
 	}
 	updateBodyJSON, _ := json.Marshal(updateBody)
-	updateReq, _ := http.NewRequest("PATCH", client.ServiceURL("snapshots", snapshotID), bytes.NewReader(updateBodyJSON))
+	updateReq, _ := http.NewRequest("PUT", client.ServiceURL("snapshots", snapshotID), bytes.NewReader(updateBodyJSON))
 	updateReq.Header.Set("X-Auth-Token", client.TokenID)
 	updateReq.Header.Set("Content-Type", "application/json")
 

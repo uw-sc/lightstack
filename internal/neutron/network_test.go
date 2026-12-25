@@ -167,7 +167,7 @@ func TestBuildNetworkListFilter(t *testing.T) {
 	// (SPEC-031). Upstream honours the filter for admin tokens. The filter
 	// compares as ::text: a non-UUID value must narrow to nothing, not fail
 	// the uuid cast and answer 500 (SPEC-031).
-	f, _ = buildNetworkListFilter(callerScope{project: caller, admin: true}, networkListQuery{projects: []string{"proj-B"}})
+	f, _ = buildNetworkListFilter(callerScope{project: caller, global: true}, networkListQuery{projects: []string{"proj-B"}})
 	where = f.Conds()
 	if where != "project_id::text = ANY($1)" {
 		t.Errorf("admin+tenant where = %q, want exactly \"project_id::text = ANY($1)\"", where)
@@ -179,7 +179,7 @@ func TestBuildNetworkListFilter(t *testing.T) {
 		t.Errorf("non-admin+tenant where = %q, want scope AND tenant", where)
 	}
 	// Admin without a tenant filter: every project's networks, as upstream's (SPEC-033 FR-057).
-	f, _ = buildNetworkListFilter(callerScope{project: caller, admin: true}, networkListQuery{})
+	f, _ = buildNetworkListFilter(callerScope{project: caller, global: true}, networkListQuery{})
 	if where := f.Conds(); where != "" {
 		t.Errorf("admin default where = %q, want no condition", where)
 	}

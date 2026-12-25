@@ -8,7 +8,6 @@ import (
 	"slices"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"github.com/cobaltcore-dev/lightstack/internal/database"
 	"github.com/cobaltcore-dev/lightstack/internal/neutron"
@@ -326,6 +325,7 @@ func (svc *Service) UnshelveInstance(c *gin.Context, instanceID, projectID strin
 	if svc.vmManager != nil && libvirtDomainID != "" {
 		ctx, cancel := context.WithTimeout(c.Request.Context(), common.LifecycleResponseSlack)
 		defer cancel()
+		startAction(c)
 		if err := svc.vmManager.StartVM(ctx, libvirtDomainID); err != nil {
 			if !errors.Is(err, hypervisor.ErrDomainNotFound) {
 				sendLifecycleError(c, "unshelve", err)
@@ -342,7 +342,7 @@ func (svc *Service) UnshelveInstance(c *gin.Context, instanceID, projectID strin
 					"the server's guest is absent and could not be re-created"))
 				return
 			}
-			svc.recordSelfHeal(c, instanceID, projectID, healedDomain)
+			noteSelfHeal(c, instanceID, healedDomain)
 		}
 	}
 
@@ -392,31 +392,25 @@ func (svc *Service) UnshelveInstance(c *gin.Context, instanceID, projectID strin
 // uuid-typed query and failed the cast.
 func (svc *Service) ResizeInstanceAction(c *gin.Context, resizeData any, instanceID, projectID string) {
 
-	// Parse the already-parsed action body
-	resizeMap, ok := resizeData.(map[string]any)
-	if !ok {
-		common.SendError(c, common.NewBadRequestError("invalid resize request"))
-		return
-	}
-
-	flavorRef, ok := resizeMap["flavorRef"].(string)
-	if !ok {
-		common.SendError(c, common.NewBadRequestError("flavorRef is required"))
-		return
-	}
-
-	svc.resizeInstance(c, instanceID, projectID, flavorRef)
+	// ServerAction has checked the body against upstream's schema: flavorRef is present, a string or
+	// an integer (parameter_types.flavor_ref), which names the flavor as its digits do.
+	resizeMap, _ := resizeData.(map[string]any)
+	svc.resizeInstance(c, instanceID, projectID, fmt.Sprint(resizeMap["flavorRef"]))
 }
 
 // resizeInstance is the shared resize logic
 func (svc *Service) resizeInstance(c *gin.Context, instanceID, projectID, flavorRef string) {
 
-	// Get instance
+	// Get instance, with its flavor's disk; a server without an image is volume-backed.
 	var status, currentFlavorID string
+	var currentDiskGB int
+	var volumeBacked bool
 	err := svc.pool.QueryRow(c.Request.Context(),
-		"SELECT status, flavor_id FROM instances WHERE id = $1 AND project_id = $2",
+		`SELECT i.status, i.flavor_id, COALESCE(f.disk_gb, 0), i.image_id IS NULL
+		   FROM instances i LEFT JOIN flavors f ON f.id = i.flavor_id
+		  WHERE i.id = $1 AND i.project_id = $2`,
 		instanceID, projectID,
-	).Scan(&status, &currentFlavorID)
+	).Scan(&status, &currentFlavorID, &currentDiskGB, &volumeBacked)
 
 	if errors.Is(err, database.ErrNoRows) {
 		common.SendError(c, common.NewNotFoundError("instance"))
@@ -436,13 +430,16 @@ func (svc *Service) resizeInstance(c *gin.Context, instanceID, projectID, flavor
 
 	// Verify new flavor exists
 	var newFlavorID string
+	var newDiskGB int
 	err = svc.pool.QueryRow(c.Request.Context(),
-		"SELECT id FROM flavors WHERE id::text = $1 OR name = $1 LIMIT 1",
+		"SELECT id, disk_gb FROM flavors WHERE id::text = $1 OR name = $1 LIMIT 1",
 		flavorRef,
-	).Scan(&newFlavorID)
+	).Scan(&newFlavorID, &newDiskGB)
 
+	// A flavor the request names and nothing has is the request's fault: upstream's FlavorNotFound,
+	// which servers.py answers 400 on resize (:1200-1210).
 	if errors.Is(err, database.ErrNoRows) {
-		common.SendError(c, common.NewNotFoundError("flavor"))
+		common.SendError(c, common.NewBadRequestError("Flavor "+flavorRef+" could not be found."))
 		return
 	}
 	if err != nil {
@@ -454,6 +451,18 @@ func (svc *Service) resizeInstance(c *gin.Context, instanceID, projectID, flavor
 	// Don't allow resizing to same flavor
 	if newFlavorID == currentFlavorID {
 		common.SendError(c, common.NewBadRequestError("new flavor is same as current flavor"))
+		return
+	}
+	// From a flavor with disk onto one without, an image-backed server is refused for everyone,
+	// administrators included: upstream raises CannotResizeDisk before the zero-disk rule is
+	// consulted (compute/api.py:4366-4376), 400 (servers.py:1200-1210). Only a server already on
+	// a disk-0 flavor reaches the rule.
+	if newDiskGB == 0 && currentDiskGB != 0 && !volumeBacked {
+		common.SendError(c, common.NewBadRequestError(
+			"Server disk was unable to be resized because: Resize to zero disk flavor is not allowed."))
+		return
+	}
+	if svc.refuseZeroDisk(c, newDiskGB, volumeBacked) {
 		return
 	}
 
@@ -561,21 +570,14 @@ func (svc *Service) RevertResizeInstance(c *gin.Context, instanceID, projectID s
 
 // EvacuateInstance handles evacuating an instance from a failed host.
 //
-// Administrator-only, and therefore NOT scoped to the administrator's own
-// project: evacuating the instances of a failed host is the entire purpose, and
+// Administrator-only (os_compute_api:os-evacuate, checked by ServerAction), and
+// therefore NOT scoped to the administrator's own project: evacuating the instances of a failed host is the entire purpose, and
 // those instances belong to tenants. Before SPEC-023 this gated on the admin
 // role and then looked the instance up `AND project_id = $2` against the
 // caller's project, so it answered 404 for every instance the administrator did
 // not personally own — unusable for the situation it exists to handle
 // (FR-008a).
 func (svc *Service) EvacuateInstance(c *gin.Context, instanceID, _ string) {
-
-	// Admin-only operation - check roles
-	if !common.HasRole(c, common.RoleAdmin) {
-		common.SendError(c, common.NewForbiddenError("Policy doesn't allow evacuate to be performed"))
-		return
-	}
-
 	instanceUUID, _, err := targetInstance(c, svc.pool, instanceID)
 	if errors.Is(err, database.ErrNoRows) {
 		common.SendError(c, common.NewNotFoundError("instance"))
@@ -689,13 +691,6 @@ func (svc *Service) MigrateInstance(c *gin.Context, instanceID, projectID string
 
 // LiveMigrateInstance handles live migration
 func (svc *Service) LiveMigrateInstance(c *gin.Context, instanceID, projectID string) {
-
-	// Validate that action data exists (already parsed by ServerAction)
-	if _, exists := c.Get("action_data"); !exists {
-		common.SendError(c, common.NewBadRequestError("missing os-migrateLive data"))
-		return
-	}
-
 	var status string
 	err := svc.pool.QueryRow(c.Request.Context(),
 		"SELECT status FROM instances WHERE id = $1 AND project_id = $2",
@@ -787,17 +782,6 @@ func formatSecurityGroups(names []string) []gin.H {
 	return out
 }
 
-// AddSecurityGroup adds a security group to every port of a server (SPEC-033 FR-001, research R4).
-func (svc *Service) AddSecurityGroup(c *gin.Context, instanceID, projectID string) {
-	svc.changeServerSecurityGroup(c, instanceID, projectID, true)
-}
-
-// RemoveSecurityGroup removes a security group from every port of a server that carries it (SPEC-033
-// FR-002, research R4).
-func (svc *Service) RemoveSecurityGroup(c *gin.Context, instanceID, projectID string) {
-	svc.changeServerSecurityGroup(c, instanceID, projectID, false)
-}
-
 // serverGroupChange is what one addSecurityGroup or removeSecurityGroup stored: the group, the ports
 // it changed, and the list it left on each, which the undo compares against (research R5).
 type serverGroupChange struct {
@@ -814,19 +798,17 @@ type serverGroupRequest struct {
 	add, admin                 bool
 }
 
-// changeServerSecurityGroup adds or removes a group on a server's ports. The ports are the only list
-// of a server's groups and the one their firewall is built from (research R1), so the change is
-// stored on them and then converged on the ports' nodes before the answer (R32). When a node cannot
-// apply it, the change is undone, compare-and-set, and the request answers 500 (FR-008, R5).
-func (svc *Service) changeServerSecurityGroup(c *gin.Context, instanceID, projectID string, add bool) {
-	data, _ := c.Get("action_data")
+// changeServerSecurityGroup answers addSecurityGroup (add, SPEC-033 FR-001) and removeSecurityGroup
+// (FR-002) of data, the action's value, on a server's ports. The ports are the only list of a server's
+// groups and the one their firewall is built from (research R1, R4), so the change is stored on them and
+// then converged on the ports' nodes before the answer (R32). When a node cannot apply it, the change
+// is undone, compare-and-set, and the request answers 500 (FR-008, R5).
+func (svc *Service) changeServerSecurityGroup(c *gin.Context, data any, instanceID, projectID string, add bool) {
 	body, _ := data.(map[string]any)
-	// Upstream's refusals, before any lookup (nova's security_groups _parse; SPEC-033 T238).
-	ref, named := body["name"].(string)
-	if !named {
-		common.SendError(c, common.NewBadRequestError("Security group not specified"))
-		return
-	}
+	// ServerAction has checked the body against upstream's schema (a name of at least one
+	// character); a name of blanks is security_groups.py _parse's refusal, after the lookup
+	// and the rule (SPEC-033 T238).
+	ref, _ := body["name"].(string)
 	if strings.TrimSpace(ref) == "" {
 		common.SendError(c, common.NewBadRequestError("Security group name cannot be empty"))
 		return
@@ -1056,23 +1038,12 @@ func (svc *Service) undoServerGroupChange(ctx context.Context, instanceID string
 }
 
 // ChangePassword changes the admin password for an instance
-func (svc *Service) ChangePassword(c *gin.Context, instanceID, projectID string) {
-
-	// Get action data from context
-	actionData, exists := c.Get("action_data")
-	if !exists {
-		common.SendError(c, common.NewBadRequestError("missing changePassword data"))
-		return
-	}
-
-	changePassMap, ok := actionData.(map[string]any)
-	if !ok {
-		common.SendError(c, common.NewBadRequestError("invalid changePassword data"))
-		return
-	}
-
-	adminPass, ok := changePassMap["adminPass"].(string)
-	if !ok || adminPass == "" {
+//
+// ServerAction has checked data, the action's value, against upstream's schema: an adminPass string.
+func (svc *Service) ChangePassword(c *gin.Context, data any, instanceID, projectID string) {
+	changePassMap, _ := data.(map[string]any)
+	adminPass, _ := changePassMap["adminPass"].(string)
+	if adminPass == "" {
 		common.SendError(c, common.NewBadRequestError("missing adminPass"))
 		return
 	}
@@ -1142,43 +1113,20 @@ func (svc *Service) RestoreInstance(c *gin.Context, instanceID string) {
 		fmt.Sprintf("Instance %s is in an invalid state for 'restore'", instanceID)))
 }
 
-// CreateBackupAction creates a backup image of an instance
-func (svc *Service) CreateBackupAction(c *gin.Context, instanceID, projectID string) {
-
-	// Get action data from context
-	actionData, exists := c.Get("action_data")
-	if !exists {
-		common.SendError(c, common.NewBadRequestError("missing createBackup data"))
-		return
-	}
-
-	backupMap, ok := actionData.(map[string]any)
-	if !ok {
-		common.SendError(c, common.NewBadRequestError("invalid createBackup data"))
-		return
-	}
-
-	backupName, ok := backupMap["name"].(string)
-	if !ok || backupName == "" {
-		common.SendError(c, common.NewBadRequestError("missing backup name"))
-		return
-	}
-	// The backup name becomes the glance image's name, whose schema (and
-	// column) cap at 255 — over-long names answer 400 upstream, not a 500
-	// from the VARCHAR overflow.
-	if utf8.RuneCountInString(backupName) > 255 {
-		common.SendError(c, common.NewBadRequestError("backup name too long (max 255 characters)"))
-		return
-	}
-
+// CreateBackupAction creates a backup image of an instance and keeps the newest `rotation` backups of
+// its type, as upstream's compute manager does (manager.py backup_instance, _rotate_backups): 0 keeps
+// none, the new one included.
+//
+// ServerAction has checked data, the action's value, against upstream's schema (create_backup.py): a
+// name of 1 to 255 characters, a backup_type string and a rotation from 0, an integer or a string of
+// digits.
+func (svc *Service) CreateBackupAction(c *gin.Context, data any, instanceID, projectID string) {
+	backupMap, _ := data.(map[string]any)
+	backupName, _ := backupMap["name"].(string)
 	backupType, _ := backupMap["backup_type"].(string)
-	rotation, _ := backupMap["rotation"].(float64)
-
+	rotation, _ := schemaInt(backupMap["rotation"])
 	if backupType == "" {
 		backupType = "daily"
-	}
-	if rotation == 0 {
-		rotation = 7 // default rotation
 	}
 
 	// Verify instance exists
@@ -1263,8 +1211,8 @@ func (svc *Service) CreateBackupAction(c *gin.Context, instanceID, projectID str
 		// Delete backups beyond rotation limit. A failed delete leaves a
 		// stale image row; logged but not fatal — the new backup still
 		// succeeded.
-		if len(backupIDs) > int(rotation) {
-			oldBackups := backupIDs[int(rotation):]
+		if len(backupIDs) > rotation {
+			oldBackups := backupIDs[rotation:]
 			for _, oldID := range oldBackups {
 				if _, err := svc.pool.Exec(c.Request.Context(), "DELETE FROM images WHERE id = $1", oldID); err != nil {
 					log.Warn().Err(err).Str("image_id", oldID).Msg("failed to delete rotated backup image")
@@ -1292,77 +1240,19 @@ func (svc *Service) CreateBackupAction(c *gin.Context, instanceID, projectID str
 
 // ResetStateAction resets instance state (admin operation).
 //
-// Administrator-only, and therefore NOT scoped to the administrator's own
-// project — an operator resets the state of a *tenant's* stuck instance, which
-// is the only reason the operation exists. Before SPEC-023 the existence check
-// was scoped `AND project_id = $2` to the caller while the UPDATE below was not,
-// so the check was the only thing narrowing it and an administrator got 404 for
-// every instance they did not own (FR-008a).
-func (svc *Service) ResetStateAction(c *gin.Context, instanceID, _ string) {
-
-	// Admin-only operation - check roles
-	if !common.HasRole(c, common.RoleAdmin) {
-		common.SendError(c, common.NewForbiddenError("Policy doesn't allow os-resetState to be performed"))
-		return
-	}
-
-	// Get action data from context
-	actionData, exists := c.Get("action_data")
-	if !exists {
-		common.SendError(c, common.NewBadRequestError("missing os-resetState data"))
-		return
-	}
-
-	resetMap, ok := actionData.(map[string]any)
-	if !ok {
-		common.SendError(c, common.NewBadRequestError("invalid os-resetState data"))
-		return
-	}
-
-	state, ok := resetMap["state"].(string)
-	if !ok || state == "" {
-		common.SendError(c, common.NewBadRequestError("missing state"))
-		return
-	}
-
-	// Resolve the instance across projects — the admin gate above already
-	// decided who may do this, and scoping the lookup to the caller would
-	// contradict it.
-	instanceUUID, _, ok := resolveServerOr404(c, svc.pool, instanceID)
-	if !ok {
-		return
-	}
-
-	// Upstream accepts exactly two states. Its api-ref gives os-resetState.state as
-	// "The state to set, 'active' or 'error'", and refuses anything else.
-	//
-	// This mapped those two and PASSED EVERYTHING ELSE THROUGH UNCHANGED into
-	// instances.status — the column every listing, every server show, the ?status= filter
-	// and Horizon's status column read. `{"state":"banana"}` was answered 202 and became a
-	// permanent, advertised server status. `{"state":"shutoff"}` stored a lowercase value
-	// that only a case-folding comparison could find again, which is why the listing
-	// filter's UPPER(status) is load-bearing rather than gratuitous: it exists to cope with
-	// what this handler used to write.
-	//
-	// Matched case-INSENSITIVELY, deliberately laxer than upstream's enum: a caller that
-	// sent "ACTIVE" had it stored by the old pass-through, so refusing it now would remove
-	// behaviour rather than add correctness. Erring toward acceptance is the direction that
-	// cannot break a caller.
-	//
-	// Folding first and comparing once means the value that gets stored IS the value that
-	// was checked: if the guard passes, statusUpper is "ACTIVE" or "ERROR" by construction,
-	// so there is no branch in which a non-canonical status can reach the UPDATE.
-	statusUpper := strings.ToUpper(state)
-	if statusUpper != "ACTIVE" && statusUpper != "ERROR" {
-		common.SendError(c, common.NewInvalidValueError("state", state, "active or error"))
-		return
-	}
-
+// Administrator-only (os_compute_api:os-admin-actions:reset_state), so ServerAction resolved the
+// instance in whichever project holds it — an operator resets a tenant's stuck instance, the only
+// reason the operation exists (FR-008a) — and checked data, the action's value, against upstream's
+// schema (admin_actions.py reset_state): a state of 'active' or 'error'. It is stored upper-cased, the
+// vocabulary every listing and the ?status= filter read.
+func (svc *Service) ResetStateAction(c *gin.Context, data any, instanceID string) {
+	resetMap, _ := data.(map[string]any)
+	state, _ := resetMap["state"].(string)
 	_, err := svc.pool.Exec(c.Request.Context(), `
 		UPDATE instances
 		SET status = $1, updated_at = $2
 		WHERE id = $3
-	`, statusUpper, time.Now(), instanceUUID)
+	`, strings.ToUpper(state), time.Now(), instanceID)
 
 	if err != nil {
 		log.Error().Err(err).Str("operation", "reset_state").Msg("database error")
@@ -1370,25 +1260,5 @@ func (svc *Service) ResetStateAction(c *gin.Context, instanceID, _ string) {
 		return
 	}
 
-	c.Status(http.StatusAccepted)
-}
-
-// ResetNetworkAction resets instance network
-func (svc *Service) ResetNetworkAction(c *gin.Context, instanceID, projectID string) {
-
-	// Verify instance exists
-	var existsCheck bool
-	err := svc.pool.QueryRow(c.Request.Context(),
-		"SELECT EXISTS(SELECT 1 FROM instances WHERE id = $1 AND project_id = $2)",
-		instanceID, projectID,
-	).Scan(&existsCheck)
-
-	if err != nil || !existsCheck {
-		common.SendError(c, common.NewNotFoundError("instance"))
-		return
-	}
-
-	// In stub mode, just return success
-	// In real mode, would reset network interfaces via libvirt/netlink
 	c.Status(http.StatusAccepted)
 }

@@ -91,12 +91,11 @@ func TestSerializeVolume(t *testing.T) {
 // TestGetDefaultVolumeType: GET /v3/types/default reports __DEFAULT__ so it agrees
 // with the volume_type a volume reads back (F9, spec Q2). No DB required.
 func TestGetDefaultVolumeType(t *testing.T) {
-	gin.SetMode(gin.TestMode)
 	w := httptest.NewRecorder()
-	c, _ := gin.CreateTestContext(w)
-	c.Request = httptest.NewRequest(http.MethodGet, "/v3/types/default", nil)
-
-	(&Service{}).GetDefaultVolumeType(c)
+	req := httptest.NewRequest(http.MethodGet, "/v3/types/default", nil)
+	req.Header.Set("X-Test-Project", "00000000-0000-0000-0000-000000000002")
+	req.Header.Set("X-Test-Roles", "reader")
+	cinderRouter(NewService(nil, testRelease, "stub", "", "", nil)).ServeHTTP(w, req)
 
 	if w.Code != http.StatusOK {
 		t.Fatalf("status = %d, want 200", w.Code)

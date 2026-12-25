@@ -26,9 +26,6 @@ import (
 
 // ListAggregates lists all host aggregates
 func (svc *Service) ListAggregates(c *gin.Context) {
-	if !common.RequireAdmin(c, "os-aggregates:index") {
-		return
-	}
 	rows, err := svc.pool.Query(c.Request.Context(), `
 		SELECT uuid, name, availability_zone, metadata, hosts, created_at, updated_at
 		FROM host_aggregates
@@ -92,9 +89,6 @@ func (svc *Service) ListAggregates(c *gin.Context) {
 
 // CreateAggregate creates a new host aggregate
 func (svc *Service) CreateAggregate(c *gin.Context) {
-	if !common.RequireAdmin(c, "os-aggregates:create") {
-		return
-	}
 	var req struct {
 		Aggregate struct {
 			Name             string `json:"name" binding:"required"`
@@ -144,20 +138,20 @@ func (svc *Service) CreateAggregate(c *gin.Context) {
 // uuid-typed query and used to surface the cast error as 500 — the client
 // aborts there instead of taking the 404 fallback it needs. A well-formed
 // but unknown UUID was already a clean 404.
+//
+// The id is returned in the canonical form uuid.Parse reads it as, which is what is bound: PostgreSQL's
+// uuid input refuses the urn form uuid.Parse accepts.
 func aggregateRefOr404(c *gin.Context) (string, bool) {
-	ref := c.Param("id")
-	if _, err := uuid.Parse(ref); err != nil {
+	id, err := uuid.Parse(c.Param("id"))
+	if err != nil {
 		common.SendError(c, common.NewNotFoundError("aggregate"))
 		return "", false
 	}
-	return ref, true
+	return id.String(), true
 }
 
 // GetAggregate retrieves a specific host aggregate
 func (svc *Service) GetAggregate(c *gin.Context) {
-	if !common.RequireAdmin(c, "os-aggregates:show") {
-		return
-	}
 	aggregateID, ok := aggregateRefOr404(c)
 	if !ok {
 		return
@@ -211,10 +205,6 @@ func (svc *Service) GetAggregate(c *gin.Context) {
 
 // UpdateAggregate updates a host aggregate
 func (svc *Service) UpdateAggregate(c *gin.Context) {
-	if !common.RequireAdmin(c, "os-aggregates:update") {
-		return
-	}
-
 	var req struct {
 		Aggregate struct {
 			Name             *string `json:"name"`
@@ -277,9 +267,6 @@ func (svc *Service) UpdateAggregate(c *gin.Context) {
 
 // DeleteAggregate deletes a host aggregate
 func (svc *Service) DeleteAggregate(c *gin.Context) {
-	if !common.RequireAdmin(c, "os-aggregates:delete") {
-		return
-	}
 	aggregateID, ok := aggregateRefOr404(c)
 	if !ok {
 		return
@@ -306,55 +293,32 @@ func (svc *Service) DeleteAggregate(c *gin.Context) {
 
 // AggregateAction handles aggregate actions (add_host, remove_host, set_metadata)
 func (svc *Service) AggregateAction(c *gin.Context) {
-	// Gated here rather than in the three sub-handlers below: a gate placed on
-	// the recognised actions only would leave the unknown-action branch — and any
-	// action added later — reachable by any tenant (SPEC-023 FR-008f).
-	if !common.RequireAdmin(c, "os-aggregates:action") {
+	// The route has answered a body naming no action, several or an unknown one 400, as upstream's
+	// dispatcher does; the action's value is checked against its schema next, then its rule, before
+	// the aggregate is looked up (SPEC-023 FR-008f).
+	action, value, ok := checkedAction(c, aggregateActionSchemas)
+	if !ok || !svc.authorize(c, common.CallerTarget(c)) {
 		return
 	}
-
 	aggregateID, ok := aggregateRefOr404(c)
 	if !ok {
 		return
 	}
-
-	var req map[string]any
-	if err := c.ShouldBindJSON(&req); err != nil {
-		common.SendError(c, common.NewBadRequestError("invalid request body"))
-		return
+	body, _ := value.(map[string]any)
+	switch action {
+	case "add_host":
+		svc.AddHostToAggregate(c, aggregateID, body)
+	case "remove_host":
+		svc.RemoveHostFromAggregate(c, aggregateID, body)
+	case "set_metadata":
+		svc.SetAggregateMetadata(c, aggregateID, body)
 	}
-
-	if addHost, ok := req["add_host"]; ok {
-		svc.AddHostToAggregate(c, aggregateID, addHost)
-		return
-	}
-
-	if removeHost, ok := req["remove_host"]; ok {
-		svc.RemoveHostFromAggregate(c, aggregateID, removeHost)
-		return
-	}
-
-	if setMetadata, ok := req["set_metadata"]; ok {
-		svc.SetAggregateMetadata(c, aggregateID, setMetadata)
-		return
-	}
-
-	common.SendError(c, common.NewBadRequestError("unknown action"))
 }
 
-// AddHostToAggregate adds a host to an aggregate
-func (svc *Service) AddHostToAggregate(c *gin.Context, aggregateID string, actionData any) {
-	actionMap, ok := actionData.(map[string]any)
-	if !ok {
-		common.SendError(c, common.NewBadRequestError("invalid add_host data"))
-		return
-	}
-
-	hostName, ok := actionMap["host"].(string)
-	if !ok || hostName == "" {
-		common.SendError(c, common.NewBadRequestError("host name required"))
-		return
-	}
+// AddHostToAggregate adds a host to an aggregate. AggregateAction has checked the action's value
+// against upstream's schema: a host, parameter_types.fqdn.
+func (svc *Service) AddHostToAggregate(c *gin.Context, aggregateID string, actionMap map[string]any) {
+	hostName, _ := actionMap["host"].(string)
 
 	// Check if aggregate exists and get current hosts
 	var hosts []string
@@ -398,19 +362,10 @@ func (svc *Service) AddHostToAggregate(c *gin.Context, aggregateID string, actio
 	svc.GetAggregate(c)
 }
 
-// RemoveHostFromAggregate removes a host from an aggregate
-func (svc *Service) RemoveHostFromAggregate(c *gin.Context, aggregateID string, actionData any) {
-	actionMap, ok := actionData.(map[string]any)
-	if !ok {
-		common.SendError(c, common.NewBadRequestError("invalid remove_host data"))
-		return
-	}
-
-	hostName, ok := actionMap["host"].(string)
-	if !ok || hostName == "" {
-		common.SendError(c, common.NewBadRequestError("host name required"))
-		return
-	}
+// RemoveHostFromAggregate removes a host from an aggregate. AggregateAction has checked the action's
+// value against upstream's schema: a host, parameter_types.fqdn.
+func (svc *Service) RemoveHostFromAggregate(c *gin.Context, aggregateID string, actionMap map[string]any) {
+	hostName, _ := actionMap["host"].(string)
 
 	// Check if aggregate exists and get current hosts
 	var hosts []string
@@ -481,19 +436,10 @@ func mergeAggregateMetadata(ctx context.Context, tx database.Tx, aggregateID str
 	return err
 }
 
-// SetAggregateMetadata sets metadata for an aggregate
-func (svc *Service) SetAggregateMetadata(c *gin.Context, aggregateID string, actionData any) {
-	actionMap, ok := actionData.(map[string]any)
-	if !ok {
-		common.SendError(c, common.NewBadRequestError("invalid set_metadata data"))
-		return
-	}
-
-	metadata, ok := actionMap["metadata"].(map[string]any)
-	if !ok {
-		common.SendError(c, common.NewBadRequestError("metadata required"))
-		return
-	}
+// SetAggregateMetadata sets metadata for an aggregate. AggregateAction has checked the action's value
+// against upstream's schema: metadata, parameter_types.metadata_with_null.
+func (svc *Service) SetAggregateMetadata(c *gin.Context, aggregateID string, actionMap map[string]any) {
+	metadata, _ := actionMap["metadata"].(map[string]any)
 
 	// Check if aggregate exists
 	var exists bool

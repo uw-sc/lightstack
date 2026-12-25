@@ -183,18 +183,18 @@ func TestAttachInterfaceExplicitFixedIPIsValidated(t *testing.T) {
 		return doReq(r, http.MethodPost, "/v2.1/servers/"+server+"/os-interface", body, member)
 	}
 
-	if code, body := attach(fmt.Sprintf(`{"interfaceAttachment":{"net_id":%q,"fixed_ip":"10.250.0.77"}}`, netID)); code != http.StatusConflict {
+	if code, body := attach(fmt.Sprintf(`{"interfaceAttachment":{"net_id":%q,"fixed_ips":[{"ip_address":"10.250.0.77"}]}}`, netID)); code != http.StatusConflict {
 		t.Errorf("explicit fixed_ip held by another port: code=%d body=%s; want 409 (the explicit side of N-4)", code, body)
 	}
-	if code, body := attach(fmt.Sprintf(`{"interfaceAttachment":{"net_id":%q,"fixed_ip":"192.0.2.1"}}`, netID)); code != http.StatusBadRequest {
+	if code, body := attach(fmt.Sprintf(`{"interfaceAttachment":{"net_id":%q,"fixed_ips":[{"ip_address":"192.0.2.1"}]}}`, netID)); code != http.StatusBadRequest {
 		t.Errorf("explicit fixed_ip outside the subnet: code=%d body=%s; want 400", code, body)
 	}
-	if code, body := attach(fmt.Sprintf(`{"interfaceAttachment":{"net_id":%q,"fixed_ip":"not-an-ip"}}`, netID)); code != http.StatusBadRequest {
+	if code, body := attach(fmt.Sprintf(`{"interfaceAttachment":{"net_id":%q,"fixed_ips":[{"ip_address":"not-an-ip"}]}}`, netID)); code != http.StatusBadRequest {
 		t.Errorf("non-IP fixed_ip: code=%d body=%s; want 400 (not a 500 from the JSONB cast)", code, body)
 	}
 
 	// A free, in-subnet address still works.
-	code, body := attach(fmt.Sprintf(`{"interfaceAttachment":{"net_id":%q,"fixed_ip":"10.250.0.99"}}`, netID))
+	code, body := attach(fmt.Sprintf(`{"interfaceAttachment":{"net_id":%q,"fixed_ips":[{"ip_address":"10.250.0.99"}]}}`, netID))
 	if code != http.StatusOK {
 		t.Fatalf("valid explicit fixed_ip: code=%d body=%s; want 200", code, body)
 	}
@@ -233,7 +233,7 @@ func TestAttachInterfaceSelectsMatchingSubnetOnDualStackNetwork(t *testing.T) {
 	})
 
 	const requestedIP = "2001:db8:251::42"
-	bodyJSON, err := json.Marshal(map[string]any{"interfaceAttachment": map[string]string{"net_id": netID, "fixed_ip": requestedIP}})
+	bodyJSON, err := json.Marshal(map[string]any{"interfaceAttachment": map[string]any{"net_id": netID, "fixed_ips": []map[string]string{{"ip_address": requestedIP}}}})
 	if err != nil {
 		t.Fatalf("marshal interface attach request: %v", err)
 	}

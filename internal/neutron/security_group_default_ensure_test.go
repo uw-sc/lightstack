@@ -103,4 +103,32 @@ func TestListingsEnsureTheProjectsDefault(t *testing.T) {
 			t.Errorf("a project that does not exist: code=%d body=%s; want 200 and nothing", code, body)
 		}
 	})
+
+	// The listed project is the first one named, for every caller, and its default is ensured when the
+	// caller passes create_default_security_group on it — ADMIN_OR_SERVICE or PROJECT_READER
+	// (securitygroups_db.py get_security_groups, get_security_group_rules, _ensure_default_security_group).
+	t.Run("a service's project_id", func(t *testing.T) {
+		own, named := fresh(t, "spec039-src30-service"), fresh(t, "spec039-src30-named")
+		service := map[string]string{"X-Test-Project": own, "X-Test-Roles": "service"}
+		for _, path := range []string{"/v2.0/security-groups?project_id=", "/v2.0/security-group-rules?tenant_id="} {
+			if code, body := doReq(r, http.MethodGet, path+named, service); code != http.StatusOK {
+				t.Fatalf("%s: code=%d body=%s; want 200", path, code, body)
+			}
+		}
+		if stored, mine := defaults(t, named), defaults(t, own); len(stored) != 1 || len(mine) != 0 {
+			t.Errorf("named project's defaults %v, the service's own %v; want the named project's only", stored, mine)
+		}
+	})
+
+	t.Run("a member naming another project", func(t *testing.T) {
+		own, named := fresh(t, "spec039-src30-member"), fresh(t, "spec039-src30-other")
+		member := map[string]string{"X-Test-Project": own, "X-Test-Roles": "member,reader"}
+		if code, body := doReq(r, http.MethodGet, "/v2.0/security-groups?project_id="+named, member); code != http.StatusOK ||
+			len(listed(t, body, "security_groups")) != 0 {
+			t.Fatalf("code=%d body=%s; want 200 and nothing", code, body)
+		}
+		if stored, mine := defaults(t, named), defaults(t, own); len(stored) != 0 || len(mine) != 0 {
+			t.Errorf("named project's defaults %v, the member's own %v; want none: the member may not create the named project's", stored, mine)
+		}
+	})
 }

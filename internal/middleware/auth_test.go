@@ -3,9 +3,11 @@ package middleware
 import (
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"testing"
 	"time"
 
+	"github.com/cobaltcore-dev/lightstack/internal/common"
 	"github.com/cobaltcore-dev/lightstack/internal/keystone"
 	"github.com/gin-gonic/gin"
 	"github.com/golang-jwt/jwt/v5"
@@ -56,7 +58,7 @@ func authTestRouter(secret string, seen map[string]any) *gin.Engine {
 	r := gin.New()
 	r.Use(AuthMiddleware(svc))
 	record := func(c *gin.Context) {
-		for _, key := range []string{"user_id", "user_name", "project_id", "roles", CallerProjectKey} {
+		for _, key := range []string{"user_id", "user_name", "project_id", "roles", common.CallerProjectKey} {
 			if v, ok := c.Get(key); ok {
 				seen[key] = v
 			}
@@ -86,9 +88,9 @@ func authDo(r *gin.Engine, method, path, token string) *httptest.ResponseRecorde
 // B15: the access log read "project_id" after the handler had run, so an administrator's
 // cross-tenant action was attributed to the tenant acted UPON — the compute action
 // dispatcher rebinds that key to the server's owner (SPEC-023 FR-007). The fix records the
-// caller separately, in this middleware, under CallerProjectKey.
+// caller separately, in this middleware, under common.CallerProjectKey.
 //
-// Nothing tested the producing half. logging_test.go sets CallerProjectKey ITSELF, under a
+// Nothing tested the producing half. logging_test.go sets common.CallerProjectKey ITSELF, under a
 // comment reading "What the auth middleware does", so the consumer was covered and the
 // producer was not — and logging.go falls back to the rebound project when the key is
 // absent rather than losing the field. Deleting the c.Set therefore restored B15 with all
@@ -102,13 +104,13 @@ func TestAuthMiddlewareRecordsCallerProject(t *testing.T) {
 		t.Fatalf("authenticated request: code=%d body=%s; want 200", w.Code, w.Body.String())
 	}
 
-	caller, ok := seen[CallerProjectKey]
+	caller, ok := seen[common.CallerProjectKey]
 	if !ok {
 		t.Fatal("AuthMiddleware recorded no caller project: the access log then falls back to the " +
 			"REBOUND project, attributing a cross-tenant action to the tenant acted upon (B15)")
 	}
 	if caller != authTestProject {
-		t.Errorf("%s = %v; want the token's project %q", CallerProjectKey, caller, authTestProject)
+		t.Errorf("%s = %v; want the token's project %q", common.CallerProjectKey, caller, authTestProject)
 	}
 	// They must start EQUAL. Divergence is created later, by a handler rebinding the
 	// effective project — never by this middleware.
@@ -187,7 +189,7 @@ func TestAuthMiddlewareSkipsDiscoveryAndTokenIssuance(t *testing.T) {
 				t.Errorf("unauthenticated %s %s: code=%d; want 200 — discovery must not require a token",
 					tc.method, tc.path, w.Code)
 			}
-			if _, present := seen[CallerProjectKey]; present {
+			if _, present := seen[common.CallerProjectKey]; present {
 				t.Errorf("a skipped path recorded a caller project; there is no authenticated caller on %s", tc.path)
 			}
 		})
@@ -222,5 +224,78 @@ func TestAuthMiddlewareExemptsNoInternalPath(t *testing.T) {
 		if w := authDo(r, req.method, req.path, ""); w.Code != http.StatusUnauthorized {
 			t.Errorf("%s %s without a token: %d; want 401", req.method, req.path, w.Code)
 		}
+	}
+}
+
+// TestAuthMiddlewareRecordsCallerDomain: a token scoped to a project in domain D leaves
+// common.CallerDomainKey = D on the context, produced by the token validation's liveness check; an
+// unscoped token leaves it empty (SPEC-039 R3, T005). The policy check reads it for Identity's
+// domain-bound rules.
+func TestAuthMiddlewareRecordsCallerDomain(t *testing.T) {
+	requireDB(t)
+	const project, domain = "00000000-0000-0000-0000-000000000002", "00000000-0000-0000-0000-000000000100"
+	seen := map[string]any{}
+	r := gin.New()
+	r.Use(AuthMiddleware(keystone.NewAuthService(testPool, authTestSecret, time.Hour)))
+	r.GET("/x", func(c *gin.Context) {
+		seen[common.CallerDomainKey] = c.GetString(common.CallerDomainKey)
+		c.Status(http.StatusOK)
+	})
+
+	scoped := mintToken(t, authTestSecret, seededAdmin, project, []string{"member"}, time.Hour)
+	if w := authDo(r, http.MethodGet, "/x", scoped); w.Code != http.StatusOK {
+		t.Fatalf("scoped token: code=%d body=%s; want 200", w.Code, w.Body.String())
+	}
+	if got := seen[common.CallerDomainKey]; got != domain {
+		t.Errorf("%s = %v; want the project's domain %q", common.CallerDomainKey, got, domain)
+	}
+
+	unscoped := mintToken(t, authTestSecret, authTestUser, "", nil, time.Hour)
+	if w := authDo(r, http.MethodGet, "/x", unscoped); w.Code != http.StatusOK {
+		t.Fatalf("unscoped token: code=%d body=%s; want 200", w.Code, w.Body.String())
+	}
+	if got := seen[common.CallerDomainKey]; got != "" {
+		t.Errorf("unscoped token: %s = %v; want empty", common.CallerDomainKey, got)
+	}
+}
+
+// seededAdmin is the seeded admin user, assigned admin on the seeded project.
+const seededAdmin = "00000000-0000-0000-0000-000000000001"
+
+// TestAuthMiddlewareSetsCurrentRoles: the roles on the context are the user's current assignments and
+// the roles they imply, read at validation, never the roles the token signed (SPEC-039 review SRC-1,
+// as upstream's token model). A scoped token whose user holds no role on its project is refused; an
+// unscoped one carries no roles whatever it signed.
+func TestAuthMiddlewareSetsCurrentRoles(t *testing.T) {
+	requireDB(t)
+	const project = "00000000-0000-0000-0000-000000000002"
+	var roles any
+	r := gin.New()
+	r.Use(AuthMiddleware(keystone.NewAuthService(testPool, authTestSecret, time.Hour)))
+	r.GET("/x", func(c *gin.Context) {
+		roles, _ = c.Get("roles")
+		c.Status(http.StatusOK)
+	})
+
+	signedReader := mintToken(t, authTestSecret, seededAdmin, project, []string{"reader"}, time.Hour)
+	if w := authDo(r, http.MethodGet, "/x", signedReader); w.Code != http.StatusOK {
+		t.Fatalf("seeded admin: code=%d body=%s; want 200", w.Code, w.Body.String())
+	}
+	if want := common.ImpliedRoles([]string{"admin"}); !reflect.DeepEqual(roles, want) {
+		t.Errorf("roles = %v; want the assigned admin and its implied roles %v", roles, want)
+	}
+
+	signedAdmin := mintToken(t, authTestSecret, authTestUser, project, []string{"admin"}, time.Hour)
+	if w := authDo(r, http.MethodGet, "/x", signedAdmin); w.Code != http.StatusUnauthorized {
+		t.Errorf("a user with no role on the project: code=%d body=%s; want 401", w.Code, w.Body.String())
+	}
+
+	roles = "unset"
+	unscoped := mintToken(t, authTestSecret, seededAdmin, "", []string{"admin"}, time.Hour)
+	if w := authDo(r, http.MethodGet, "/x", unscoped); w.Code != http.StatusOK {
+		t.Fatalf("unscoped token: code=%d body=%s; want 200", w.Code, w.Body.String())
+	}
+	if r, ok := roles.([]string); !ok || len(r) != 0 {
+		t.Errorf("unscoped token: roles = %#v; want none", roles)
 	}
 }

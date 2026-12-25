@@ -283,7 +283,7 @@ func TestCinderDeleteBackup_Contract(t *testing.T) {
 	assert.Equal(t, http.StatusAccepted, resp.StatusCode)
 }
 
-// TestCinderRestoreBackup_Contract tests POST /v3/:project_id/backups/:id/action (restore)
+// TestCinderRestoreBackup_Contract tests POST /v3/backups/:id/restore
 func TestCinderRestoreBackup_Contract(t *testing.T) {
 	skipIfLightstackNotRunning(t)
 
@@ -358,7 +358,7 @@ func TestCinderRestoreBackup_Contract(t *testing.T) {
 	}
 
 	body, _ := json.Marshal(payload)
-	url := client.Endpoint + "backups/" + backupID + "/action"
+	url := client.Endpoint + "backups/" + backupID + "/restore"
 	req, err := http.NewRequest("POST", url, bytes.NewReader(body))
 	require.NoError(t, err)
 
@@ -380,4 +380,5 @@ func TestCinderRestoreBackup_Contract(t *testing.T) {
 
 	assert.Equal(t, backupID, result.Restore["backup_id"])
 	assert.Equal(t, volumeID, result.Restore["volume_id"])
+	assert.Contains(t, result.Restore, "volume_name")
 }

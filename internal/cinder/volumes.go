@@ -1,13 +1,19 @@
 package cinder
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
+	"math"
 	"net/http"
+	"regexp"
+	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/cobaltcore-dev/lightstack/internal/apiversion"
@@ -16,6 +22,7 @@ import (
 	"github.com/cobaltcore-dev/lightstack/internal/reservation"
 	"github.com/cobaltcore-dev/lightstack/pkg/storage"
 	"github.com/gin-gonic/gin"
+	"github.com/gin-gonic/gin/binding"
 	"github.com/google/uuid"
 	"github.com/rs/zerolog/log"
 )
@@ -43,9 +50,17 @@ type Service struct {
 	// creating record its node (reserved_by) and id (reserved_owner), so the sweep reclaims a
 	// stopped owner's creates but never a live sibling's that shares the node (FR-033).
 	owner *reservation.Owner
+	// creates holds the volumes and snapshots a request of this process is creating, from before
+	// its reservation until it returns, so the sweep tells a live create from one whose own undo
+	// failed (SweepInterruptedReservations, SPEC-039 FR-015a).
+	creates reservation.Holds
 	// fetchImageBase puts an image's raw base on this node before a local create-from-image
 	// reads it; the image store's EnsureLocalBase once SetImageStore has run, nil before.
 	fetchImageBase func(ctx context.Context, imageID, expectedChecksum string) (string, error)
+	// enforcer evaluates upstream's rules, read through the entry's enforce_new_defaults (SPEC-039
+	// R6); routes is the route record RegisterRoutes builds, every route with its rule (policy.go).
+	enforcer common.Enforcer
+	routes   *common.Router
 }
 
 // NewService creates a new Cinder service. release is the OpenStack release the API presents
@@ -60,60 +75,70 @@ func NewService(pool database.DB, release apiversion.Release, mode, cephPool, ce
 		cephConf:   cephConf,
 		cephClient: storage.NewCephClient(mode, cephPool, cephConf),
 		owner:      owner,
+		enforcer:   newEnforcer(release.BlockStorage.EnforceNewDefaults),
 	}
 }
 
-// RegisterRoutes registers Cinder routes
+// RegisterRoutes registers Block Storage's routes, each with the upstream rule its contract names and
+// when it is checked (contracts/block-storage-policy.md, SPEC-039 R4): before the handler, or by the
+// handler after its lookup, or never.
 func (svc *Service) RegisterRoutes(r *gin.RouterGroup) {
-	// Version discovery endpoint (no auth required)
-	r.GET("/", svc.GetVersions)
-	r.GET("/v3", svc.GetVersionV3)
+	p := common.Routes(r, svc.enforcer)
+	svc.routes = p
+	const (
+		before      = common.Before
+		afterLookup = common.AfterLookup
+		unenforced  = common.Unenforced
+	)
+	none := common.Rule{}
 
-	// Limits endpoint without project_id (extracts from token)
-	r.GET("/v3/limits", svc.GetLimitsNoProject)
+	// Version discovery (no auth required)
+	p.GET("/", none, unenforced, svc.GetVersions)
+	p.GET("/v3", none, unenforced, svc.GetVersionV3)
+
+	// Limits: never refused; limits_extension:used_limits shapes the body (GetLimits).
+	p.GET("/v3/limits", none, unenforced, svc.GetLimitsNoProject)
 
 	// Volume transfers without project_id (extracts from token).
-	r.GET("/v3/os-volume-transfer", svc.ListVolumeTransfersNoProject)
-	r.GET("/v3/os-volume-transfer/detail", svc.ListVolumeTransfersNoProject)
-	r.POST("/v3/os-volume-transfer", svc.CreateVolumeTransfer)
-	r.GET("/v3/os-volume-transfer/:id", svc.GetVolumeTransfer)
-	r.POST("/v3/os-volume-transfer/:id/accept", svc.AcceptVolumeTransfer)
-	r.DELETE("/v3/os-volume-transfer/:id", svc.DeleteVolumeTransfer)
+	p.GET("/v3/os-volume-transfer", ruleGetAllTransfers, before, svc.ListVolumeTransfersNoProject)
+	p.GET("/v3/os-volume-transfer/detail", ruleGetAllTransfers, before, svc.ListVolumeTransfersNoProject)
+	p.POST("/v3/os-volume-transfer", ruleCreateTransfer, afterLookup, svc.CreateVolumeTransfer)
+	p.GET("/v3/os-volume-transfer/:id", ruleGetTransfer, before, svc.GetVolumeTransfer)
+	p.POST("/v3/os-volume-transfer/:id/accept", ruleAcceptTransfer, before, svc.AcceptVolumeTransfer)
+	p.DELETE("/v3/os-volume-transfer/:id", ruleDeleteTransfer, afterLookup, svc.DeleteVolumeTransfer)
 
 	// Volumes operations without project_id (extracts from token)
-	r.POST("/v3/volumes", svc.CreateVolume)
-	r.GET("/v3/volumes", svc.ListVolumes)
-	r.GET("/v3/volumes/detail", svc.ListVolumesDetail)
-	r.GET("/v3/volumes/:id", svc.GetVolume)
-	r.PATCH("/v3/volumes/:id", svc.UpdateVolume)
-	r.PUT("/v3/volumes/:id", svc.UpdateVolume)
-	r.DELETE("/v3/volumes/:id", svc.DeleteVolume)
-	r.POST("/v3/volumes/:id/action", svc.VolumeAction)
+	p.POST("/v3/volumes", ruleVolumeCreate, afterLookup, svc.CreateVolume)
+	p.GET("/v3/volumes", ruleVolumeGetAll, before, svc.ListVolumes)
+	p.GET("/v3/volumes/detail", ruleVolumeGetAll, before, svc.ListVolumesDetail)
+	p.GET("/v3/volumes/:id", ruleVolumeGet, afterLookup, svc.GetVolume)
+	p.PUT("/v3/volumes/:id", ruleVolumeUpdate, afterLookup, svc.UpdateVolume)
+	p.DELETE("/v3/volumes/:id", ruleVolumeDelete, afterLookup, svc.DeleteVolume)
+	p.POSTActions("/v3/volumes/:id/action", volumeActions, svc.VolumeAction)
 
 	// Snapshots list without project_id (extracts from token)
-	r.GET("/v3/snapshots", svc.ListSnapshots)
-	r.GET("/v3/snapshots/detail", svc.ListSnapshotsDetail)
-	r.POST("/v3/snapshots", svc.CreateSnapshot)
-	r.GET("/v3/snapshots/:id", svc.GetSnapshot)
-	r.PUT("/v3/snapshots/:id", svc.UpdateSnapshot)
-	r.PATCH("/v3/snapshots/:id", svc.UpdateSnapshot)
-	r.DELETE("/v3/snapshots/:id", svc.DeleteSnapshot)
-	r.POST("/v3/snapshots/:id/action", svc.SnapshotAction)
+	p.GET("/v3/snapshots", ruleGetAllSnapshots, before, svc.ListSnapshots)
+	p.GET("/v3/snapshots/detail", ruleGetAllSnapshots, before, svc.ListSnapshotsDetail)
+	p.POST("/v3/snapshots", ruleCreateSnapshot, afterLookup, svc.CreateSnapshot)
+	p.GET("/v3/snapshots/:id", ruleGetSnapshot, afterLookup, svc.GetSnapshot)
+	p.PUT("/v3/snapshots/:id", ruleUpdateSnapshot, afterLookup, svc.UpdateSnapshot)
+	p.DELETE("/v3/snapshots/:id", ruleDeleteSnapshot, afterLookup, svc.DeleteSnapshot)
+	p.POSTActions("/v3/snapshots/:id/action", snapshotActions, svc.SnapshotAction)
 
 	// Volume types without project_id (extracts from token)
-	r.GET("/v3/types", svc.ListVolumeTypes)
-	r.GET("/v3/types/default", svc.GetDefaultVolumeType)
-	r.POST("/v3/types", svc.CreateVolumeType)
-	r.GET("/v3/types/:id", svc.GetVolumeType)
-	r.PUT("/v3/types/:id", svc.UpdateVolumeType)
-	r.DELETE("/v3/types/:id", svc.DeleteVolumeType)
-	r.POST("/v3/types/:id/action", svc.VolumeTypeAction)
-	r.GET("/v3/types/:id/os-volume-type-access", svc.ListVolumeTypeAccess)
-	r.GET("/v3/types/:id/extra_specs", svc.ListVolumeTypeExtraSpecs)
-	r.POST("/v3/types/:id/extra_specs", svc.CreateVolumeTypeExtraSpecs)
-	r.GET("/v3/types/:id/extra_specs/:key", svc.GetVolumeTypeExtraSpecKey)
-	r.PUT("/v3/types/:id/extra_specs/:key", svc.UpdateVolumeTypeExtraSpecKey)
-	r.DELETE("/v3/types/:id/extra_specs/:key", svc.DeleteVolumeTypeExtraSpecKey)
+	p.GET("/v3/types", ruleTypeGetAll, before, svc.ListVolumeTypes)
+	p.GET("/v3/types/default", ruleTypeGet, afterLookup, svc.GetDefaultVolumeType)
+	p.POST("/v3/types", ruleTypeCreate, before, svc.CreateVolumeType)
+	p.GET("/v3/types/:id", ruleTypeGet, afterLookup, svc.GetVolumeType)
+	p.PUT("/v3/types/:id", ruleTypeUpdate, before, svc.UpdateVolumeType)
+	p.DELETE("/v3/types/:id", ruleTypeDelete, before, svc.DeleteVolumeType)
+	p.POSTActions("/v3/types/:id/action", volumeTypeActions, svc.VolumeTypeAction)
+	p.GET("/v3/types/:id/os-volume-type-access", ruleTypeAccessForType, before, svc.ListVolumeTypeAccess)
+	p.GET("/v3/types/:id/extra_specs", ruleExtraSpecsIndex, before, svc.ListVolumeTypeExtraSpecs)
+	p.POST("/v3/types/:id/extra_specs", ruleExtraSpecsCreate, before, svc.CreateVolumeTypeExtraSpecs)
+	p.GET("/v3/types/:id/extra_specs/:key", ruleExtraSpecsShow, before, svc.GetVolumeTypeExtraSpecKey)
+	p.PUT("/v3/types/:id/extra_specs/:key", ruleExtraSpecsUpdate, before, svc.UpdateVolumeTypeExtraSpecKey)
+	p.DELETE("/v3/types/:id/extra_specs/:key", ruleExtraSpecsDelete, afterLookup, svc.DeleteVolumeTypeExtraSpecKey)
 
 	// Volume groups without project_id (extracts from token).
 	//
@@ -131,70 +156,70 @@ func (svc *Service) RegisterRoutes(r *gin.RouterGroup) {
 	//
 	// Both views share ListGroups: Lightstack's group objects already carry every field it
 	// models, so the detailed view has nothing extra to add.
-	r.GET("/v3/groups", svc.ListGroups)
-	r.GET("/v3/groups/detail", svc.ListGroups)
-	r.POST("/v3/groups", svc.CreateGroup)
-	r.GET("/v3/groups/:id", svc.GetGroup)
-	r.PUT("/v3/groups/:id", svc.UpdateGroup)
-	r.DELETE("/v3/groups/:id", svc.DeleteGroup)
+	p.GET("/v3/groups", ruleGroupGetAll, before, svc.ListGroups)
+	p.GET("/v3/groups/detail", ruleGroupGetAll, before, svc.ListGroups)
+	p.POST("/v3/groups", ruleGroupCreate, before, svc.CreateGroup)
+	p.GET("/v3/groups/:id", ruleGroupGet, afterLookup, svc.GetGroup)
+	p.PUT("/v3/groups/:id", ruleGroupUpdate, afterLookup, svc.UpdateGroup)
+	p.DELETE("/v3/groups/:id", ruleGroupDelete, afterLookup, svc.DeleteGroup)
 
 	// QoS Specs without project_id (extracts from token)
-	r.GET("/v3/qos-specs", svc.ListQoSSpecs)
-	r.POST("/v3/qos-specs", svc.CreateQoSSpec)
-	r.GET("/v3/qos-specs/:id", svc.GetQoSSpec)
-	r.PUT("/v3/qos-specs/:id", svc.UpdateQoSSpec)
-	r.DELETE("/v3/qos-specs/:id", svc.DeleteQoSSpec)
+	p.GET("/v3/qos-specs", ruleQoSGetAll, before, svc.ListQoSSpecs)
+	p.POST("/v3/qos-specs", ruleQoSCreate, before, svc.CreateQoSSpec)
+	p.GET("/v3/qos-specs/:id", ruleQoSGet, before, svc.GetQoSSpec)
+	p.PUT("/v3/qos-specs/:id", ruleQoSUpdate, before, svc.UpdateQoSSpec)
+	p.DELETE("/v3/qos-specs/:id", ruleQoSDelete, before, svc.DeleteQoSSpec)
 
 	// Backups without project_id (extracts from token)
-	r.GET("/v3/backups", svc.ListBackups)
-	r.GET("/v3/backups/detail", svc.ListBackupsDetail)
-	r.POST("/v3/backups", svc.CreateBackup)
-	r.GET("/v3/backups/:id", svc.GetBackup)
-	r.DELETE("/v3/backups/:id", svc.DeleteBackup)
-	r.POST("/v3/backups/:id/action", svc.BackupAction)
+	p.GET("/v3/backups", ruleBackupGetAll, before, svc.ListBackups)
+	p.GET("/v3/backups/detail", ruleBackupGetAll, before, svc.ListBackupsDetail)
+	p.POST("/v3/backups", ruleBackupCreate, afterLookup, svc.CreateBackup)
+	p.GET("/v3/backups/:id", ruleBackupGet, afterLookup, svc.GetBackup)
+	p.DELETE("/v3/backups/:id", ruleBackupDelete, afterLookup, svc.DeleteBackup)
+	p.POST("/v3/backups/:id/restore", ruleBackupRestore, afterLookup, svc.RestoreBackup)
+	// Upstream's backup actions are its administrators' os-reset_status and os-force_delete, which
+	// Lightstack does not serve: the route answers every key as one it does not serve.
+	p.POSTActions("/v3/backups/:id/action", backupActions)
 
 	// Availability zones without project_id (extracts from token)
-	r.GET("/v3/os-availability-zone", svc.ListAvailabilityZones)
+	p.GET("/v3/os-availability-zone", none, unenforced, svc.ListAvailabilityZones)
 
 	// Volume/snapshot management without project_id (extracts from token).
-	r.POST("/v3/os-volume-manage", svc.ManageVolume)
-	r.GET("/v3/manageable_volumes", svc.ListManageableVolumes)
-	r.POST("/v3/os-snapshot-manage", svc.ManageSnapshot)
+	p.POST("/v3/os-volume-manage", ruleVolumeManage, before, svc.ManageVolume)
+	p.GET("/v3/manageable_volumes", ruleListManageable, before, svc.ListManageableVolumes)
+	p.POST("/v3/os-snapshot-manage", ruleSnapshotManage, afterLookup, svc.ManageSnapshot)
 
 	// Volume metadata without project_id (extracts from token)
-	r.GET("/v3/volumes/:id/metadata", svc.GetVolumeMetadata)
-	r.POST("/v3/volumes/:id/metadata", svc.SetVolumeMetadata)
-	r.GET("/v3/volumes/:id/metadata/:key", svc.GetVolumeMetadataKey)
-	r.PUT("/v3/volumes/:id/metadata/:key", svc.UpdateVolumeMetadataKey)
-	r.DELETE("/v3/volumes/:id/metadata/:key", svc.DeleteVolumeMetadataKey)
+	p.GET("/v3/volumes/:id/metadata", ruleGetVolumeMetadata, afterLookup, svc.GetVolumeMetadata)
+	p.POST("/v3/volumes/:id/metadata", ruleCreateVolumeMetadata, afterLookup, svc.SetVolumeMetadata)
+	p.GET("/v3/volumes/:id/metadata/:key", ruleGetVolumeMetadata, afterLookup, svc.GetVolumeMetadataKey)
+	p.PUT("/v3/volumes/:id/metadata/:key", ruleUpdateVolumeMetadata, afterLookup, svc.UpdateVolumeMetadataKey)
+	p.DELETE("/v3/volumes/:id/metadata/:key", ruleDeleteVolumeMetadata, afterLookup, svc.DeleteVolumeMetadataKey)
 
 	// Snapshot metadata without project_id (extracts from token)
-	r.GET("/v3/snapshots/:id/metadata", svc.GetSnapshotMetadata)
-	r.POST("/v3/snapshots/:id/metadata", svc.SetSnapshotMetadata)
-	r.GET("/v3/snapshots/:id/metadata/:key", svc.GetSnapshotMetadataKey)
-	r.PUT("/v3/snapshots/:id/metadata/:key", svc.UpdateSnapshotMetadataKey)
-	r.DELETE("/v3/snapshots/:id/metadata/:key", svc.DeleteSnapshotMetadataKey)
+	p.GET("/v3/snapshots/:id/metadata", ruleGetSnapshotMetadata, afterLookup, svc.GetSnapshotMetadata)
+	p.POST("/v3/snapshots/:id/metadata", ruleUpdateSnapshotMetadata, afterLookup, svc.SetSnapshotMetadata)
+	p.PUT("/v3/snapshots/:id/metadata", ruleUpdateSnapshotMetadata, afterLookup, svc.ReplaceSnapshotMetadata)
+	p.GET("/v3/snapshots/:id/metadata/:key", ruleGetSnapshotMetadata, afterLookup, svc.GetSnapshotMetadataKey)
+	p.PUT("/v3/snapshots/:id/metadata/:key", ruleUpdateSnapshotMetadata, afterLookup, svc.UpdateSnapshotMetadataKey)
+	p.DELETE("/v3/snapshots/:id/metadata/:key", ruleDeleteSnapshotMetadata, afterLookup, svc.DeleteSnapshotMetadataKey)
 
 	// OS services list without project_id
-	r.GET("/v3/os-services", svc.ListServices)
+	p.GET("/v3/os-services", ruleServicesIndex, before, svc.ListServices)
 
 	// API extensions (Horizon's create-volume form probes this)
-	r.GET("/v3/extensions", svc.ListExtensions)
+	p.GET("/v3/extensions", none, unenforced, svc.ListExtensions)
 
-	// Quotas without project_id (extracts target project from URL :id).
-	// `os-quota-sets` is upstream Cinder's spelling and the one python-cinderclient
-	// (and therefore Horizon) requests; `quota-sets` is kept for the callers that
-	// already use it. Both resolve to the same handlers. There is deliberately no
-	// `/detail` sub-resource: that is Nova's spelling, and block storage exposes usage
-	// through `?usage=true` on the show route instead (see GetQuotaSet).
-	r.GET("/v3/quota-sets/:id", svc.GetQuotaSet)
-	r.GET("/v3/quota-sets/:id/defaults", svc.GetQuotaSetDefaults)
-	r.PUT("/v3/quota-sets/:id", svc.UpdateQuotaSet)
-	r.DELETE("/v3/quota-sets/:id", svc.DeleteQuotaSet)
-	r.GET("/v3/os-quota-sets/:id", svc.GetQuotaSet)
-	r.GET("/v3/os-quota-sets/:id/defaults", svc.GetQuotaSetDefaults)
-	r.PUT("/v3/os-quota-sets/:id", svc.UpdateQuotaSet)
-	r.DELETE("/v3/os-quota-sets/:id", svc.DeleteQuotaSet)
+	// Quotas without project_id (extracts target project from URL :id). Their rules bind to that
+	// project (common.PathProjectTarget). `os-quota-sets` is upstream Cinder's spelling, and its only
+	// one: Lightstack's former `quota-sets` alias is gone (SPEC-039 R7). There is deliberately no
+	// `/detail` sub-resource: that is Nova's spelling, and block storage exposes usage through
+	// `?usage=true` on the show route instead (see GetQuotaSet).
+	q := p.On(common.PathProjectTarget)
+	q.GET("/v3/os-quota-sets/:id", ruleQuotaShow, before, svc.GetQuotaSet)
+	q.GET("/v3/os-quota-sets/:id/defaults", ruleQuotaShow, before, svc.GetQuotaSetDefaults)
+	q.PUT("/v3/os-quota-sets/:id", ruleQuotaUpdate, before, svc.UpdateQuotaSet)
+	q.DELETE("/v3/os-quota-sets/:id", ruleQuotaDelete, before, svc.DeleteQuotaSet)
 
 	// Project-scoped forms of everything above. Cinder's canonical upstream path carries
 	// the project (`/v3/{admin_project_id}/os-quota-sets/{project_id}`), and while Lightstack's
@@ -236,8 +261,11 @@ func (svc *Service) RegisterRoutes(r *gin.RouterGroup) {
 	// registration guard itself (FR-016a). A later ticket should close them as a set:
 	//
 	//	GET/POST /backups, GET/DELETE /backups/:id, POST /backups/:id/action,
-	//	GET /backups/detail, PUT /volumes/:id, GET /os-volume-transfer,
+	//	POST /backups/:id/restore, GET /backups/detail, GET /os-volume-transfer,
 	//	GET/POST /qos-specs, GET/PUT/DELETE /qos-specs/:id
+	//
+	// `PUT /volumes/:id` was on that list and has since left it: with PATCH gone it was the only
+	// update a project-scoped client had no route for (SPEC-039).
 	//
 	// `GET /os-availability-zone` was on that list and has since left it: it is mirrored
 	// into this group, because this group's own /extensions advertises the alias.
@@ -245,84 +273,85 @@ func (svc *Service) RegisterRoutes(r *gin.RouterGroup) {
 	// Two notes on that list. `backups/detail` is in it and is *not* shadowed: this group
 	// registers no backup route at all, so nothing swallows it. And `GET
 	// /os-volume-transfer` is the same shape as the ticketed B2 defect — POST registered,
-	// GET not, so it answers 405 — left in scope for that later ticket rather than
-	// widened into this one.
-	v3 := r.Group("/v3/:project_id")
+	// GET not, so it answered 405 (404 since Block Storage answers none, SPEC-039 R7) — left
+	// in scope for that later ticket rather than widened into this one.
+	v3 := p.Group("/v3/:project_id")
+	vq := v3.On(common.PathProjectTarget)
 	{
 		// Volumes (create, list, get by ID, update, delete - need project_id in URL)
-		v3.POST("/volumes", svc.CreateVolume)
-		v3.GET("/volumes", svc.ListVolumes)
-		v3.GET("/volumes/detail", svc.ListVolumesDetail)
-		v3.GET("/volumes/:id", svc.GetVolume)
-		v3.PATCH("/volumes/:id", svc.UpdateVolume)
-		v3.DELETE("/volumes/:id", svc.DeleteVolume)
-		v3.POST("/volumes/:id/action", svc.VolumeAction)
+		v3.POST("/volumes", ruleVolumeCreate, afterLookup, svc.CreateVolume)
+		v3.GET("/volumes", ruleVolumeGetAll, before, svc.ListVolumes)
+		v3.GET("/volumes/detail", ruleVolumeGetAll, before, svc.ListVolumesDetail)
+		v3.GET("/volumes/:id", ruleVolumeGet, afterLookup, svc.GetVolume)
+		v3.PUT("/volumes/:id", ruleVolumeUpdate, afterLookup, svc.UpdateVolume)
+		v3.DELETE("/volumes/:id", ruleVolumeDelete, afterLookup, svc.DeleteVolume)
+		v3.POSTActions("/volumes/:id/action", volumeActions, svc.VolumeAction)
 
 		// Volume metadata
-		v3.GET("/volumes/:id/metadata", svc.GetVolumeMetadata)
-		v3.POST("/volumes/:id/metadata", svc.SetVolumeMetadata)
-		v3.GET("/volumes/:id/metadata/:key", svc.GetVolumeMetadataKey)
-		v3.PUT("/volumes/:id/metadata/:key", svc.UpdateVolumeMetadataKey)
-		v3.DELETE("/volumes/:id/metadata/:key", svc.DeleteVolumeMetadataKey)
+		v3.GET("/volumes/:id/metadata", ruleGetVolumeMetadata, afterLookup, svc.GetVolumeMetadata)
+		v3.POST("/volumes/:id/metadata", ruleCreateVolumeMetadata, afterLookup, svc.SetVolumeMetadata)
+		v3.GET("/volumes/:id/metadata/:key", ruleGetVolumeMetadata, afterLookup, svc.GetVolumeMetadataKey)
+		v3.PUT("/volumes/:id/metadata/:key", ruleUpdateVolumeMetadata, afterLookup, svc.UpdateVolumeMetadataKey)
+		v3.DELETE("/volumes/:id/metadata/:key", ruleDeleteVolumeMetadata, afterLookup, svc.DeleteVolumeMetadataKey)
 
 		// Snapshots
-		v3.GET("/snapshots", svc.ListSnapshots)
-		v3.GET("/snapshots/detail", svc.ListSnapshotsDetail)
-		v3.POST("/snapshots", svc.CreateSnapshot)
-		v3.GET("/snapshots/:id", svc.GetSnapshot)
-		v3.PUT("/snapshots/:id", svc.UpdateSnapshot)
-		v3.PATCH("/snapshots/:id", svc.UpdateSnapshot)
-		v3.DELETE("/snapshots/:id", svc.DeleteSnapshot)
-		v3.POST("/snapshots/:id/action", svc.SnapshotAction)
+		v3.GET("/snapshots", ruleGetAllSnapshots, before, svc.ListSnapshots)
+		v3.GET("/snapshots/detail", ruleGetAllSnapshots, before, svc.ListSnapshotsDetail)
+		v3.POST("/snapshots", ruleCreateSnapshot, afterLookup, svc.CreateSnapshot)
+		v3.GET("/snapshots/:id", ruleGetSnapshot, afterLookup, svc.GetSnapshot)
+		v3.PUT("/snapshots/:id", ruleUpdateSnapshot, afterLookup, svc.UpdateSnapshot)
+		v3.DELETE("/snapshots/:id", ruleDeleteSnapshot, afterLookup, svc.DeleteSnapshot)
+		v3.POSTActions("/snapshots/:id/action", snapshotActions, svc.SnapshotAction)
 
 		// Snapshot metadata
-		v3.GET("/snapshots/:id/metadata", svc.GetSnapshotMetadata)
-		v3.POST("/snapshots/:id/metadata", svc.SetSnapshotMetadata)
-		v3.GET("/snapshots/:id/metadata/:key", svc.GetSnapshotMetadataKey)
-		v3.PUT("/snapshots/:id/metadata/:key", svc.UpdateSnapshotMetadataKey)
-		v3.DELETE("/snapshots/:id/metadata/:key", svc.DeleteSnapshotMetadataKey)
+		v3.GET("/snapshots/:id/metadata", ruleGetSnapshotMetadata, afterLookup, svc.GetSnapshotMetadata)
+		v3.POST("/snapshots/:id/metadata", ruleUpdateSnapshotMetadata, afterLookup, svc.SetSnapshotMetadata)
+		v3.PUT("/snapshots/:id/metadata", ruleUpdateSnapshotMetadata, afterLookup, svc.ReplaceSnapshotMetadata)
+		v3.GET("/snapshots/:id/metadata/:key", ruleGetSnapshotMetadata, afterLookup, svc.GetSnapshotMetadataKey)
+		v3.PUT("/snapshots/:id/metadata/:key", ruleUpdateSnapshotMetadata, afterLookup, svc.UpdateSnapshotMetadataKey)
+		v3.DELETE("/snapshots/:id/metadata/:key", ruleDeleteSnapshotMetadata, afterLookup, svc.DeleteSnapshotMetadataKey)
 
 		// Volume types
-		v3.GET("/types", svc.ListVolumeTypes)
-		v3.GET("/types/default", svc.GetDefaultVolumeType)
-		v3.POST("/types", svc.CreateVolumeType)
-		v3.GET("/types/:id", svc.GetVolumeType)
-		v3.PUT("/types/:id", svc.UpdateVolumeType)
-		v3.DELETE("/types/:id", svc.DeleteVolumeType)
-		v3.POST("/types/:id/action", svc.VolumeTypeAction)
-		v3.GET("/types/:id/os-volume-type-access", svc.ListVolumeTypeAccess)
-		v3.GET("/types/:id/extra_specs", svc.ListVolumeTypeExtraSpecs)
-		v3.POST("/types/:id/extra_specs", svc.CreateVolumeTypeExtraSpecs)
-		v3.GET("/types/:id/extra_specs/:key", svc.GetVolumeTypeExtraSpecKey)
-		v3.PUT("/types/:id/extra_specs/:key", svc.UpdateVolumeTypeExtraSpecKey)
-		v3.DELETE("/types/:id/extra_specs/:key", svc.DeleteVolumeTypeExtraSpecKey)
+		v3.GET("/types", ruleTypeGetAll, before, svc.ListVolumeTypes)
+		v3.GET("/types/default", ruleTypeGet, afterLookup, svc.GetDefaultVolumeType)
+		v3.POST("/types", ruleTypeCreate, before, svc.CreateVolumeType)
+		v3.GET("/types/:id", ruleTypeGet, afterLookup, svc.GetVolumeType)
+		v3.PUT("/types/:id", ruleTypeUpdate, before, svc.UpdateVolumeType)
+		v3.DELETE("/types/:id", ruleTypeDelete, before, svc.DeleteVolumeType)
+		v3.POSTActions("/types/:id/action", volumeTypeActions, svc.VolumeTypeAction)
+		v3.GET("/types/:id/os-volume-type-access", ruleTypeAccessForType, before, svc.ListVolumeTypeAccess)
+		v3.GET("/types/:id/extra_specs", ruleExtraSpecsIndex, before, svc.ListVolumeTypeExtraSpecs)
+		v3.POST("/types/:id/extra_specs", ruleExtraSpecsCreate, before, svc.CreateVolumeTypeExtraSpecs)
+		v3.GET("/types/:id/extra_specs/:key", ruleExtraSpecsShow, before, svc.GetVolumeTypeExtraSpecKey)
+		v3.PUT("/types/:id/extra_specs/:key", ruleExtraSpecsUpdate, before, svc.UpdateVolumeTypeExtraSpecKey)
+		v3.DELETE("/types/:id/extra_specs/:key", ruleExtraSpecsDelete, afterLookup, svc.DeleteVolumeTypeExtraSpecKey)
 
 		// Limits
-		v3.GET("/limits", svc.GetLimits)
+		v3.GET("/limits", none, unenforced, svc.GetLimits)
 
 		// Services
-		v3.GET("/os-services", svc.ListServices)
+		v3.GET("/os-services", ruleServicesIndex, before, svc.ListServices)
 
 		// Volume transfers
-		v3.POST("/os-volume-transfer", svc.CreateVolumeTransfer)
+		v3.POST("/os-volume-transfer", ruleCreateTransfer, afterLookup, svc.CreateVolumeTransfer)
 		// Registered *before* the `:id` sibling reads better here, but order is not what
 		// makes this work — gin prefers a static segment over a wildcard at the same
 		// level. Without this route the literal `detail` bound to `:id` and answered as a
 		// lookup for a transfer of that name, which is the shadowing class B2 fixed for
-		// volumes/snapshots/types. The flat twin (line 64) registers the
+		// volumes/snapshots/types. The flat twin registers the
 		// ListVolumeTransfersNoProject alias, which does nothing but call this handler.
-		v3.GET("/os-volume-transfer/detail", svc.ListVolumeTransfers)
-		v3.GET("/os-volume-transfer/:id", svc.GetVolumeTransfer)
-		v3.POST("/os-volume-transfer/:id/accept", svc.AcceptVolumeTransfer)
-		v3.DELETE("/os-volume-transfer/:id", svc.DeleteVolumeTransfer)
+		v3.GET("/os-volume-transfer/detail", ruleGetAllTransfers, before, svc.ListVolumeTransfers)
+		v3.GET("/os-volume-transfer/:id", ruleGetTransfer, before, svc.GetVolumeTransfer)
+		v3.POST("/os-volume-transfer/:id/accept", ruleAcceptTransfer, before, svc.AcceptVolumeTransfer)
+		v3.DELETE("/os-volume-transfer/:id", ruleDeleteTransfer, afterLookup, svc.DeleteVolumeTransfer)
 
 		// Volume/Snapshot management
-		v3.POST("/os-volume-manage", svc.ManageVolume)
-		v3.GET("/manageable_volumes", svc.ListManageableVolumes)
-		v3.POST("/os-snapshot-manage", svc.ManageSnapshot)
+		v3.POST("/os-volume-manage", ruleVolumeManage, before, svc.ManageVolume)
+		v3.GET("/manageable_volumes", ruleListManageable, before, svc.ListManageableVolumes)
+		v3.POST("/os-snapshot-manage", ruleSnapshotManage, afterLookup, svc.ManageSnapshot)
 
 		// API extensions
-		v3.GET("/extensions", svc.ListExtensions)
+		v3.GET("/extensions", none, unenforced, svc.ListExtensions)
 
 		// Availability zones. Mirrored because this group's own /extensions advertises
 		// `os-availability-zone`: a client resolving the project-scoped catalog URL
@@ -331,46 +360,125 @@ func (svc *Service) RegisterRoutes(r *gin.RouterGroup) {
 		// Upstream serves both forms for every resource —
 		// cinder/api/v3/router.py's ProjectMapper.resource registers each one with the
 		// project_id prefix and then again without it.
-		v3.GET("/os-availability-zone", svc.ListAvailabilityZones)
+		v3.GET("/os-availability-zone", none, unenforced, svc.ListAvailabilityZones)
 
 		// Volume groups. Clients that resolve a project-scoped catalog URL
 		// (http://host:8776/v3/{project_id}) address these here; `detail` is
 		// registered for the same reason as the flat routes above.
-		v3.GET("/groups", svc.ListGroups)
-		v3.GET("/groups/detail", svc.ListGroups)
-		v3.POST("/groups", svc.CreateGroup)
-		v3.GET("/groups/:id", svc.GetGroup)
-		v3.PUT("/groups/:id", svc.UpdateGroup)
-		v3.DELETE("/groups/:id", svc.DeleteGroup)
+		v3.GET("/groups", ruleGroupGetAll, before, svc.ListGroups)
+		v3.GET("/groups/detail", ruleGroupGetAll, before, svc.ListGroups)
+		v3.POST("/groups", ruleGroupCreate, before, svc.CreateGroup)
+		v3.GET("/groups/:id", ruleGroupGet, afterLookup, svc.GetGroup)
+		v3.PUT("/groups/:id", ruleGroupUpdate, afterLookup, svc.UpdateGroup)
+		v3.DELETE("/groups/:id", ruleGroupDelete, afterLookup, svc.DeleteGroup)
 
-		// Quotas (both spellings, as above)
-		v3.GET("/quota-sets/:id", svc.GetQuotaSet)
-		v3.GET("/quota-sets/:id/defaults", svc.GetQuotaSetDefaults)
-		v3.PUT("/quota-sets/:id", svc.UpdateQuotaSet)
-		v3.DELETE("/quota-sets/:id", svc.DeleteQuotaSet)
-		v3.GET("/os-quota-sets/:id", svc.GetQuotaSet)
-		v3.GET("/os-quota-sets/:id/defaults", svc.GetQuotaSetDefaults)
-		v3.PUT("/os-quota-sets/:id", svc.UpdateQuotaSet)
-		v3.DELETE("/os-quota-sets/:id", svc.DeleteQuotaSet)
+		// Quotas
+		vq.GET("/os-quota-sets/:id", ruleQuotaShow, before, svc.GetQuotaSet)
+		vq.GET("/os-quota-sets/:id/defaults", ruleQuotaShow, before, svc.GetQuotaSetDefaults)
+		vq.PUT("/os-quota-sets/:id", ruleQuotaUpdate, before, svc.UpdateQuotaSet)
+		vq.DELETE("/os-quota-sets/:id", ruleQuotaDelete, before, svc.DeleteQuotaSet)
 	}
 }
 
 // CreateVolumeRequest represents a volume creation request
 type CreateVolumeRequest struct {
 	Volume struct {
-		Name        string `json:"name"`
-		Size        int    `json:"size" binding:"required"`
-		Description string `json:"description"`
-		VolumeType  string `json:"volume_type"`
-		SnapshotID  string `json:"snapshot_id"`
-		SourceVolID string `json:"source_volid"`
-		ImageRef    string `json:"imageRef"`
+		Name        string          `json:"name"`
+		Size        json.RawMessage `json:"size"`
+		Description string          `json:"description"`
+		VolumeType  string          `json:"volume_type"`
+		SnapshotID  string          `json:"snapshot_id"`
+		SourceVolID string          `json:"source_volid"`
+		ImageRef    string          `json:"imageRef"`
+		// ImageID is upstream's alias of imageRef, which it replaces (api/v3/volumes.py:392-393).
+		ImageID  string          `json:"image_id"`
+		Metadata json.RawMessage `json:"metadata"`
 	} `json:"volume"`
 }
 
+// createVolumeBody is a create body as readCreateVolume read it: the request, its size (0 when none)
+// and its metadata.
+type createVolumeBody struct {
+	CreateVolumeRequest
+	size     int
+	metadata map[string]string
+}
+
+// volumeSizeMax is parameter_types.volume_size's maximum, upstream's DB_MAX_INT.
+const volumeSizeMax = math.MaxInt32
+
+// volumeSizePattern is parameter_types.volume_size's pattern for a size sent as a string.
+const volumeSizePattern = `^[0-9]+$`
+
+var (
+	// sizeDigits is volumeSizePattern as Python's re.search applies it: $ also matches before a
+	// final newline.
+	sizeDigits = regexp.MustCompile(`^[0-9]+\n?$`)
+	// integerLiteral is a JSON number Python reads as an int.
+	integerLiteral = regexp.MustCompile(`^-?[0-9]+$`)
+)
+
+// readVolumeSize checks the value raw at field against parameter_types.volume_size, of types, as
+// upstream's validator does (validators.py _SchemaValidator), first error first: the type, the
+// pattern for a string, then the bounds, a string converted to its number first. Null, or no value,
+// where types allow null is size 0. Every refusal is jsonschema's message, the value as sent (FR-014),
+// the number as Python writes the converted int.
+func readVolumeSize(field string, raw json.RawMessage, types ...string) (int, *common.OpenStackError) {
+	var value any
+	if len(raw) > 0 {
+		d := json.NewDecoder(bytes.NewReader(raw))
+		d.UseNumber()
+		if err := d.Decode(&value); err != nil {
+			return 0, fieldRefusal(field, raw, common.NotOfType(raw, types...))
+		}
+	}
+	switch v := value.(type) {
+	case nil:
+		if slices.Contains(types, "null") {
+			return 0, nil
+		}
+	case string:
+		if !sizeDigits.MatchString(v) {
+			return 0, fieldRefusal(field, raw, common.OneLineJSON(raw)+" does not match "+common.PythonRepr(volumeSizePattern))
+		}
+		return volumeSizeInBounds(field, raw, strings.TrimSuffix(v, "\n"))
+	case json.Number:
+		if integerLiteral.MatchString(v.String()) {
+			return volumeSizeInBounds(field, raw, v.String())
+		}
+	}
+	return 0, fieldRefusal(field, raw, common.NotOfType(raw, types...))
+}
+
+// volumeSizeInBounds checks the integer literal against volume_size's minimum and maximum.
+func volumeSizeInBounds(field string, raw json.RawMessage, literal string) (int, *common.OpenStackError) {
+	negative := strings.HasPrefix(literal, "-")
+	digits := strings.TrimLeft(strings.TrimPrefix(literal, "-"), "0")
+	if digits == "" || negative {
+		number := "0"
+		if digits != "" {
+			number = "-" + digits
+		}
+		return 0, fieldRefusal(field, raw, number+" is less than the minimum of 1")
+	}
+	size, err := strconv.Atoi(digits)
+	if err != nil || size > volumeSizeMax {
+		return 0, fieldRefusal(field, raw, digits+" is greater than the maximum of "+strconv.Itoa(volumeSizeMax))
+	}
+	return size, nil
+}
+
+// timestampLayout is how every Block Storage body renders a time: upstream's, oslo.serialization's
+// PERFECT_TIME_FORMAT (%Y-%m-%dT%H:%M:%S.%f) — microseconds, no offset. An offset is what
+// gophercloud's parser (RFC3339MilliNoZ) refuses.
+const timestampLayout = "2006-01-02T15:04:05.000000"
+
+// apiTime is t as every Block Storage body renders a time: in UTC, upstream's, since the layout
+// carries no offset to say which zone it is in (timestampLayout).
+func apiTime(t time.Time) string { return t.UTC().Format(timestampLayout) }
+
 // Volume response constants (F9 — Horizon volume-table compatibility).
 const (
-	volumeTSLayout = "2006-01-02T15:04:05.000000"
 	// defaultVolumeType is upstream Cinder's canonical default-type name, reported
 	// when a volume has no explicit type (spec Q2). Kept in sync with GetDefaultVolumeType.
 	defaultVolumeType = "__DEFAULT__"
@@ -405,6 +513,19 @@ type volumeRow struct {
 	UpdatedAt time.Time
 }
 
+// volumeView is serializeVolume as the caller may read it: the host and tenant attributes only where
+// their response-attribute rules pass (contract *Response-attribute rules*).
+func (svc *Service) volumeView(c *gin.Context, v volumeRow) gin.H {
+	view := serializeVolume(v)
+	if !svc.allowed(c, ruleVolumeHostAttribute) {
+		delete(view, "os-vol-host-attr:host")
+	}
+	if !svc.allowed(c, ruleVolumeTenantAttribute) {
+		delete(view, "os-vol-tenant-attr:tenant_id")
+	}
+	return view
+}
+
 // serializeVolume renders a volume as the full upstream Cinder v3 object, with a
 // non-null value for every field Horizon's volume table dereferences (F9,
 // FR-001/004/005). It is the single source of truth for the show, list-detail, and
@@ -436,8 +557,8 @@ func serializeVolume(v volumeRow) gin.H {
 		"size":                         v.Size,
 		"status":                       v.Status,
 		"bootable":                     fmt.Sprintf("%t", v.Bootable),
-		"created_at":                   v.CreatedAt.Format(volumeTSLayout),
-		"updated_at":                   v.UpdatedAt.Format(volumeTSLayout),
+		"created_at":                   apiTime(v.CreatedAt),
+		"updated_at":                   apiTime(v.UpdatedAt),
 		"attachments":                  attachments,
 		"metadata":                     metadata,
 		"volume_type":                  volumeType,
@@ -469,6 +590,7 @@ type volumeSpec struct {
 	SizeGB      int
 	ImageRef    string // empty for an empty volume
 	VolumeType  string
+	Metadata    map[string]string
 	CreatedAt   time.Time
 }
 
@@ -515,8 +637,12 @@ func (svc *Service) SetImageStore(s *storage.ImageStore) {
 //  3. Finalise the row to available; when the backing failed, or the row is gone, remove
 //     the row and whatever backing there is.
 //
+// The volume is held in svc.creates from before the reservation until this returns, so the sweep
+// never takes the live create for one whose undo failed.
+//
 // The image base is fetched before the reservation, so a fetch that fails leaves nothing.
 func (svc *Service) provisionVolume(ctx context.Context, spec volumeSpec) (bootable bool, err error) {
+	defer svc.creates.Hold(spec.ID)()
 	if spec.ImageRef != "" {
 		if berr := svc.ensureLocalImageBase(ctx, spec.ImageRef); berr != nil {
 			log.Error().Err(berr).Str("operation", "fetch_image_base").Str("image", spec.ImageRef).Msg("failed to fetch the image base for a volume")
@@ -551,7 +677,8 @@ func (svc *Service) finaliseVolume(ctx context.Context, spec volumeSpec, bootabl
 		sourceImageID = spec.ImageRef
 	}
 	tag, err := svc.pool.Exec(ctx, `
-		UPDATE volumes SET status = 'available', bootable = $2, source_image_id = $3, updated_at = $4
+		UPDATE volumes SET status = 'available', bootable = $2, source_image_id = $3, updated_at = $4,
+		                   reserved_by = NULL, reserved_owner = NULL
 		WHERE id = $1 AND status = 'creating'`, spec.ID, bootable, sourceImageID, time.Now())
 	if err == nil && tag.RowsAffected() == 0 {
 		err = fmt.Errorf("volume %s was removed while it was being created", spec.ID)
@@ -575,6 +702,11 @@ func (svc *Service) reserveVolume(ctx context.Context, tx database.Tx, spec volu
 		svc.cephPool, "volume-"+spec.ID, spec.VolumeType, svc.owner.Node, svc.owner.ID, spec.CreatedAt); err != nil {
 		log.Error().Err(err).Str("operation", "create_volume_db").Msg("failed to insert volume into database")
 		return fmt.Errorf("recording volume %s: %w", spec.ID, err)
+	}
+	for key, value := range spec.Metadata {
+		if err := upsertVolumeMetadata(ctx, tx, spec.ID, key, value); err != nil {
+			return fmt.Errorf("recording volume %s: %w", spec.ID, err)
+		}
 	}
 	return nil
 }
@@ -617,7 +749,8 @@ func (svc *Service) abandonSnapshot(ctx context.Context, volumeID, snapshotID st
 
 // abandonVolume removes a volume whose create did not complete: its row, while it is
 // still creating, and whatever backing the create left. What cannot be removed is
-// logged; a row left behind stays creating until this node's next start sweeps it.
+// logged; a row left behind stays creating until this process's next sweep, once the create
+// has returned, removes it the same way (SweepInterruptedReservations).
 //
 // If the DELETE removes nothing but a row with this id survives in another status, the
 // create lost a race to an out-of-band change (an admin os-reset_status, say): the row is
@@ -679,78 +812,128 @@ func (svc *Service) CreateBootVolumeFromImage(ctx context.Context, name, project
 	return volumeID, nil
 }
 
-// CreateVolume creates a new volume
+// CreateVolume creates a volume, checked in upstream's order (api/v3/volumes.py create, volume/api.py
+// create): the body, then admitCreate's checks.
 func (svc *Service) CreateVolume(c *gin.Context) {
-	var req CreateVolumeRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
-		common.SendError(c, common.NewBadRequestError("invalid request body"))
+	body, ok := readCreateVolume(c)
+	if !ok {
 		return
 	}
-
-	projectID := c.GetString("project_id")
-	userID := c.GetString("user_id")
-	volumeID := uuid.New().String()
-
-	if req.Volume.Size < 1 {
-		common.SendError(c, common.NewBadRequestError("volume size must be at least 1 GB"))
+	volumeType, ok := svc.admitCreate(c, body)
+	if !ok {
 		return
 	}
-
-	// The image must be one the caller can read, and active (SPEC-020 FR-026). Upstream asks
-	// Glance with the caller's token, so another project's private image and an id that names
-	// no image get the same answer.
-	if req.Volume.ImageRef != "" {
-		status, found, err := common.VisibleImage(c.Request.Context(), svc.pool, req.Volume.ImageRef, projectID, common.HasRole(c, common.RoleAdmin))
-		if err != nil {
-			log.Error().Err(err).Str("operation", "create_volume_check_image").Msg("database error")
-			common.SendError(c, common.NewInternalServerError("failed to create volume"))
-			return
-		}
-		if !found {
-			common.SendError(c, common.NewBadRequestError("Invalid image identifier or unable to access requested image."))
-			return
-		}
-		if status != "active" {
-			common.SendError(c, common.NewBadRequestError(imageNotActive(req.Volume.ImageRef)))
-			return
-		}
+	v := volumeRow{
+		ID: uuid.New().String(), Name: body.Volume.Name, Description: body.Volume.Description,
+		TenantID: c.GetString("project_id"), UserID: c.GetString("user_id"), VolumeType: volumeType.Name,
+		Status: "available", Size: body.size, CreatedAt: time.Now(), Metadata: body.metadata,
 	}
-
-	now := time.Now()
-	// Persist the concrete default so volume_type reads back verbatim; serializeVolume
-	// repeats this check defensively for legacy NULL rows (intentional duplication).
-	volumeType := req.Volume.VolumeType
-	if volumeType == "" {
-		volumeType = defaultVolumeType
-	}
-
+	v.UpdatedAt = v.CreatedAt
 	bootable, err := svc.provisionVolume(c.Request.Context(), volumeSpec{
-		ID: volumeID, Name: req.Volume.Name, Description: req.Volume.Description,
-		ProjectID: projectID, UserID: userID,
-		SizeGB: req.Volume.Size, ImageRef: req.Volume.ImageRef, VolumeType: volumeType,
-		CreatedAt: now,
+		ID: v.ID, Name: v.Name, Description: body.Volume.Description, ProjectID: v.TenantID, UserID: v.UserID,
+		SizeGB: v.Size, ImageRef: body.Volume.ImageRef, VolumeType: v.VolumeType, Metadata: v.Metadata,
+		CreatedAt: v.CreatedAt,
 	})
 	if err != nil {
-		if sendQuotaError(c, err) {
-			return
-		}
-		var unavailable *volumeBackingError
-		if errors.As(err, &unavailable) {
-			common.SendError(c, common.NewServiceUnavailableError(unavailable.msg))
-			return
-		}
-		common.SendError(c, common.NewInternalServerError("failed to create volume"))
+		sendProvisionError(c, err, "failed to create volume")
 		return
 	}
+	v.Bootable = bootable
+	c.JSON(http.StatusAccepted, gin.H{"volume": svc.volumeView(c, v)})
+}
 
-	c.JSON(http.StatusAccepted, gin.H{
-		"volume": serializeVolume(volumeRow{
-			ID: volumeID, Name: req.Volume.Name, Description: req.Volume.Description,
-			TenantID: projectID, UserID: userID, VolumeType: volumeType,
-			Status: "available", Size: req.Volume.Size, Bootable: bootable,
-			CreatedAt: now, UpdatedAt: now,
-		}),
-	})
+// admitCreate checks a create whose body was read, in upstream's order: the type it names, its image,
+// the rule, then a size to create. It returns the type; a refused create is answered.
+func (svc *Service) admitCreate(c *gin.Context, body createVolumeBody) (volumeTypeRow, bool) {
+	// Resolved under the caller's own view, so a private type its project was not granted is one it
+	// cannot find. No type is the default, persisted by name so it reads back verbatim;
+	// serializeVolume repeats the default defensively for legacy NULL rows.
+	volumeType := defaultTypeRow()
+	if body.Volume.VolumeType != "" {
+		var ok bool
+		if volumeType, ok = svc.resolveVolumeType(c, body.Volume.VolumeType, false); !ok {
+			return volumeType, false
+		}
+	}
+	// Upstream's volume API checks the rule after the image (volume/api.py:240-243).
+	createRule := ruleVolumeCreate
+	if body.Volume.ImageRef != "" {
+		createRule = ruleVolumeCreateFromImage
+	}
+	if !svc.checkCreateImage(c, body.Volume.ImageRef) || !svc.check(c, createRule) {
+		return volumeType, false
+	}
+	// No size and no source to take one from (create_volume.py _extract_size, validate_int).
+	if body.size == 0 {
+		common.SendError(c, common.NewBadRequestError("Invalid input received: Volume size 'None' must be an integer and greater than 0"))
+		return volumeType, false
+	}
+	return volumeType, true
+}
+
+// sendProvisionError answers a create whose provisioning failed with err: a quota refusal as one, a
+// backing-store failure 503 — an external dependency down, which clients act on differently from a
+// failure of ours — and anything else a logged 500 saying failure.
+func sendProvisionError(c *gin.Context, err error, failure string) {
+	if sendQuotaError(c, err) {
+		return
+	}
+	var backing *volumeBackingError
+	if errors.As(err, &backing) {
+		common.SendError(c, common.NewServiceUnavailableError(backing.msg))
+		return
+	}
+	log.Error().Err(err).Str("operation", "provision").Msg(failure)
+	common.SendError(c, common.NewInternalServerError(failure))
+}
+
+// readCreateVolume reads a create body: its metadata, then its size, checked as upstream's schema
+// checks them — metadata comes first among the schema's properties (api/schemas/volumes.py create) —
+// image_id taken as upstream's alias of imageRef. A refused body is answered.
+func readCreateVolume(c *gin.Context) (createVolumeBody, bool) {
+	var body createVolumeBody
+	if err := c.ShouldBindJSON(&body.CreateVolumeRequest); err != nil {
+		common.SendError(c, common.NewBadRequestError("invalid request body"))
+		return body, false
+	}
+	var refusal *common.OpenStackError
+	if len(body.Volume.Metadata) > 0 {
+		body.metadata, refusal = readMetadataMembers("metadata", body.Volume.Metadata, volumeCreateMetadata)
+	}
+	if refusal == nil {
+		body.size, refusal = readVolumeSize("size", body.Volume.Size, "integer", "string", "null")
+	}
+	if refusal != nil {
+		common.SendError(c, refusal)
+		return body, false
+	}
+	if body.Volume.ImageID != "" {
+		body.Volume.ImageRef = body.Volume.ImageID
+	}
+	return body, true
+}
+
+// checkCreateImage reports whether a create may use imageRef — none, or an image the caller can read
+// that is active (SPEC-020 FR-026) — answering the request otherwise. Upstream asks Glance with the
+// caller's token, so another project's private image and an id that names no image get the same
+// answer.
+func (svc *Service) checkCreateImage(c *gin.Context, imageRef string) bool {
+	if imageRef == "" {
+		return true
+	}
+	status, found, err := common.VisibleImage(c.Request.Context(), svc.pool, imageRef, c.GetString("project_id"), common.HasRole(c, common.RoleAdmin))
+	switch {
+	case err != nil:
+		log.Error().Err(err).Str("operation", "create_volume_check_image").Msg("database error")
+		common.SendError(c, common.NewInternalServerError("failed to create volume"))
+	case !found:
+		common.SendError(c, common.NewBadRequestError("Invalid image identifier or unable to access requested image."))
+	case status != "active":
+		common.SendError(c, common.NewBadRequestError(imageNotActive(imageRef)))
+	default:
+		return true
+	}
+	return false
 }
 
 // listScope adds a Cinder listing's project predicate on column to f, and reports whether the
@@ -938,7 +1121,7 @@ func (svc *Service) ListVolumesDetail(c *gin.Context) {
 			continue
 		}
 
-		volumes = append(volumes, serializeVolume(volumeRow{
+		volumes = append(volumes, svc.volumeView(c, volumeRow{
 			ID: id, Name: name, Description: common.NullString(description),
 			TenantID: ownerID, UserID: userID.String, VolumeType: volumeType.String,
 			Status: status, Size: size, Bootable: bootable,
@@ -998,7 +1181,6 @@ func volumeByRef(columns string) string {
 // GetVolume returns a single volume
 func (svc *Service) GetVolume(c *gin.Context) {
 	volumeID := c.Param("id")
-	projectID := c.GetString("project_id")
 
 	var id, name, status string
 	var size int
@@ -1010,16 +1192,19 @@ func (svc *Service) GetVolume(c *gin.Context) {
 
 	err := svc.pool.QueryRow(c.Request.Context(),
 		volumeByRef("id, name, description, size_gb, status, bootable, user_id, volume_type, project_id, created_at, updated_at"),
-		volumeID, projectID, common.HasRole(c, common.RoleAdmin),
+		reachArgs(c, volumeID)...,
 	).Scan(&id, &name, &description, &size, &status, &bootable, &userID, &volumeType, &ownerID, &createdAt, &updatedAt)
 
 	if errors.Is(err, database.ErrNoRows) {
-		common.SendError(c, common.NewNotFoundError("volume"))
+		common.SendError(c, volumeNotFound(volumeID))
 		return
 	}
 	if err != nil {
 		log.Error().Err(err).Str("operation", "get_volume").Str("volume_id", volumeID).Msg("failed to query volume")
 		common.SendError(c, common.NewInternalServerError("failed to get volume"))
+		return
+	}
+	if !svc.authorizeVolume(c, volumeID) {
 		return
 	}
 
@@ -1040,7 +1225,7 @@ func (svc *Service) GetVolume(c *gin.Context) {
 	}
 
 	c.JSON(http.StatusOK, gin.H{
-		"volume": serializeVolume(volumeRow{
+		"volume": svc.volumeView(c, volumeRow{
 			ID: id, Name: name, Description: common.NullString(description),
 			TenantID: ownerID, UserID: userID.String, VolumeType: volumeType.String,
 			Status: status, Size: size, Bootable: bootable, Attachments: attachments[id],
@@ -1055,7 +1240,8 @@ func imageNotActive(imageID string) string {
 	return fmt.Sprintf("Invalid input received: Image %s is not active.", imageID)
 }
 
-// errVolumeNotFound: the volume an action names is not in the caller's project.
+// errVolumeNotFound: the volume an action names is not in the volume's project any more — the project
+// the action's lookup found it in, which an administrator's may not be.
 var errVolumeNotFound = errors.New("volume not found")
 
 // errVolumeCreating: the volume an action names is still being created (FR-036a). A
@@ -1123,7 +1309,7 @@ func (svc *Service) attachVolume(c *gin.Context, volumeID, projectID, instanceID
 	case err == nil:
 		c.Status(http.StatusAccepted)
 	case errors.Is(err, errVolumeNotFound):
-		common.SendError(c, common.NewNotFoundError("volume"))
+		common.SendError(c, volumeNotFound(volumeID))
 	case errors.As(err, &refusal) && refusal.status == http.StatusConflict:
 		common.SendError(c, common.NewConflictError(refusal.msg))
 	case errors.As(err, &refusal):
@@ -1164,7 +1350,7 @@ func (svc *Service) detachVolume(c *gin.Context, volumeID, projectID, operation,
 	case err == nil:
 		c.Status(http.StatusAccepted)
 	case errors.Is(err, errVolumeNotFound):
-		common.SendError(c, common.NewNotFoundError("volume"))
+		common.SendError(c, volumeNotFound(volumeID))
 	case errors.Is(err, errVolumeCreating):
 		common.SendError(c, common.NewBadRequestError(
 			"Invalid volume: Volume status must be in-use to detach, currently creating."))
@@ -1211,7 +1397,7 @@ func volumeAttachments(ctx context.Context, pool database.DB, volumeIDs []string
 			"server_id":     serverID,
 			"host_name":     nil,
 			"device":        device,
-			"attached_at":   attachedAt.Format(volumeTSLayout),
+			"attached_at":   apiTime(attachedAt),
 		})
 	}
 	if err := rows.Err(); err != nil {
@@ -1225,8 +1411,8 @@ func volumeAttachments(ctx context.Context, pool database.DB, volumeIDs []string
 // metadata endpoint returns it, but the object itself answered {} however
 // much was set, so 'volume show' always reported empty properties
 // (SPEC-031).
-func volumeMetadataRows(ctx context.Context, pool database.DB, volumeIDs []string) (map[string]map[string]string, error) {
-	return metadataRows(ctx, pool, `
+func volumeMetadataRows(ctx context.Context, q database.Querier, volumeIDs []string) (map[string]map[string]string, error) {
+	return metadataRows(ctx, q, `
 		SELECT volume_id::text, meta_key, meta_value
 		FROM volume_metadata
 		WHERE volume_id = ANY($1::uuid[])
@@ -1238,8 +1424,8 @@ func volumeMetadataRows(ctx context.Context, pool database.DB, volumeIDs []strin
 // (SPEC-031): the metadata endpoint returned it, but the object itself
 // omitted the key entirely, and the pinned OSC 7 formatter crashes with
 // KeyError 'metadata' on a snapshot without one.
-func snapshotMetadataRows(ctx context.Context, pool database.DB, snapshotIDs []string) (map[string]map[string]string, error) {
-	return metadataRows(ctx, pool, `
+func snapshotMetadataRows(ctx context.Context, q database.Querier, snapshotIDs []string) (map[string]map[string]string, error) {
+	return metadataRows(ctx, q, `
 		SELECT snapshot_id::text, meta_key, meta_value
 		FROM snapshot_metadata
 		WHERE snapshot_id = ANY($1::uuid[])
@@ -1247,12 +1433,12 @@ func snapshotMetadataRows(ctx context.Context, pool database.DB, snapshotIDs []s
 }
 
 // metadataRows groups an owner's metadata rows by owner id.
-func metadataRows(ctx context.Context, pool database.DB, query string, ids []string) (map[string]map[string]string, error) {
+func metadataRows(ctx context.Context, q database.Querier, query string, ids []string) (map[string]map[string]string, error) {
 	result := make(map[string]map[string]string, len(ids))
 	if len(ids) == 0 {
 		return result, nil
 	}
-	rows, err := pool.Query(ctx, query, ids)
+	rows, err := q.Query(ctx, query, ids)
 	if err != nil {
 		return nil, fmt.Errorf("query metadata: %w", err)
 	}
@@ -1293,7 +1479,7 @@ func serializeSnapshot(s snapshotRow) gin.H {
 		"volume_id":   s.VolumeID,
 		"size":        s.Size,
 		"status":      s.Status,
-		"created_at":  s.CreatedAt.Format("2006-01-02T15:04:05.000000"),
+		"created_at":  apiTime(s.CreatedAt),
 		"metadata":    s.Metadata,
 	}
 }
@@ -1303,7 +1489,6 @@ func serializeSnapshot(s snapshotRow) gin.H {
 // show.
 func (svc *Service) DeleteVolume(c *gin.Context) {
 	ref := c.Param("id")
-	projectID := c.GetString("project_id")
 
 	// Check if volume is attached
 	var volumeID string
@@ -1311,11 +1496,11 @@ func (svc *Service) DeleteVolume(c *gin.Context) {
 	var status string
 	err := svc.pool.QueryRow(c.Request.Context(),
 		volumeByRef("id::text, attached_to_instance_id, status"),
-		ref, projectID, common.HasRole(c, common.RoleAdmin),
+		reachArgs(c, ref)...,
 	).Scan(&volumeID, &attachedTo, &status)
 
 	if errors.Is(err, database.ErrNoRows) {
-		common.SendError(c, common.NewNotFoundError("volume"))
+		common.SendError(c, volumeNotFound(ref))
 		return
 	}
 	// Any other lookup failure must abort here: falling through would leave attachedTo
@@ -1324,6 +1509,9 @@ func (svc *Service) DeleteVolume(c *gin.Context) {
 	if err != nil {
 		log.Error().Err(err).Str("operation", "delete_volume_lookup").Str("volume_id", ref).Msg("failed to look up volume")
 		common.SendError(c, common.NewInternalServerError("failed to delete volume"))
+		return
+	}
+	if !svc.authorizeVolume(c, ref, ruleVolumeGet) {
 		return
 	}
 
@@ -1372,34 +1560,45 @@ func (svc *Service) DeleteVolume(c *gin.Context) {
 		return
 	}
 
-	c.Status(http.StatusNoContent)
+	c.Status(http.StatusAccepted)
 }
 
-// VolumeAction performs an action on a volume
+// VolumeAction performs an action on a volume: the body names one of volumeActions' keys, each
+// handled below (common.Router.POSTActions refused any other body).
 func (svc *Service) VolumeAction(c *gin.Context) {
 	volumeID := c.Param("id")
-	projectID := c.GetString("project_id")
 
 	var req map[string]any
-	if err := c.ShouldBindJSON(&req); err != nil {
+	if err := c.ShouldBindBodyWith(&req, binding.JSON); err != nil {
 		common.SendError(c, common.NewBadRequestError("invalid request body"))
+		return
+	}
+	// The bodies upstream's schemas check are checked before the lookup, as its schema decorator runs
+	// before the controller method.
+	var newSize int
+	var resetStatus string
+	var refusal *common.OpenStackError
+	switch common.SoleKey(req) {
+	case "os-extend":
+		newSize, refusal = readExtendSize(rawAction(c, "os-extend"))
+	case "os-reset_status":
+		resetStatus, refusal = readVolumeReset(rawAction(c, "os-reset_status"))
+	}
+	if refusal != nil {
+		common.SendError(c, refusal)
+		return
+	}
+	// From here on projectID is the volume's project, which an administrator's may not be.
+	projectID, status, ok := svc.authorizeVolumeAction(c, volumeID, req)
+	if !ok {
 		return
 	}
 
 	// These actions change the volume, so they wait while it is awaiting transfer (see
-	// statusAwaitingTransfer). Attach needs no entry: it already requires available. A volume the
-	// lookup cannot find is left to the action, which answers for it as before.
-	for _, action := range []string{"os-extend", "os-retype", "os-unmanage", "os-update_readonly_flag", "os-reimage"} {
-		if _, ok := req[action]; !ok {
-			continue
-		}
-		var status string
-		if err := svc.pool.QueryRow(c.Request.Context(),
-			"SELECT status FROM volumes WHERE id::text = $1 AND project_id = $2", volumeID, projectID,
-		).Scan(&status); err == nil && refuseAwaitingTransfer(c, volumeID, status) {
-			return
-		}
-		break
+	// statusAwaitingTransfer). Attach needs no entry: it already requires available.
+	if slices.Contains([]string{"os-extend", "os-retype", "os-unmanage", "os-update_readonly_flag", "os-reimage"}, common.SoleKey(req)) &&
+		refuseAwaitingTransfer(c, volumeID, status) {
+		return
 	}
 
 	// Handle attach action. Upstream requires a mountpoint and a server or a host;
@@ -1415,10 +1614,12 @@ func (svc *Service) VolumeAction(c *gin.Context) {
 			common.SendError(c, common.NewBadRequestError("os-attach.instance_uuid must be a string"))
 			return
 		}
-		if _, err := uuid.Parse(instanceID); err != nil {
+		parsed, err := uuid.Parse(instanceID)
+		if err != nil {
 			common.SendError(c, common.NewBadRequestError("os-attach.instance_uuid must be a UUID"))
 			return
 		}
+		instanceID = parsed.String() // the form the instances table holds
 		mountpoint, _ := attachMap["mountpoint"].(string)
 		if mountpoint == "" {
 			common.SendError(c, common.NewBadRequestError("os-attach.mountpoint is required"))
@@ -1440,50 +1641,21 @@ func (svc *Service) VolumeAction(c *gin.Context) {
 	}
 
 	// Handle extend action
-	if extendData, ok := req["os-extend"]; ok {
-		extendMap, ok := extendData.(map[string]any)
-		if !ok {
-			common.SendError(c, common.NewBadRequestError("os-extend must be an object"))
-			return
-		}
-		var newSize int
-
-		// Handle different JSON number types
-		newSizeVal := extendMap["new_size"]
-		switch v := newSizeVal.(type) {
-		case float64:
-			newSize = int(v)
-		case int:
-			newSize = v
-		case int64:
-			newSize = int(v)
-		case json.Number:
-			parsed, err := v.Int64()
-			if err != nil {
-				common.SendError(c, common.NewBadRequestError("invalid new_size format"))
-				return
-			}
-			newSize = int(parsed)
-		case string:
-			parsed, err := strconv.Atoi(v)
-			if err != nil {
-				common.SendError(c, common.NewBadRequestError("invalid new_size format"))
-				return
-			}
-			newSize = parsed
-		default:
-			common.SendError(c, common.NewBadRequestError(fmt.Sprintf("invalid new_size type: %T", newSizeVal)))
-			return
-		}
-
-		// Update volume size
+	if _, ok := req["os-extend"]; ok {
 		var currentSize int
-		var status string
-		err := svc.pool.QueryRow(c.Request.Context(), `
-			SELECT size_gb, status FROM volumes WHERE id = $1 AND project_id = $2
-		`, volumeID, projectID).Scan(&currentSize, &status)
+		err := svc.pool.QueryRow(c.Request.Context(),
+			"SELECT size_gb FROM volumes WHERE id = $1 AND project_id = $2", volumeID, projectID,
+		).Scan(&currentSize)
 		if err != nil {
+			log.Error().Err(err).Str("operation", "extend_volume").Str("volume_id", volumeID).Msg("failed to fetch volume")
 			common.SendError(c, common.NewInternalServerError("failed to fetch volume"))
+			return
+		}
+		// Upstream's volume API refuses the size before it looks at the status (volume/api.py _extend).
+		if newSize <= currentSize {
+			common.SendError(c, common.NewBadRequestError(fmt.Sprintf(
+				"Invalid input received: New size for extend must be greater than current size. (current: %d, extended: %d).",
+				currentSize, newSize)))
 			return
 		}
 		// Its create is still under way (FR-036a); upstream's refusal (cinder/volume/api.py).
@@ -1492,11 +1664,11 @@ func (svc *Service) VolumeAction(c *gin.Context) {
 				"Invalid volume: Volume %s status must be 'available' to extend, currently creating.", volumeID)))
 			return
 		}
-		if newSize <= currentSize {
-			common.SendError(c, common.NewBadRequestError(fmt.Sprintf("new_size (%d) must be greater than current size (%d)", newSize, currentSize)))
-			return
-		}
 
+		// The new size against the per-volume ceiling first, then the gigabytes it adds
+		// (volume/api.py _extend). Upstream checks the ceiling of the caller's project and
+		// charges the volume's.
+		//
 		// Extension consumes the gigabytes it ADDS, not the size it results in
 		// (SPEC-025-followup FR-028). Charging the resulting size would double-count the
 		// gigabytes the volume already holds and refuse extensions that fit.
@@ -1505,16 +1677,16 @@ func (svc *Service) VolumeAction(c *gin.Context) {
 		// size, which hides the race in the obvious test — two concurrent extends of one
 		// volume to the same target agree — so the window only shows with several volumes
 		// sharing one allowance, where each request reads the same pre-extension usage.
-		err = withCinderQuota(c.Request.Context(), svc.pool, projectID,
-			[]quotaWant{{"gigabytes", newSize - currentSize}},
-			func(tx database.Tx) error {
-				_, uerr := tx.Exec(c.Request.Context(), `
-			UPDATE volumes
-			SET size_gb = $1, updated_at = $2
-			WHERE id = $3 AND project_id = $4
-		`, newSize, time.Now(), volumeID, projectID)
-				return uerr
-			})
+		err = checkPerVolumeCeiling(c.Request.Context(), svc.pool, c.GetString("project_id"), newSize)
+		if err == nil {
+			err = withCinderQuota(c.Request.Context(), svc.pool, projectID,
+				[]quotaWant{{"gigabytes", newSize - currentSize}},
+				func(tx database.Tx) error {
+					_, uerr := tx.Exec(c.Request.Context(),
+						"UPDATE volumes SET size_gb = $1, updated_at = $2 WHERE id = $3", newSize, time.Now(), volumeID)
+					return uerr
+				})
+		}
 		if err != nil {
 			if sendQuotaError(c, err) {
 				return
@@ -1541,33 +1713,16 @@ func (svc *Service) VolumeAction(c *gin.Context) {
 			return
 		}
 
-		// Get or create volume type
-		var typeID string
-		err := svc.pool.QueryRow(c.Request.Context(),
-			"SELECT id FROM volume_types WHERE name = $1",
-			newType,
-		).Scan(&typeID)
-
-		if errors.Is(err, database.ErrNoRows) {
-			// Create new volume type if it doesn't exist
-			typeID = uuid.New().String()
-			_, err = svc.pool.Exec(c.Request.Context(),
-				"INSERT INTO volume_types (id, name, description, is_public) VALUES ($1, $2, $3, $4)",
-				typeID, newType, "Auto-created volume type", true,
-			)
-			if err != nil {
-				log.Error().Err(err).Str("operation", "retype_volume_create_type").Msg("failed to create volume type")
-				common.SendError(c, common.NewInternalServerError("failed to create volume type"))
-				return
-			}
+		// Resolved elevated, so any type is found, and never created: creating one is
+		// volume_extension:type_create's, an administrator's (volume/api.py retype).
+		volumeType, ok := svc.resolveVolumeType(c, newType, true)
+		if !ok {
+			return
 		}
 
-		// Update volume type
-		_, err = svc.pool.Exec(c.Request.Context(), `
-			UPDATE volumes
-			SET volume_type = $1, updated_at = $2
-			WHERE id = $3 AND project_id = $4
-		`, newType, time.Now(), volumeID, projectID)
+		_, err := svc.pool.Exec(c.Request.Context(),
+			"UPDATE volumes SET volume_type = $1, updated_at = $2 WHERE id = $3",
+			volumeType.Name, time.Now(), volumeID)
 
 		if err != nil {
 			log.Error().Err(err).Str("operation", "retype_volume").Str("volume_id", volumeID).Msg("failed to retype volume")
@@ -1581,7 +1736,7 @@ func (svc *Service) VolumeAction(c *gin.Context) {
 
 	// Handle unmanage action
 	if _, ok := req["os-unmanage"]; ok {
-		svc.UnmanageVolume(c, volumeID)
+		svc.UnmanageVolume(c, volumeID, status)
 		return
 	}
 
@@ -1693,7 +1848,7 @@ func (svc *Service) VolumeAction(c *gin.Context) {
 		}
 		// The image must be one the caller can read, and active (SPEC-020 FR-026); upstream's
 		// answer otherwise is Glance's not-found.
-		status, found, err := common.VisibleImage(c.Request.Context(), svc.pool, imageID, projectID, common.HasRole(c, common.RoleAdmin))
+		imageStatus, found, err := common.VisibleImage(c.Request.Context(), svc.pool, imageID, c.GetString("project_id"), common.HasRole(c, common.RoleAdmin))
 		if err != nil {
 			log.Error().Err(err).Str("operation", "reimage_check_image").Msg("database error")
 			common.SendError(c, common.NewInternalServerError("failed to reimage volume"))
@@ -1703,7 +1858,7 @@ func (svc *Service) VolumeAction(c *gin.Context) {
 			common.SendError(c, common.NewNotFoundError("Image "+imageID))
 			return
 		}
-		if status != "active" {
+		if imageStatus != "active" {
 			common.SendError(c, common.NewBadRequestError(imageNotActive(imageID)))
 			return
 		}
@@ -1747,37 +1902,8 @@ func (svc *Service) VolumeAction(c *gin.Context) {
 	}
 
 	// Handle reset status action (admin operation)
-	if resetStatusData, ok := req["os-reset_status"]; ok {
-		// Verify admin role
-		if !common.RequireAdmin(c, "cinder:VolumeAction") {
-			return
-		}
-
-		resetStatusMap, ok := resetStatusData.(map[string]any)
-		if !ok {
-			common.SendError(c, common.NewBadRequestError("os-reset_status must be an object"))
-			return
-		}
-		newStatus, ok := resetStatusMap["status"].(string)
-		if !ok {
-			common.SendError(c, common.NewBadRequestError("os-reset_status.status must be a string"))
-			return
-		}
-
-		// Admin operation to manually set volume status
-		_, err := svc.pool.Exec(c.Request.Context(), `
-			UPDATE volumes
-			SET status = $1, updated_at = $2
-			WHERE id = $3 AND project_id = $4
-		`, newStatus, time.Now(), volumeID, projectID)
-
-		if err != nil {
-			log.Error().Err(err).Str("operation", "reset_volume_status").Str("volume_id", volumeID).Msg("failed to reset volume status")
-			common.SendError(c, common.NewInternalServerError("failed to reset volume status"))
-			return
-		}
-
-		c.Status(http.StatusAccepted)
+	if _, ok := req["os-reset_status"]; ok {
+		svc.resetVolumeStatus(c, volumeID, projectID, resetStatus)
 		return
 	}
 
@@ -1809,15 +1935,58 @@ func (svc *Service) VolumeAction(c *gin.Context) {
 			return
 		}
 		if result.RowsAffected() == 0 {
-			common.SendError(c, common.NewNotFoundError("volume"))
+			common.SendError(c, volumeNotFound(volumeID))
 			return
 		}
 
 		c.Status(http.StatusOK)
-		return
 	}
+}
 
-	common.SendError(c, common.NewBadRequestError("unknown action"))
+// rawAction is the value of the body's action key as the client sent it, from the body
+// ShouldBindBodyWith kept.
+func rawAction(c *gin.Context, key string) json.RawMessage {
+	var body map[string]json.RawMessage
+	if raw, ok := c.Get(gin.BodyBytesKey); ok {
+		if bytesBody, ok := raw.([]byte); ok {
+			_ = json.Unmarshal(bytesBody, &body) // the body was decoded once already
+		}
+	}
+	return body[key]
+}
+
+// readExtendSize checks os-extend's value raw against upstream's schema (api/schemas/volume_actions.py
+// extend), first error first: an object; its new_size a volume_size; new_size required; no other key.
+func readExtendSize(raw json.RawMessage) (int, *common.OpenStackError) {
+	var extend map[string]json.RawMessage
+	if json.Unmarshal(raw, &extend) != nil || extend == nil {
+		return 0, fieldRefusal("os-extend", raw, common.NotOfType(raw, "object"))
+	}
+	newSize, given := extend["new_size"]
+	if !given {
+		return 0, fieldRefusal("os-extend", raw, "'new_size' is a required property")
+	}
+	size, refusal := readVolumeSize("new_size", newSize, "integer", "string")
+	if refusal != nil {
+		return 0, refusal
+	}
+	if extra := common.UnexpectedKeys(extend, "new_size"); len(extra) > 0 {
+		return 0, fieldRefusal("os-extend", raw, common.AdditionalProperties(extra))
+	}
+	return size, nil
+}
+
+// authorizeVolumeAction checks an action's rules in upstream's order (contract *Volume actions*): the
+// volume looked up — the caller's, or any project's for an administrator — volume:get where the action
+// starts with it, the action's rule for the volume's status, then the rules it checks after. The route
+// has already refused a body naming no action it serves, or several (common.Router.POSTActions). It
+// returns the volume's project and status, so the action writes the row it authorized.
+func (svc *Service) authorizeVolumeAction(c *gin.Context, volumeID string, req map[string]any) (project, status string, ok bool) {
+	if !svc.scanReachable(c, "SELECT project_id::text, status FROM volumes WHERE id = $1 AND "+ownerOrAdmin,
+		volumeID, volumeNotFound(volumeID), &project, &status) {
+		return "", "", false
+	}
+	return project, status, svc.checkVolume(c, volumeID, volumeActionRules(common.SoleKey(req), status)...)
 }
 
 // Snapshot operations
@@ -1843,28 +2012,15 @@ func (svc *Service) CreateSnapshot(c *gin.Context) {
 	projectID := c.GetString("project_id")
 	snapshotID := uuid.New().String()
 
-	// Get volume info
+	// The volume the caller reaches, any project's for an administrator; the snapshot is the
+	// caller's project's, as upstream's (volume/api.py _create_snapshot: context.project_id).
+	ref := req.Snapshot.VolumeID
 	var volumeID string
-	// A malformed volume id is a volume that does not exist — 404, as upstream and the SQLite
-	// backend (TEXT ids) answer — not the PostgreSQL 22P02 the raw lookup would surface as a 500.
-	if _, err := uuid.Parse(req.Snapshot.VolumeID); err != nil {
-		common.SendError(c, common.NewNotFoundError("volume"))
-		return
-	}
 	var size int
 	var status string
-	err := svc.pool.QueryRow(c.Request.Context(),
-		"SELECT id, size_gb, status FROM volumes WHERE id = $1 AND project_id = $2",
-		req.Snapshot.VolumeID, projectID,
-	).Scan(&volumeID, &size, &status)
-
-	if errors.Is(err, database.ErrNoRows) {
-		common.SendError(c, common.NewNotFoundError("volume"))
-		return
-	}
-	if err != nil {
-		log.Error().Err(err).Str("operation", "create_snapshot").Msg("failed to look up the volume")
-		common.SendError(c, common.NewInternalServerError("failed to create snapshot"))
+	if !svc.scanReachable(c, "SELECT id, size_gb, status FROM volumes WHERE id = $1 AND "+ownerOrAdmin,
+		ref, volumeNotFound(ref), &volumeID, &size, &status,
+	) || !svc.authorizeVolume(c, ref, ruleVolumeGet) {
 		return
 	}
 	if refuseAwaitingTransfer(c, req.Snapshot.VolumeID, status) {
@@ -1884,18 +2040,7 @@ func (svc *Service) CreateSnapshot(c *gin.Context) {
 		ID: snapshotID, Name: req.Snapshot.Name, Description: req.Snapshot.Description,
 		VolumeID: volumeID, ProjectID: projectID, SizeGB: size, CreatedAt: now,
 	}); err != nil {
-		if sendQuotaError(c, err) {
-			return
-		}
-		var backing *volumeBackingError
-		if errors.As(err, &backing) {
-			// A backing-store failure is an external dependency being down, which clients act
-			// on differently from a failure of ours.
-			common.SendError(c, common.NewServiceUnavailableError(backing.msg))
-			return
-		}
-		log.Error().Err(err).Str("operation", "create_snapshot").Str("snapshot_id", snapshotID).Msg("failed to create snapshot")
-		common.SendError(c, common.NewInternalServerError("failed to create snapshot"))
+		sendProvisionError(c, err, "failed to create snapshot")
 		return
 	}
 
@@ -1921,6 +2066,7 @@ type snapshotSpec struct {
 // A reservation failure is returned as is (the handler maps a quota refusal); a backing failure as
 // a *volumeBackingError, as CreateVolume maps one.
 func (svc *Service) provisionSnapshot(ctx context.Context, spec snapshotSpec) error {
+	defer svc.creates.Hold(spec.ID)()
 	if err := withCinderQuota(ctx, svc.pool, spec.ProjectID,
 		[]quotaWant{{"snapshots", 1}, {"gigabytes", spec.SizeGB}},
 		func(tx database.Tx) error {
@@ -1948,7 +2094,8 @@ func (svc *Service) provisionSnapshot(ctx context.Context, spec snapshotSpec) er
 // uncancellable: the row is this call's to finish.
 func (svc *Service) finaliseSnapshot(ctx context.Context, spec snapshotSpec) error {
 	tag, err := svc.pool.Exec(ctx,
-		`UPDATE snapshots SET status = 'available' WHERE id = $1 AND status = 'creating'`, spec.ID)
+		`UPDATE snapshots SET status = 'available', reserved_by = NULL, reserved_owner = NULL
+		 WHERE id = $1 AND status = 'creating'`, spec.ID)
 	if err == nil && tag.RowsAffected() == 0 {
 		err = fmt.Errorf("snapshot %s was removed while it was being created", spec.ID)
 	}
@@ -2025,14 +2172,10 @@ func (svc *Service) ListSnapshotsDetail(c *gin.Context) {
 func (svc *Service) GetDefaultVolumeType(c *gin.Context) {
 	// Return the default volume type for Horizon compatibility. The name matches
 	// what a typeless volume reads back via serializeVolume (F9, spec Q2).
-	c.JSON(http.StatusOK, gin.H{
-		"volume_type": gin.H{
-			"id":          defaultVolumeType,
-			"name":        defaultVolumeType,
-			"description": "Default volume type",
-			"is_public":   true,
-		},
-	})
+	if !svc.authorize(c) {
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"volume_type": svc.typeView(c, defaultTypeRow(), false)})
 }
 
 // ListSnapshots lists all snapshots
@@ -2100,80 +2243,35 @@ func (svc *Service) ListSnapshots(c *gin.Context) {
 // project's included (SPEC-035 FR-027), so a client can look up the snapshot it is about to delete.
 func (svc *Service) GetSnapshot(c *gin.Context) {
 	snapshotID := c.Param("id")
-	projectID := c.GetString("project_id")
-
-	// A non-UUID reference can only name nothing here — the lookup is
-	// uuid-typed, and the cast error used to surface as 500 instead of the
-	// 404 clients need (SPEC-031).
-	if _, err := uuid.Parse(snapshotID); err != nil {
-		common.SendError(c, common.NewNotFoundError("snapshot"))
-		return
-	}
-
-	var id, name, description, volumeID, status string
-	var size int
-	var createdAt time.Time
-
-	err := svc.pool.QueryRow(c.Request.Context(), `
-		SELECT id, name, COALESCE(description, ''), volume_id, size_gb, status, created_at
-		FROM snapshots
-		WHERE id = $1 AND `+common.OwnerOrAdmin("project_id", "$2", "$3"),
-		snapshotID, projectID, common.HasRole(c, common.RoleAdmin),
-	).Scan(&id, &name, &description, &volumeID, &size, &status, &createdAt)
-
-	if errors.Is(err, database.ErrNoRows) {
-		common.SendError(c, common.NewNotFoundError("snapshot"))
-		return
-	}
-	if err != nil {
-		log.Error().Err(err).Str("operation", "get_snapshot").Str("snapshot_id", snapshotID).Msg("failed to query snapshot")
-		common.SendError(c, common.NewInternalServerError("failed to get snapshot"))
+	var snap snapshotRow
+	if !svc.scanReachable(c,
+		"SELECT id, name, COALESCE(description, ''), volume_id, size_gb, status, created_at FROM snapshots WHERE id = $1 AND "+ownerOrAdmin,
+		snapshotID, snapshotNotFound(snapshotID),
+		&snap.ID, &snap.Name, &snap.Description, &snap.VolumeID, &snap.Size, &snap.Status, &snap.CreatedAt,
+	) || !svc.authorize(c) {
 		return
 	}
 
 	// User metadata on the object, not only via the metadata endpoint
 	// (SPEC-031).
-	metadata, err := snapshotMetadataRows(c.Request.Context(), svc.pool, []string{id})
+	metadata, err := snapshotMetadataRows(c.Request.Context(), svc.pool, []string{snap.ID})
 	if err != nil {
 		log.Error().Err(err).Str("operation", "get_snapshot_metadata").Str("snapshot_id", snapshotID).Msg("database error")
 		common.SendError(c, common.NewInternalServerError("failed to get snapshot"))
 		return
 	}
-
-	c.JSON(http.StatusOK, gin.H{
-		"snapshot": serializeSnapshot(snapshotRow{
-			ID: id, Name: name, Description: description, VolumeID: volumeID,
-			Status: status, Size: size, CreatedAt: createdAt, Metadata: metadata[id],
-		}),
-	})
+	snap.Metadata = metadata[snap.ID]
+	c.JSON(http.StatusOK, gin.H{"snapshot": serializeSnapshot(snap)})
 }
 
 // DeleteSnapshot deletes a snapshot: the caller's own, or any project's for an administrator, a
 // deleted project's included (SPEC-035 FR-027).
 func (svc *Service) DeleteSnapshot(c *gin.Context) {
 	snapshotID := c.Param("id")
-	projectID := c.GetString("project_id")
-
-	// See GetSnapshot: a non-UUID reference must 404, not 500 (SPEC-031).
-	if _, err := uuid.Parse(snapshotID); err != nil {
-		common.SendError(c, common.NewNotFoundError("snapshot"))
-		return
-	}
-
-	// Get volume ID
 	var volumeID, status string
-	err := svc.pool.QueryRow(c.Request.Context(),
-		"SELECT volume_id, status FROM snapshots WHERE id = $1 AND "+common.OwnerOrAdmin("project_id", "$2", "$3"),
-		snapshotID, projectID, common.HasRole(c, common.RoleAdmin),
-	).Scan(&volumeID, &status)
-
-	if errors.Is(err, database.ErrNoRows) {
-		common.SendError(c, common.NewNotFoundError("snapshot"))
-		return
-	}
-	if err != nil {
-		log.Error().Err(err).Str("operation", "delete_snapshot").Str("snapshot_id", snapshotID).Msg("failed to look up the snapshot")
-		common.SendError(c, common.NewInternalServerError("failed to delete snapshot"))
+	if !svc.scanReachable(c, "SELECT volume_id, status FROM snapshots WHERE id = $1 AND "+ownerOrAdmin,
+		snapshotID, snapshotNotFound(snapshotID), &volumeID, &status,
+	) || !svc.authorize(c, ruleGetSnapshot) {
 		return
 	}
 	// Its create is still under way (FR-036a); upstream's refusal (cinder/volume/api.py).
@@ -2190,14 +2288,13 @@ func (svc *Service) DeleteSnapshot(c *gin.Context) {
 	}
 
 	// Delete from database; the lookup above has already decided the caller may.
-	_, err = svc.pool.Exec(c.Request.Context(), "DELETE FROM snapshots WHERE id = $1", snapshotID)
-	if err != nil {
+	if _, err := svc.pool.Exec(c.Request.Context(), "DELETE FROM snapshots WHERE id = $1", snapshotID); err != nil {
 		log.Error().Err(err).Str("operation", "delete_snapshot_db").Str("snapshot_id", snapshotID).Msg("failed to delete snapshot from database")
 		common.SendError(c, common.NewInternalServerError("failed to delete snapshot"))
 		return
 	}
 
-	c.Status(http.StatusNoContent)
+	c.Status(http.StatusAccepted)
 }
 
 // SnapshotAction handles POST /v3/snapshots/:id/action. It supports os-reset_status, the
@@ -2207,43 +2304,36 @@ func (svc *Service) DeleteSnapshot(c *gin.Context) {
 // delete is refused while creating, and its volume's delete is refused while it holds a snapshot).
 func (svc *Service) SnapshotAction(c *gin.Context) {
 	snapshotID := c.Param("id")
-	projectID := c.GetString("project_id")
 
 	var req map[string]any
-	if err := c.ShouldBindJSON(&req); err != nil {
+	if err := c.ShouldBindBodyWith(&req, binding.JSON); err != nil {
 		common.SendError(c, common.NewBadRequestError("invalid request body"))
 		return
 	}
 
-	resetStatusData, ok := req["os-reset_status"]
-	if !ok {
-		common.SendError(c, common.NewBadRequestError("unknown action"))
+	// os-reset_status is the route's one action (common.Router.POSTActions refused any other body). Its
+	// body is checked before the lookup, as upstream's schema is.
+	status, refusal := readSnapshotReset(rawAction(c, "os-reset_status"))
+	if refusal != nil {
+		common.SendError(c, refusal)
 		return
 	}
-	if !common.RequireAdmin(c, "cinder:SnapshotAction") {
-		return
-	}
-	resetStatusMap, ok := resetStatusData.(map[string]any)
-	if !ok {
-		common.SendError(c, common.NewBadRequestError("os-reset_status must be an object"))
-		return
-	}
-	newStatus, ok := resetStatusMap["status"].(string)
-	if !ok {
-		common.SendError(c, common.NewBadRequestError("os-reset_status.status must be a string"))
+	if !svc.ownRow(c, "snapshots", snapshotID, snapshotNotFound(snapshotID)) || !svc.authorize(c) {
 		return
 	}
 
+	// Like upstream's worker_destroy, the reset releases the snapshot's reservation, so no sweep takes
+	// the reset row for an interrupted create (SweepInterruptedReservations).
 	tag, err := svc.pool.Exec(c.Request.Context(),
-		`UPDATE snapshots SET status = $1 WHERE id = $2 AND project_id = $3`,
-		newStatus, snapshotID, projectID)
+		`UPDATE snapshots SET status = $1, reserved_by = NULL, reserved_owner = NULL WHERE id = $2`,
+		status, snapshotID)
 	if err != nil {
 		log.Error().Err(err).Str("operation", "reset_snapshot_status").Str("snapshot_id", snapshotID).Msg("failed to reset snapshot status")
 		common.SendError(c, common.NewInternalServerError("failed to reset snapshot status"))
 		return
 	}
 	if tag.RowsAffected() == 0 {
-		common.SendError(c, common.NewNotFoundError("snapshot"))
+		common.SendError(c, snapshotNotFound(snapshotID))
 		return
 	}
 	c.Status(http.StatusAccepted)
@@ -2251,14 +2341,15 @@ func (svc *Service) SnapshotAction(c *gin.Context) {
 
 // Volume types
 
-// ListVolumeTypes lists all volume types
+// ListVolumeTypes lists the volume types as upstream filters them for the caller (typeListFilter).
 func (svc *Service) ListVolumeTypes(c *gin.Context) {
-	rows, err := svc.pool.Query(c.Request.Context(), `
-		SELECT id, name, description, is_public, COALESCE(extra_specs, '{}'::jsonb), created_at
-		FROM volume_types
-		ORDER BY name
-	`)
-
+	filter, args, refusal := typeListFilter(c)
+	if refusal != nil {
+		common.SendError(c, refusal)
+		return
+	}
+	rows, err := svc.pool.Query(c.Request.Context(),
+		"SELECT "+volumeTypeColumns+" FROM volume_types WHERE "+filter+" ORDER BY name", args...)
 	if err != nil {
 		log.Error().Err(err).Str("operation", "list_volume_types").Msg("failed to query volume types")
 		common.SendError(c, common.NewInternalServerError("failed to list volume types"))
@@ -2266,38 +2357,14 @@ func (svc *Service) ListVolumeTypes(c *gin.Context) {
 	}
 	defer rows.Close()
 
-	var types []gin.H
+	types := []gin.H{}
 	for rows.Next() {
-		var id, name string
-		// description is NULL for a type created without one; scanning it
-		// into a plain string failed the row, and rows.Err() then failed the
-		// WHOLE listing with 500 "failed to read results" until the type was
-		// deleted (SPEC-031).
-		var description sql.NullString
-		var isPublic bool
-		// jsonb: scan as any-valued so non-string values (none are
-		// written today) pass through instead of failing the row.
-		var extraSpecs map[string]any
-		var createdAt time.Time
-
-		if err := rows.Scan(&id, &name, &description, &isPublic, &extraSpecs, &createdAt); err != nil {
+		var t volumeTypeRow
+		if err := rows.Scan(t.fields()...); err != nil {
 			log.Warn().Err(err).Msg("failed to scan volume type row")
 			continue
 		}
-		if extraSpecs == nil {
-			extraSpecs = map[string]any{}
-		}
-
-		types = append(types, gin.H{
-			"id":          id,
-			"name":        name,
-			"description": common.NullString(description),
-			"is_public":   isPublic,
-			// The type object carries its extra_specs — the endpoint returns
-			// them, but the object omitted the key, so 'volume type show'
-			// always reported properties: {} (SPEC-031).
-			"extra_specs": extraSpecs,
-		})
+		types = append(types, svc.typeView(c, t, true))
 	}
 	if err := rows.Err(); err != nil {
 		log.Error().Err(err).Msg("rows iteration error")
@@ -2305,64 +2372,21 @@ func (svc *Service) ListVolumeTypes(c *gin.Context) {
 		return
 	}
 
-	if types == nil {
-		types = []gin.H{}
-	}
-
 	c.JSON(http.StatusOK, gin.H{"volume_types": types})
 }
 
-// GetVolumeType returns a single volume type
+// GetVolumeType returns a single volume type, one the caller may see.
 func (svc *Service) GetVolumeType(c *gin.Context) {
-	typeID := c.Param("id")
-
-	// A non-UUID reference (a type name, or garbage) can only name nothing;
-	// the uuid-typed lookup used to surface the cast error as 500 instead of
-	// the 404 clients need (SPEC-031).
-	if _, err := uuid.Parse(typeID); err != nil {
-		common.SendError(c, common.NewNotFoundError("volume type"))
+	t, ok := svc.lookupVolumeType(c, c.Param("id"))
+	if !ok || !svc.authorize(c) {
 		return
 	}
-
-	var id, name string
-	var description sql.NullString
-	var isPublic bool
-	var extraSpecs map[string]any
-
-	err := svc.pool.QueryRow(c.Request.Context(), `
-		SELECT id, name, description, is_public, COALESCE(extra_specs, '{}'::jsonb)
-		FROM volume_types
-		WHERE id = $1
-	`, typeID).Scan(&id, &name, &description, &isPublic, &extraSpecs)
-
-	if errors.Is(err, database.ErrNoRows) {
-		common.SendError(c, common.NewNotFoundError("volume type"))
-		return
-	}
-	if err != nil {
-		log.Error().Err(err).Str("operation", "get_volume_type").Str("type_id", typeID).Msg("failed to query volume type")
-		common.SendError(c, common.NewInternalServerError("failed to get volume type"))
-		return
-	}
-	if extraSpecs == nil {
-		extraSpecs = map[string]any{}
-	}
-
-	c.JSON(http.StatusOK, gin.H{
-		"volume_type": gin.H{
-			"id":          id,
-			"name":        name,
-			"description": common.NullString(description),
-			"is_public":   isPublic,
-			"extra_specs": extraSpecs,
-		},
-	})
+	c.JSON(http.StatusOK, gin.H{"volume_type": svc.typeView(c, t, true)})
 }
 
 // UpdateVolume updates volume properties
 func (svc *Service) UpdateVolume(c *gin.Context) {
 	volumeID := c.Param("id")
-	projectID := c.GetString("project_id")
 
 	var req struct {
 		Volume struct {
@@ -2382,23 +2406,14 @@ func (svc *Service) UpdateVolume(c *gin.Context) {
 		return
 	}
 
-	// Check volume exists and belongs to project
 	var currentName, currentDesc string
 	var sizeGB int
 	var status string
-	var createdAt, updatedAt time.Time
-	err := svc.pool.QueryRow(c.Request.Context(),
-		"SELECT name, COALESCE(description, ''), size_gb, status, created_at, updated_at FROM volumes WHERE id = $1 AND project_id = $2",
-		volumeID, projectID,
-	).Scan(&currentName, &currentDesc, &sizeGB, &status, &createdAt, &updatedAt)
-
-	if errors.Is(err, database.ErrNoRows) {
-		common.SendError(c, common.NewNotFoundError("volume"))
-		return
-	}
-	if err != nil {
-		log.Error().Err(err).Str("operation", "update_volume_check").Str("volume_id", volumeID).Msg("failed to query volume")
-		common.SendError(c, common.NewInternalServerError("failed to update volume"))
+	var createdAt time.Time
+	if !svc.scanReachable(c,
+		"SELECT name, COALESCE(description, ''), size_gb, status, created_at FROM volumes WHERE id = $1 AND "+ownerOrAdmin,
+		volumeID, volumeNotFound(volumeID), &currentName, &currentDesc, &sizeGB, &status, &createdAt,
+	) || !svc.authorizeVolume(c, volumeID, ruleVolumeGet) {
 		return
 	}
 
@@ -2417,7 +2432,7 @@ func (svc *Service) UpdateVolume(c *gin.Context) {
 	}
 
 	now := time.Now()
-	_, err = svc.pool.Exec(c.Request.Context(),
+	_, err := svc.pool.Exec(c.Request.Context(),
 		"UPDATE volumes SET name = $1, description = $2, updated_at = $3 WHERE id = $4",
 		currentName, currentDesc, now, volumeID,
 	)
@@ -2434,8 +2449,8 @@ func (svc *Service) UpdateVolume(c *gin.Context) {
 			"description": currentDesc,
 			"size":        sizeGB,
 			"status":      status,
-			"created_at":  createdAt.Format("2006-01-02T15:04:05.000000"),
-			"updated_at":  now.Format("2006-01-02T15:04:05.000000"),
+			"created_at":  apiTime(createdAt),
+			"updated_at":  apiTime(now),
 		},
 	})
 }
@@ -2443,7 +2458,6 @@ func (svc *Service) UpdateVolume(c *gin.Context) {
 // UpdateSnapshot updates snapshot properties
 func (svc *Service) UpdateSnapshot(c *gin.Context) {
 	snapshotID := c.Param("id")
-	projectID := c.GetString("project_id")
 
 	var req struct {
 		Snapshot struct {
@@ -2456,24 +2470,15 @@ func (svc *Service) UpdateSnapshot(c *gin.Context) {
 		return
 	}
 
-	// Check snapshot exists and belongs to project
 	var currentName, currentDesc string
 	var volumeID string
 	var sizeGB int
 	var status string
 	var createdAt time.Time
-	err := svc.pool.QueryRow(c.Request.Context(),
-		"SELECT name, COALESCE(description, ''), volume_id, size_gb, status, created_at FROM snapshots WHERE id = $1 AND project_id = $2",
-		snapshotID, projectID,
-	).Scan(&currentName, &currentDesc, &volumeID, &sizeGB, &status, &createdAt)
-
-	if errors.Is(err, database.ErrNoRows) {
-		common.SendError(c, common.NewNotFoundError("snapshot"))
-		return
-	}
-	if err != nil {
-		log.Error().Err(err).Str("operation", "update_snapshot_check").Str("snapshot_id", snapshotID).Msg("failed to query snapshot")
-		common.SendError(c, common.NewInternalServerError("failed to update snapshot"))
+	if !svc.scanReachable(c,
+		"SELECT name, COALESCE(description, ''), volume_id, size_gb, status, created_at FROM snapshots WHERE id = $1 AND "+ownerOrAdmin,
+		snapshotID, snapshotNotFound(snapshotID), &currentName, &currentDesc, &volumeID, &sizeGB, &status, &createdAt,
+	) || !svc.authorize(c, ruleGetSnapshot) {
 		return
 	}
 
@@ -2485,7 +2490,7 @@ func (svc *Service) UpdateSnapshot(c *gin.Context) {
 		currentDesc = *req.Snapshot.Description
 	}
 
-	_, err = svc.pool.Exec(c.Request.Context(),
+	_, err := svc.pool.Exec(c.Request.Context(),
 		"UPDATE snapshots SET name = $1, description = $2 WHERE id = $3",
 		currentName, currentDesc, snapshotID,
 	)
@@ -2511,17 +2516,8 @@ func (svc *Service) UpdateSnapshot(c *gin.Context) {
 // GetVolumeMetadata returns all metadata for a volume
 func (svc *Service) GetVolumeMetadata(c *gin.Context) {
 	volumeID := c.Param("id")
-	projectID := c.GetString("project_id")
 
-	// Check volume exists and belongs to project
-	var exists bool
-	err := svc.pool.QueryRow(c.Request.Context(),
-		"SELECT EXISTS(SELECT 1 FROM volumes WHERE id = $1 AND project_id = $2)",
-		volumeID, projectID,
-	).Scan(&exists)
-
-	if err != nil || !exists {
-		common.SendError(c, common.NewNotFoundError("volume"))
+	if !svc.ownRow(c, "volumes", volumeID, volumeNotFound(volumeID)) || !svc.authorizeVolume(c, volumeID, ruleVolumeGet) {
 		return
 	}
 
@@ -2554,83 +2550,75 @@ func (svc *Service) GetVolumeMetadata(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"metadata": metadata})
 }
 
-// SetVolumeMetadata sets/replaces all metadata for a volume
+// SetVolumeMetadata sets the body's keys on a volume and keeps its others, answering the whole
+// metadata afterwards (api/v3/volume_metadata.py:76-82, create, delete=False): the body checked
+// (volumeMetadata), then the lookup and the rules.
 func (svc *Service) SetVolumeMetadata(c *gin.Context) {
 	volumeID := c.Param("id")
-	projectID := c.GetString("project_id")
-
-	var req struct {
-		Metadata map[string]string `json:"metadata"`
-	}
-	if err := c.ShouldBindJSON(&req); err != nil {
-		common.SendError(c, common.NewBadRequestError("invalid request body"))
+	metadata, apiErr := readMetadataBody(c, "metadata", volumeMetadata)
+	if apiErr != nil {
+		common.SendError(c, apiErr)
 		return
 	}
 
-	// Check volume exists and belongs to project
-	var exists bool
-	err := svc.pool.QueryRow(c.Request.Context(),
-		"SELECT EXISTS(SELECT 1 FROM volumes WHERE id = $1 AND project_id = $2)",
-		volumeID, projectID,
-	).Scan(&exists)
-
-	if err != nil || !exists {
-		common.SendError(c, common.NewNotFoundError("volume"))
+	if !svc.ownRow(c, "volumes", volumeID, volumeNotFound(volumeID)) || !svc.authorizeVolume(c, volumeID, ruleVolumeGet) {
 		return
 	}
 
-	// Delete existing metadata then insert new metadata atomically
-	if err = database.WithTx(c.Request.Context(), svc.pool, func(tx database.Tx) error {
-		if _, err := tx.Exec(c.Request.Context(),
-			"DELETE FROM volume_metadata WHERE volume_id = $1",
-			volumeID,
-		); err != nil {
-			return fmt.Errorf("delete_volume_metadata: %w", err)
-		}
-		for key, value := range req.Metadata {
-			if _, err := tx.Exec(c.Request.Context(), `
-				INSERT INTO volume_metadata (volume_id, meta_key, meta_value)
-				VALUES ($1, $2, $3)
-			`, volumeID, key, value); err != nil {
-				return fmt.Errorf("insert_volume_metadata: %w", err)
+	ctx := c.Request.Context()
+	var stored map[string]map[string]string
+	if err := database.WithTx(ctx, svc.pool, func(tx database.Tx) error {
+		for key, value := range metadata {
+			if err := upsertVolumeMetadata(ctx, tx, volumeID, key, value); err != nil {
+				return err
 			}
 		}
-		return nil
+		var err error
+		stored, err = volumeMetadataRows(ctx, tx, []string{volumeID})
+		return err
 	}); err != nil {
 		log.Error().Err(err).Str("operation", "set_volume_metadata").Str("volume_id", volumeID).Msg("failed to set volume metadata")
 		common.SendError(c, common.NewInternalServerError("failed to set volume metadata"))
 		return
 	}
 
-	c.JSON(http.StatusOK, gin.H{"metadata": req.Metadata})
+	result := stored[volumeID]
+	if result == nil {
+		result = map[string]string{}
+	}
+	c.JSON(http.StatusOK, gin.H{"metadata": result})
+}
+
+// upsertVolumeMetadata sets one key of a volume's metadata.
+func upsertVolumeMetadata(ctx context.Context, q database.Querier, volumeID, key, value string) error {
+	if _, err := q.Exec(ctx, `
+		INSERT INTO volume_metadata (volume_id, meta_key, meta_value, updated_at)
+		VALUES ($1, $2, $3, NOW())
+		ON CONFLICT (volume_id, meta_key)
+		DO UPDATE SET meta_value = $3, updated_at = NOW()
+	`, volumeID, key, value); err != nil {
+		return fmt.Errorf("upsert_volume_metadata: %w", err)
+	}
+	return nil
 }
 
 // GetVolumeMetadataKey returns a single metadata key
 func (svc *Service) GetVolumeMetadataKey(c *gin.Context) {
 	volumeID := c.Param("id")
 	key := c.Param("key")
-	projectID := c.GetString("project_id")
 
-	// Check volume exists and belongs to project
-	var exists bool
-	err := svc.pool.QueryRow(c.Request.Context(),
-		"SELECT EXISTS(SELECT 1 FROM volumes WHERE id = $1 AND project_id = $2)",
-		volumeID, projectID,
-	).Scan(&exists)
-
-	if err != nil || !exists {
-		common.SendError(c, common.NewNotFoundError("volume"))
+	if !svc.ownRow(c, "volumes", volumeID, volumeNotFound(volumeID)) || !svc.authorizeVolume(c, volumeID, ruleVolumeGet) {
 		return
 	}
 
 	var value string
-	err = svc.pool.QueryRow(c.Request.Context(),
+	err := svc.pool.QueryRow(c.Request.Context(),
 		"SELECT meta_value FROM volume_metadata WHERE volume_id = $1 AND meta_key = $2",
 		volumeID, key,
 	).Scan(&value)
 
 	if errors.Is(err, database.ErrNoRows) {
-		common.SendError(c, common.NewNotFoundError("metadata key"))
+		common.SendError(c, volumeMetadataNotFound(volumeID, key))
 		return
 	}
 	if err != nil {
@@ -2642,47 +2630,28 @@ func (svc *Service) GetVolumeMetadataKey(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"meta": map[string]string{key: value}})
 }
 
-// UpdateVolumeMetadataKey updates a single metadata key
+// UpdateVolumeMetadataKey sets one key of a volume's metadata (api/v3/volume_metadata.py update): the
+// body checked (volumeMetadata), then its one key must be the URI's, then the lookup and the rules.
 func (svc *Service) UpdateVolumeMetadataKey(c *gin.Context) {
 	volumeID := c.Param("id")
 	key := c.Param("key")
-	projectID := c.GetString("project_id")
 
-	var req struct {
-		Meta map[string]string `json:"meta"`
-	}
-	if err := c.ShouldBindJSON(&req); err != nil {
-		common.SendError(c, common.NewBadRequestError("invalid request body"))
+	meta, apiErr := readMetadataBody(c, "meta", volumeMetadata)
+	if apiErr != nil {
+		common.SendError(c, apiErr)
 		return
 	}
-
-	value, ok := req.Meta[key]
+	value, ok := meta[key]
 	if !ok {
-		common.SendError(c, common.NewBadRequestError("key not found in request body"))
+		common.SendError(c, common.NewBadRequestError("Request body and URI mismatch"))
 		return
 	}
 
-	// Check volume exists and belongs to project
-	var exists bool
-	err := svc.pool.QueryRow(c.Request.Context(),
-		"SELECT EXISTS(SELECT 1 FROM volumes WHERE id = $1 AND project_id = $2)",
-		volumeID, projectID,
-	).Scan(&exists)
-
-	if err != nil || !exists {
-		common.SendError(c, common.NewNotFoundError("volume"))
+	if !svc.ownRow(c, "volumes", volumeID, volumeNotFound(volumeID)) || !svc.authorizeVolume(c, volumeID, ruleVolumeGet) {
 		return
 	}
 
-	// Upsert metadata
-	_, err = svc.pool.Exec(c.Request.Context(), `
-		INSERT INTO volume_metadata (volume_id, meta_key, meta_value, updated_at)
-		VALUES ($1, $2, $3, NOW())
-		ON CONFLICT (volume_id, meta_key)
-		DO UPDATE SET meta_value = $3, updated_at = NOW()
-	`, volumeID, key, value)
-
-	if err != nil {
+	if err := upsertVolumeMetadata(c.Request.Context(), svc.pool, volumeID, key, value); err != nil {
 		log.Error().Err(err).Str("operation", "update_volume_metadata_key").Str("volume_id", volumeID).Msg("failed to update volume metadata key")
 		common.SendError(c, common.NewInternalServerError("failed to update metadata key"))
 		return
@@ -2691,51 +2660,55 @@ func (svc *Service) UpdateVolumeMetadataKey(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"meta": map[string]string{key: value}})
 }
 
-// DeleteVolumeMetadataKey deletes a single metadata key
+// DeleteVolumeMetadataKey deletes a single metadata key, in upstream's order
+// (api/v3/volume_metadata.py delete): volume:get and volume:get_volume_metadata, then the key — 404
+// when the volume does not hold it — and only then volume:delete_volume_metadata, the route's rule.
+// Upstream answers 200 with no body.
 func (svc *Service) DeleteVolumeMetadataKey(c *gin.Context) {
-	volumeID := c.Param("id")
-	key := c.Param("key")
-	projectID := c.GetString("project_id")
-
-	// Check volume exists and belongs to project
-	var exists bool
-	err := svc.pool.QueryRow(c.Request.Context(),
-		"SELECT EXISTS(SELECT 1 FROM volumes WHERE id = $1 AND project_id = $2)",
-		volumeID, projectID,
-	).Scan(&exists)
-
-	if err != nil || !exists {
-		common.SendError(c, common.NewNotFoundError("volume"))
-		return
+	volumeID, key := c.Param("id"), c.Param("key")
+	if svc.ownRow(c, "volumes", volumeID, volumeNotFound(volumeID)) && svc.checkVolume(c, volumeID, ruleVolumeGet, ruleGetVolumeMetadata) {
+		svc.deleteMetadataKey(c, "volume_metadata", "volume_id", volumeID, key, volumeMetadataNotFound(volumeID, key))
 	}
+}
 
-	_, err = svc.pool.Exec(c.Request.Context(),
-		"DELETE FROM volume_metadata WHERE volume_id = $1 AND meta_key = $2",
-		volumeID, key,
-	)
-	if err != nil {
-		log.Error().Err(err).Str("operation", "delete_volume_metadata_key").Str("volume_id", volumeID).Msg("failed to delete volume metadata key")
+// deleteMetadataKey ends a metadata key delete whose owner — ownerID in table's ownerColumn — was
+// looked up and whose read rules allowed it: the key, notFound when the owner does not hold it; only
+// then the route's rule; then the delete, answered 200 with no body.
+func (svc *Service) deleteMetadataKey(c *gin.Context, table, ownerColumn, ownerID, key string, notFound *common.OpenStackError) {
+	ctx := c.Request.Context()
+	where := " WHERE " + ownerColumn + " = $1 AND meta_key = $2"
+	var held bool
+	if err := svc.pool.QueryRow(ctx, "SELECT EXISTS(SELECT 1 FROM "+table+where+")", ownerID, key).Scan(&held); err != nil {
+		log.Error().Err(err).Str("operation", "delete_metadata_key").Str("table", table).Str("owner_id", ownerID).Msg("failed to read metadata key")
 		common.SendError(c, common.NewInternalServerError("failed to delete metadata key"))
 		return
 	}
+	if !held {
+		common.SendError(c, notFound)
+		return
+	}
+	if !svc.authorize(c) {
+		return
+	}
+	if _, err := svc.pool.Exec(ctx, "DELETE FROM "+table+where, ownerID, key); err != nil {
+		log.Error().Err(err).Str("operation", "delete_metadata_key").Str("table", table).Str("owner_id", ownerID).Msg("failed to delete metadata key")
+		common.SendError(c, common.NewInternalServerError("failed to delete metadata key"))
+		return
+	}
+	c.Status(http.StatusOK)
+}
 
-	c.Status(http.StatusNoContent)
+// volumeMetadataNotFound is upstream's VolumeMetadataNotFound (exception.py:348-350): the volume holds
+// no metadata under key.
+func volumeMetadataNotFound(volumeID, key string) *common.OpenStackError {
+	return common.NewItemNotFoundError("Volume " + volumeID + " has no metadata with key " + key + ".")
 }
 
 // GetSnapshotMetadata returns all metadata for a snapshot
 func (svc *Service) GetSnapshotMetadata(c *gin.Context) {
 	snapshotID := c.Param("id")
-	projectID := c.GetString("project_id")
 
-	// Check snapshot exists and belongs to project
-	var exists bool
-	err := svc.pool.QueryRow(c.Request.Context(),
-		"SELECT EXISTS(SELECT 1 FROM snapshots WHERE id = $1 AND project_id = $2)",
-		snapshotID, projectID,
-	).Scan(&exists)
-
-	if err != nil || !exists {
-		common.SendError(c, common.NewNotFoundError("snapshot"))
+	if !svc.ownRow(c, "snapshots", snapshotID, snapshotNotFound(snapshotID)) || !svc.authorize(c, ruleGetSnapshot) {
 		return
 	}
 
@@ -2768,83 +2741,101 @@ func (svc *Service) GetSnapshotMetadata(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"metadata": metadata})
 }
 
-// SetSnapshotMetadata sets/replaces all metadata for a snapshot
-func (svc *Service) SetSnapshotMetadata(c *gin.Context) {
+// SetSnapshotMetadata sets the body's keys on a snapshot and keeps its others, answering the whole
+// metadata afterwards (api/v3/snapshot_metadata.py:49-59, delete=False).
+func (svc *Service) SetSnapshotMetadata(c *gin.Context) { svc.writeSnapshotMetadata(c, false) }
+
+// ReplaceSnapshotMetadata replaces a snapshot's metadata with the body's, answering it
+// (api/v3/snapshot_metadata.py:81-91, update_all, delete=True).
+func (svc *Service) ReplaceSnapshotMetadata(c *gin.Context) { svc.writeSnapshotMetadata(c, true) }
+
+// writeSnapshotMetadata is upstream's _update_snapshot_metadata (api/v3/snapshot_metadata.py:93-111)
+// and update_snapshot_metadata (volume/api.py:1387-1416): the body checked, then the lookup and
+// volume:get_snapshot, then the route's rule; the body's keys upserted, with replace every other key
+// removed; the answer the snapshot's metadata as stored, read in the same transaction.
+func (svc *Service) writeSnapshotMetadata(c *gin.Context, replace bool) {
 	snapshotID := c.Param("id")
-	projectID := c.GetString("project_id")
-
-	var req struct {
-		Metadata map[string]string `json:"metadata"`
+	metadata, apiErr := readMetadataBody(c, "metadata", snapshotMetadata)
+	if apiErr != nil {
+		common.SendError(c, apiErr)
+		return
 	}
-	if err := c.ShouldBindJSON(&req); err != nil {
-		common.SendError(c, common.NewBadRequestError("invalid request body"))
+	if !svc.ownRow(c, "snapshots", snapshotID, snapshotNotFound(snapshotID)) || !svc.authorize(c, ruleGetSnapshot) {
 		return
 	}
 
-	// Check snapshot exists and belongs to project
-	var exists bool
-	err := svc.pool.QueryRow(c.Request.Context(),
-		"SELECT EXISTS(SELECT 1 FROM snapshots WHERE id = $1 AND project_id = $2)",
-		snapshotID, projectID,
-	).Scan(&exists)
-
-	if err != nil || !exists {
-		common.SendError(c, common.NewNotFoundError("snapshot"))
-		return
-	}
-
-	// Delete existing metadata then insert new metadata atomically
-	if err = database.WithTx(c.Request.Context(), svc.pool, func(tx database.Tx) error {
-		if _, err := tx.Exec(c.Request.Context(),
-			"DELETE FROM snapshot_metadata WHERE snapshot_id = $1",
-			snapshotID,
-		); err != nil {
-			return fmt.Errorf("delete_snapshot_metadata: %w", err)
-		}
-		for key, value := range req.Metadata {
-			if _, err := tx.Exec(c.Request.Context(), `
-				INSERT INTO snapshot_metadata (snapshot_id, meta_key, meta_value)
-				VALUES ($1, $2, $3)
-			`, snapshotID, key, value); err != nil {
-				return fmt.Errorf("insert_snapshot_metadata: %w", err)
-			}
-		}
-		return nil
+	ctx := c.Request.Context()
+	var stored map[string]string
+	if err := database.WithTx(ctx, svc.pool, func(tx database.Tx) error {
+		var err error
+		stored, err = storeSnapshotMetadata(ctx, tx, snapshotID, metadata, replace)
+		return err
 	}); err != nil {
 		log.Error().Err(err).Str("operation", "set_snapshot_metadata").Str("snapshot_id", snapshotID).Msg("failed to set snapshot metadata")
 		common.SendError(c, common.NewInternalServerError("failed to set snapshot metadata"))
 		return
 	}
+	c.JSON(http.StatusOK, gin.H{"metadata": stored})
+}
 
-	c.JSON(http.StatusOK, gin.H{"metadata": req.Metadata})
+// storeSnapshotMetadata upserts metadata's keys on the snapshot, with replace removing every other key
+// first, and returns the snapshot's metadata as stored afterwards, never nil.
+func storeSnapshotMetadata(ctx context.Context, tx database.Tx, snapshotID string, metadata map[string]string, replace bool) (map[string]string, error) {
+	if replace {
+		// Never a nil slice: PostgreSQL binds it as NULL, and NOT (k = ANY(NULL)) removes nothing.
+		kept := slices.AppendSeq(make([]string, 0, len(metadata)), maps.Keys(metadata))
+		if _, err := tx.Exec(ctx,
+			"DELETE FROM snapshot_metadata WHERE snapshot_id = $1 AND NOT (meta_key = ANY($2))",
+			snapshotID, kept,
+		); err != nil {
+			return nil, fmt.Errorf("delete_snapshot_metadata: %w", err)
+		}
+	}
+	for key, value := range metadata {
+		if err := upsertSnapshotMetadata(ctx, tx, snapshotID, key, value); err != nil {
+			return nil, err
+		}
+	}
+	stored, err := snapshotMetadataRows(ctx, tx, []string{snapshotID})
+	if err != nil {
+		return nil, err
+	}
+	if stored[snapshotID] == nil {
+		return map[string]string{}, nil
+	}
+	return stored[snapshotID], nil
+}
+
+// upsertSnapshotMetadata sets one key of a snapshot's metadata.
+func upsertSnapshotMetadata(ctx context.Context, q database.Querier, snapshotID, key, value string) error {
+	if _, err := q.Exec(ctx, `
+		INSERT INTO snapshot_metadata (snapshot_id, meta_key, meta_value, updated_at)
+		VALUES ($1, $2, $3, NOW())
+		ON CONFLICT (snapshot_id, meta_key)
+		DO UPDATE SET meta_value = $3, updated_at = NOW()
+	`, snapshotID, key, value); err != nil {
+		return fmt.Errorf("upsert_snapshot_metadata: %w", err)
+	}
+	return nil
 }
 
 // GetSnapshotMetadataKey returns a single metadata key
 func (svc *Service) GetSnapshotMetadataKey(c *gin.Context) {
 	snapshotID := c.Param("id")
 	key := c.Param("key")
-	projectID := c.GetString("project_id")
 
-	// Check snapshot exists and belongs to project
-	var exists bool
-	err := svc.pool.QueryRow(c.Request.Context(),
-		"SELECT EXISTS(SELECT 1 FROM snapshots WHERE id = $1 AND project_id = $2)",
-		snapshotID, projectID,
-	).Scan(&exists)
-
-	if err != nil || !exists {
-		common.SendError(c, common.NewNotFoundError("snapshot"))
+	if !svc.ownRow(c, "snapshots", snapshotID, snapshotNotFound(snapshotID)) || !svc.authorize(c, ruleGetSnapshot) {
 		return
 	}
 
 	var value string
-	err = svc.pool.QueryRow(c.Request.Context(),
+	err := svc.pool.QueryRow(c.Request.Context(),
 		"SELECT meta_value FROM snapshot_metadata WHERE snapshot_id = $1 AND meta_key = $2",
 		snapshotID, key,
 	).Scan(&value)
 
 	if errors.Is(err, database.ErrNoRows) {
-		common.SendError(c, common.NewNotFoundError("metadata key"))
+		common.SendError(c, snapshotMetadataNotFound(snapshotID, key))
 		return
 	}
 	if err != nil {
@@ -2856,47 +2847,28 @@ func (svc *Service) GetSnapshotMetadataKey(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"meta": map[string]string{key: value}})
 }
 
-// UpdateSnapshotMetadataKey updates a single metadata key
+// UpdateSnapshotMetadataKey sets one key of a snapshot's metadata (api/v3/snapshot_metadata.py:61-79):
+// the body checked, then its one key must be the URI's, then the lookup and the rules.
 func (svc *Service) UpdateSnapshotMetadataKey(c *gin.Context) {
 	snapshotID := c.Param("id")
 	key := c.Param("key")
-	projectID := c.GetString("project_id")
 
-	var req struct {
-		Meta map[string]string `json:"meta"`
-	}
-	if err := c.ShouldBindJSON(&req); err != nil {
-		common.SendError(c, common.NewBadRequestError("invalid request body"))
+	meta, apiErr := readMetadataBody(c, "meta", snapshotMetadata)
+	if apiErr != nil {
+		common.SendError(c, apiErr)
 		return
 	}
-
-	value, ok := req.Meta[key]
+	value, ok := meta[key]
 	if !ok {
-		common.SendError(c, common.NewBadRequestError("key not found in request body"))
+		common.SendError(c, common.NewBadRequestError("Request body and URI mismatch"))
 		return
 	}
 
-	// Check snapshot exists and belongs to project
-	var exists bool
-	err := svc.pool.QueryRow(c.Request.Context(),
-		"SELECT EXISTS(SELECT 1 FROM snapshots WHERE id = $1 AND project_id = $2)",
-		snapshotID, projectID,
-	).Scan(&exists)
-
-	if err != nil || !exists {
-		common.SendError(c, common.NewNotFoundError("snapshot"))
+	if !svc.ownRow(c, "snapshots", snapshotID, snapshotNotFound(snapshotID)) || !svc.authorize(c, ruleGetSnapshot) {
 		return
 	}
 
-	// Upsert metadata
-	_, err = svc.pool.Exec(c.Request.Context(), `
-		INSERT INTO snapshot_metadata (snapshot_id, meta_key, meta_value, updated_at)
-		VALUES ($1, $2, $3, NOW())
-		ON CONFLICT (snapshot_id, meta_key)
-		DO UPDATE SET meta_value = $3, updated_at = NOW()
-	`, snapshotID, key, value)
-
-	if err != nil {
+	if err := upsertSnapshotMetadata(c.Request.Context(), svc.pool, snapshotID, key, value); err != nil {
 		log.Error().Err(err).Str("operation", "update_snapshot_metadata_key").Str("snapshot_id", snapshotID).Msg("failed to update snapshot metadata key")
 		common.SendError(c, common.NewInternalServerError("failed to update metadata key"))
 		return
@@ -2905,35 +2877,21 @@ func (svc *Service) UpdateSnapshotMetadataKey(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"meta": map[string]string{key: value}})
 }
 
-// DeleteSnapshotMetadataKey deletes a single metadata key
+// DeleteSnapshotMetadataKey deletes a single metadata key, in upstream's order
+// (api/v3/snapshot_metadata.py delete): volume:get_snapshot and volume:get_snapshot_metadata, then the
+// key — 404 when the snapshot does not hold it — and only then volume:delete_snapshot_metadata, the
+// route's rule. Upstream answers 200 with no body.
 func (svc *Service) DeleteSnapshotMetadataKey(c *gin.Context) {
-	snapshotID := c.Param("id")
-	key := c.Param("key")
-	projectID := c.GetString("project_id")
-
-	// Check snapshot exists and belongs to project
-	var exists bool
-	err := svc.pool.QueryRow(c.Request.Context(),
-		"SELECT EXISTS(SELECT 1 FROM snapshots WHERE id = $1 AND project_id = $2)",
-		snapshotID, projectID,
-	).Scan(&exists)
-
-	if err != nil || !exists {
-		common.SendError(c, common.NewNotFoundError("snapshot"))
-		return
+	snapshotID, key := c.Param("id"), c.Param("key")
+	if svc.ownRow(c, "snapshots", snapshotID, snapshotNotFound(snapshotID)) && svc.check(c, ruleGetSnapshot, ruleGetSnapshotMetadata) {
+		svc.deleteMetadataKey(c, "snapshot_metadata", "snapshot_id", snapshotID, key, snapshotMetadataNotFound(snapshotID, key))
 	}
+}
 
-	_, err = svc.pool.Exec(c.Request.Context(),
-		"DELETE FROM snapshot_metadata WHERE snapshot_id = $1 AND meta_key = $2",
-		snapshotID, key,
-	)
-	if err != nil {
-		log.Error().Err(err).Str("operation", "delete_snapshot_metadata_key").Str("snapshot_id", snapshotID).Msg("failed to delete snapshot metadata key")
-		common.SendError(c, common.NewInternalServerError("failed to delete metadata key"))
-		return
-	}
-
-	c.Status(http.StatusNoContent)
+// snapshotMetadataNotFound is upstream's SnapshotMetadataNotFound (exception.py:361-363): the
+// snapshot holds no metadata under key.
+func snapshotMetadataNotFound(snapshotID, key string) *common.OpenStackError {
+	return common.NewItemNotFoundError("Snapshot " + snapshotID + " has no metadata with key " + key + ".")
 }
 
 // ListExtensions lists the Cinder v3 API extensions Lightstack implements. Horizon's
@@ -2998,21 +2956,25 @@ func (svc *Service) GetLimits(c *gin.Context) {
 	backupsUsed := usage["backups"]
 	backupGigabytesUsed := usage["backup_gigabytes"]
 
+	absolute := gin.H{
+		"maxTotalVolumes":         limits["volumes"],
+		"maxTotalSnapshots":       limits["snapshots"],
+		"maxTotalVolumeGigabytes": limits["gigabytes"],
+		"maxTotalBackups":         limits["backups"],
+		"maxTotalBackupGigabytes": limits["backup_gigabytes"],
+	}
+	// The used fields only where limits_extension:used_limits passes; the limits are never refused.
+	if svc.allowed(c, ruleUsedLimits) {
+		absolute["totalVolumesUsed"] = volumesUsed
+		absolute["totalSnapshotsUsed"] = snapshotsUsed
+		absolute["totalGigabytesUsed"] = gigabytesUsed
+		absolute["totalBackupsUsed"] = backupsUsed
+		absolute["totalBackupGigabytesUsed"] = backupGigabytesUsed
+	}
 	c.JSON(200, gin.H{
 		"limits": gin.H{
-			"rate": []gin.H{}, // No rate limiting
-			"absolute": gin.H{
-				"maxTotalVolumes":          limits["volumes"],
-				"maxTotalSnapshots":        limits["snapshots"],
-				"maxTotalVolumeGigabytes":  limits["gigabytes"],
-				"maxTotalBackups":          limits["backups"],
-				"maxTotalBackupGigabytes":  limits["backup_gigabytes"],
-				"totalVolumesUsed":         volumesUsed,
-				"totalSnapshotsUsed":       snapshotsUsed,
-				"totalGigabytesUsed":       gigabytesUsed,
-				"totalBackupsUsed":         backupsUsed,
-				"totalBackupGigabytesUsed": backupGigabytesUsed,
-			},
+			"rate":     []gin.H{}, // No rate limiting
+			"absolute": absolute,
 		},
 	})
 }
@@ -3027,7 +2989,7 @@ func (svc *Service) GetLimitsNoProject(c *gin.Context) {
 // ListServices returns list of volume services
 func (svc *Service) ListServices(c *gin.Context) {
 	// Format: OpenStack timestamp without Z
-	now := time.Now().Format("2006-01-02T15:04:05.000000")
+	now := apiTime(time.Now())
 
 	// Return list of volume services for Horizon System Info
 	c.JSON(200, gin.H{

@@ -158,7 +158,7 @@ Canonical group list from the OpenStack Identity v3 api-ref (core operations + C
 | OS-FEDERATION / OS-OAUTH1 / OS-OAUTH2 / OS-TRUST | ❌ | enterprise SSO / delegation |
 | OS-EP-FILTER / OS-ENDPOINT-POLICY / OS-REVOKE | ❌ | — |
 | OS-EC2 (ec2 credentials) | ✅ | create / list / get / delete `…/OS-EC2` — mints project-scoped S3 access/secret pairs; returns the secret (recoverable, matching Keystone) (SPEC-014) |
-| S3 / EC2 signature validation | ✅ | public `POST /v3/s3tokens` + `POST /v3/ec2tokens` — verify S3 SigV2/V4 (and EC2) signatures for Ceph RGW keystone auth; self-validating (SPEC-014) |
+| S3 / EC2 signature validation | ✅ | `POST /v3/s3tokens` + `POST /v3/ec2tokens` (caller holds `admin` or `service`, SPEC-039) — verify S3 SigV2/V4 (and EC2) signatures for Ceph RGW keystone auth (SPEC-014) |
 | OS-PKI / OS-SIMPLE-CERT | ❌ | deprecated upstream |
 
 **Contract tests** (`test/contract/keystone/`, 11 files): report records **52 pass / 3 fail (94.5%)**; the
@@ -294,7 +294,7 @@ quota limits are fixed code defaults, and no API sets them.
 | Volume types | ✅ | CRUD + `default` + action (add/remove access) |
 | Volume type extra-specs | ✅ | per-key CRUD |
 | Volume type access | ✅ | list (+ add/remove via type action) |
-| Quotas | ✅ | quota-sets get / update / delete / **defaults**, and usage through `quota-sets/{id}?usage=true` — Block Storage v3 has no `/detail` sub-resource — under both `quota-sets` and the upstream `os-quota-sets` spelling (SPEC-020) |
+| Quotas | ✅ | `os-quota-sets` get / update / delete / **defaults**, and usage through `os-quota-sets/{id}?usage=true` — Block Storage v3 has no `/detail` sub-resource (SPEC-020); upstream's `os-quota-sets` is the only spelling, the `quota-sets` alias is gone (SPEC-039) |
 | Limits | ✅ | `GET /limits` |
 | Availability zones | ✅ | `GET /os-availability-zone` |
 | QoS specs | ⚠️ | CRUD registered; low contract coverage |
@@ -398,7 +398,7 @@ synchronous request.
 - **Cinder on Ceph RBD** → `storage_mode: rbd` / `local,rbd`. **Real go-ceph, but only in a `ceph`-tagged build.**
 - **Tenant object read/write** (also named in #422's scope) → **available via S3, not Swift**: Lightstack still
   exposes no Swift/`object-store` API, but SPEC-014 added the Keystone-side S3 auth bridge — EC2 credentials
-  (`…/OS-EC2`) + public `POST /v3/s3tokens` — so tenants use **Ceph RGW's S3 API** as a per-project object
+  (`…/OS-EC2`) + `POST /v3/s3tokens` — so tenants use **Ceph RGW's S3 API** as a per-project object
   store (RGW `implicit tenants=s3`), advertised under the `s3` catalog type. S3/RGW is therefore both a
   Glance image backend *and* a tenant object store; only the Swift protocol is absent (see §7 and
   [§8](#8-known-gaps--limitations)).

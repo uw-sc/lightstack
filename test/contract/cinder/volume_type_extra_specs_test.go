@@ -191,5 +191,5 @@ func TestCinderDeleteVolumeTypeExtraSpecKey_Contract(t *testing.T) {
 	require.NoError(t, err)
 	defer resp.Body.Close()
 
-	assert.Equal(t, http.StatusNoContent, resp.StatusCode)
+	assert.Equal(t, http.StatusAccepted, resp.StatusCode)
 }

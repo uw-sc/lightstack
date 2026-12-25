@@ -4,8 +4,8 @@
 # Case ids match manifest/keystone.json exactly (tier A = manifest id, tier B =
 # "<id>.neg"). Every resource created here is named cli-conf-ke-* and deleted
 # by the case that created it; bootstrap resources (project default, user
-# admin, roles admin/member/reader, domain Default, service keystone) are only
-# ever read.
+# admin, roles admin/manager/member/reader, domain Default, service keystone)
+# are only ever read.
 #
 # Known failures are recorded with t_known_failure and a precise reason; each
 # one is written conditionally so the case flips to a real assertion the moment
@@ -386,6 +386,7 @@ osc role list
 assert_rc 0
 assert_jq_type '.' array
 assert_jq '[.[] | select((.Name // .name) == "admin")] | length' 1
+assert_jq '[.[] | select((.Name // .name) == "manager")] | length' 1
 assert_jq '[.[] | select((.Name // .name) == "member")] | length' 1
 assert_jq '[.[] | select((.Name // .name) == "reader")] | length' 1
 t_end
@@ -697,6 +698,11 @@ t_end
 
 # --- application credentials ---------------------------------------------------
 
+# A credential created without roles carries the creator's token roles, implied
+# ones included (keystone/api/users.py _get_roles): the admin's whole chain. The
+# CLI joins them with spaces, in no order the API promises.
+KE_AC_ROLES='[(.Roles // .roles) | splits(" +")] | sort | join(" ")'
+
 t_begin keystone.applicationcredential.create
 osc application credential delete cli-conf-ke-ac
 osc application credential create cli-conf-ke-ac
@@ -706,7 +712,7 @@ assert_jq_type '(.ID // .id)' string
 assert_jq_type '.Secret' string
 # jq's `//` treats false as falsy, so an explicit false fallback is needed here
 assert_jq '(.Unrestricted // .unrestricted // false)' false
-assert_jq '.Roles' admin
+assert_jq "$KE_AC_ROLES" 'admin manager member reader'
 osc application credential delete cli-conf-ke-ac
 assert_rc 0
 t_end
@@ -741,7 +747,7 @@ osc application credential show cli-conf-ke-ac
 assert_rc 0
 assert_jq '(.Name // .name)' cli-conf-ke-ac
 assert_jq_type '(.ID // .id)' string
-assert_jq '(.Roles // .roles)' admin
+assert_jq "$KE_AC_ROLES" 'admin manager member reader'
 osc application credential delete cli-conf-ke-ac
 t_end
 

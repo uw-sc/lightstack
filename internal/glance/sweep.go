@@ -46,13 +46,13 @@ func (svc *Service) SweepInterruptedWrites(ctx context.Context) {
 
 // returnLeftoverClaims returns to queued this process's claims that no request of it holds: an undo
 // whose reset failed. The claims are read first; the check that no request holds them and the reset
-// then run under the holds' lock (writeHolds.withUnheld), so no request claims one of them in between.
-// Without that, a claim read while its request was still writing, whose undo then succeeded, could be
-// claimed again by a retry of the same process before the reset, and the reset, which compares the
-// status and this process, would take the retry's live claim. The reset is bounded like an undo's
-// (database.LockWait), since requests starting or ending a write wait for it. The data is left alone:
-// the undo already deleted it, and the next write replaces whatever a failed delete left, while
-// deleting it here could race that write.
+// then run under the holds' lock (reservation.Holds.WithUnheld), so no request claims one of them in
+// between. Without that, a claim read while its request was still writing, whose undo then succeeded,
+// could be claimed again by a retry of the same process before the reset, and the reset, which
+// compares the status and this process, would take the retry's live claim. The reset is bounded like
+// an undo's (database.LockWait), since requests starting or ending a write wait for it. The data is
+// left alone: the undo already deleted it, and the next write replaces whatever a failed delete left,
+// while deleting it here could race that write.
 func (svc *Service) returnLeftoverClaims(ctx context.Context) {
 	claims, err := svc.queryIDs(ctx,
 		`SELECT id FROM images WHERE status IN ('saving', 'importing') AND reserved_by = $1 AND reserved_owner = $2`,
@@ -62,7 +62,7 @@ func (svc *Service) returnLeftoverClaims(ctx context.Context) {
 		return
 	}
 	var returned []string
-	svc.inFlight.withUnheld(claims, func(unheld []string) {
+	svc.inFlight.WithUnheld(claims, func(unheld []string) {
 		resetCtx, cancel := context.WithTimeout(ctx, database.LockWait+time.Second)
 		defer cancel()
 		returned, err = svc.queryIDs(resetCtx,

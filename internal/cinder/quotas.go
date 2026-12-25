@@ -6,11 +6,15 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"net/http"
+	"slices"
+	"strings"
 
 	"github.com/cobaltcore-dev/lightstack/internal/common"
 	"github.com/cobaltcore-dev/lightstack/internal/database"
 	"github.com/gin-gonic/gin"
+	"github.com/rs/zerolog"
 	"github.com/rs/zerolog/log"
 )
 
@@ -175,12 +179,6 @@ func (svc *Service) GetQuotaSet(c *gin.Context) {
 
 // UpdateQuotaSet updates quota limits for a project
 func (svc *Service) UpdateQuotaSet(c *gin.Context) {
-	// Admin-only: quota limits are an operator concern. Checked before the body is
-	// bound so a non-admin gets 403, not a request-validation 400 (SPEC-020 FR-020).
-	if !common.RequireAdmin(c, "cinder:UpdateQuotaSet") {
-		return
-	}
-
 	// Resolved exactly as the reads resolve it, so `default` names the same project on
 	// PUT as on GET — the caller's own.
 	resolved, apiErr := common.QuotaTargetProject(c, svc.pool)
@@ -252,11 +250,6 @@ func (svc *Service) UpdateQuotaSet(c *gin.Context) {
 
 // DeleteQuotaSet resets quotas to defaults for a project
 func (svc *Service) DeleteQuotaSet(c *gin.Context) {
-	// Admin-only, matching UpdateQuotaSet and upstream Cinder (SPEC-020 FR-020).
-	if !common.RequireAdmin(c, "cinder:DeleteQuotaSet") {
-		return
-	}
-
 	// Same target resolution as the reads and UpdateQuotaSet.
 	targetProjectID, apiErr := common.QuotaTargetProject(c, svc.pool)
 	if apiErr != nil {
@@ -397,10 +390,8 @@ func withCinderQuota(ctx context.Context, pool database.DB, projectID string, wa
 			if err := lockCinderQuota(ctx, tx, projectID); err != nil {
 				return err
 			}
-			for _, w := range want {
-				if err := checkLockedCinderQuota(ctx, tx, projectID, w.resource, w.amount); err != nil {
-					return err
-				}
+			if err := checkLockedCinderQuota(ctx, tx, projectID, want); err != nil {
+				return err
 			}
 		}
 		return write(tx)
@@ -422,33 +413,104 @@ func lockCinderQuota(ctx context.Context, tx database.Tx, projectID string) erro
 	return nil
 }
 
-// checkLockedCinderQuota compares usage against the limit inside a transaction whose
+// checkLockedCinderQuota compares usage against the limits inside a transaction whose
 // caller already holds the project's lock.
 //
 // Exported within the package so a caller can hold the lock across the check AND the write
 // it authorises. A check that commits before the write releases the lock between them, and
 // two concurrent requests then both pass — which is not a theoretical window: two
 // goroutines find it every time.
-func checkLockedCinderQuota(ctx context.Context, tx database.Tx, projectID, resource string, amount int) error {
-	if projectID == "" || amount <= 0 {
-		return nil
-	}
-	limit, err := lockedCinderLimit(ctx, tx, projectID, resource)
+//
+// First the overflow, as Gazpacho's quota_reserve (db/sqlalchemy/api.py:1712-1735): a resource the
+// request adds to whose usage would pass quotaUsageMax, the most its INTEGER usage columns hold, is
+// refused whatever its limit, unlimited included, and before any limit; every such resource is
+// named. Then each limit, in want's order.
+//
+// Both compare without adding (amount > bound − usage), so no amount wraps the sum negative.
+func checkLockedCinderQuota(ctx context.Context, tx database.Tx, projectID string, want []quotaWant) error {
+	usage, err := overflowsOf(ctx, tx, projectID, want)
 	if err != nil {
 		return err
 	}
-	// A negative limit is upstream's spelling for "unlimited".
-	if limit < 0 {
-		return nil
-	}
-	usage, err := cinderResourceUsage(ctx, tx, projectID, resource)
-	if err != nil {
-		return err
-	}
-	if usage+amount > limit {
-		return &QuotaExceededError{Resource: resource, Limit: limit, Usage: usage, Requested: amount}
+	for i, w := range want {
+		if w.amount <= 0 {
+			continue
+		}
+		limit, err := lockedCinderLimit(ctx, tx, projectID, w.resource)
+		if err != nil {
+			return err
+		}
+		// A negative limit is upstream's spelling for "unlimited".
+		if limit >= 0 && w.amount > limit-usage[i] {
+			return &QuotaExceededError{Resource: w.resource, Limit: limit, Usage: usage[i], Requested: w.amount}
+		}
 	}
 	return nil
+}
+
+// overflowsOf reads the usage of each resource want adds to, indexed as want, and refuses with a
+// quotaOverflowError, naming every such resource sorted, when the request would push any past
+// quotaUsageMax.
+func overflowsOf(ctx context.Context, tx database.Tx, projectID string, want []quotaWant) ([]int, error) {
+	usage := make([]int, len(want))
+	var overflows []quotaOverflow
+	for i, w := range want {
+		if w.amount <= 0 {
+			continue
+		}
+		var err error
+		if usage[i], err = cinderResourceUsage(ctx, tx, projectID, w.resource); err != nil {
+			return nil, err
+		}
+		if w.amount > quotaUsageMax-usage[i] {
+			overflows = append(overflows, quotaOverflow{w.resource, w.amount, usage[i]})
+		}
+	}
+	if len(overflows) > 0 {
+		slices.SortFunc(overflows, func(a, b quotaOverflow) int { return strings.Compare(a.resource, b.resource) })
+		return nil, &quotaOverflowError{overflows}
+	}
+	return usage, nil
+}
+
+// quotaUsageMax is upstream's _MAX_INT (db/sqlalchemy/api.py:1715), the most usage quota tracking
+// holds.
+const quotaUsageMax = math.MaxInt32
+
+// quotaOverflow is one resource a request would push past quotaUsageMax: what it asked for and what
+// was in use.
+type quotaOverflow struct {
+	resource        string
+	requested, used int
+}
+
+// quotaOverflowError is Gazpacho's QuotaUsageOverflow (exception.py:660-663): the request would push
+// the usage of resources, sorted by name, past quotaUsageMax.
+type quotaOverflowError struct{ overflows []quotaOverflow }
+
+// resources names the overflowing resources, sorted.
+func (e *quotaOverflowError) resources() []string {
+	names := make([]string, len(e.overflows))
+	for i, o := range e.overflows {
+		names[i] = o.resource
+	}
+	return names
+}
+
+// Error is upstream's message, the resources as Python writes a list of str.
+func (e *quotaOverflowError) Error() string {
+	return fmt.Sprintf("Quota usage would overflow for resources: [%s]. "+
+		"The requested operation would exceed the maximum allowed value (%d) for quota tracking.",
+		common.PythonReprs(e.resources()), quotaUsageMax)
+}
+
+// QuotaResource names the first overflowing resource, so compute answers a boot volume's overflow as
+// the quota refusal it is (see QuotaExceededError.QuotaResource).
+func (e *quotaOverflowError) QuotaResource() string { return e.overflows[0].resource }
+
+// QuotaUsage reports the first overflowing resource's numbers, quotaUsageMax as its limit.
+func (e *quotaOverflowError) QuotaUsage() (requested, used, limit int) {
+	return e.overflows[0].requested, e.overflows[0].used, quotaUsageMax
 }
 
 // lockedCinderLimit reads the configured limit for one resource inside the transaction,
@@ -505,7 +567,8 @@ func cinderResourceUsage(ctx context.Context, tx database.Tx, projectID, resourc
 }
 
 // checkPerVolumeCeiling refuses a single request larger than per_volume_gigabytes,
-// independently of what the project's total allowance permits (FR-024).
+// independently of what the project's total allowance permits (FR-024), with upstream's
+// VolumeSizeExceedsLimit.
 func checkPerVolumeCeiling(ctx context.Context, pool database.DB, projectID string, sizeGB int) error {
 	if projectID == "" || sizeGB <= 0 {
 		return nil
@@ -519,9 +582,28 @@ func checkPerVolumeCeiling(ctx context.Context, pool database.DB, projectID stri
 		return nil
 	}
 	if sizeGB > ceiling {
-		return &QuotaExceededError{Resource: "per_volume_gigabytes", Limit: ceiling, Usage: 0, Requested: sizeGB}
+		return &volumeSizeExceedsLimitError{size: sizeGB, limit: ceiling}
 	}
 	return nil
+}
+
+// volumeSizeExceedsLimitError is upstream's VolumeSizeExceedsLimit (exception.py:632-634): one volume
+// larger than per_volume_gigabytes, which upstream refuses with it on create, extend and transfer
+// accept alike (volume/flows/api/create_volume.py, volume/api.py _extend, transfer/api.py accept).
+type volumeSizeExceedsLimitError struct{ size, limit int }
+
+// Error is upstream's message.
+func (e *volumeSizeExceedsLimitError) Error() string {
+	return fmt.Sprintf("Requested volume size %dG is larger than maximum allowed limit %dG.", e.size, e.limit)
+}
+
+// QuotaResource names per_volume_gigabytes, so compute answers a boot volume past the ceiling as the
+// quota refusal it is (see QuotaExceededError.QuotaResource).
+func (e *volumeSizeExceedsLimitError) QuotaResource() string { return "per_volume_gigabytes" }
+
+// QuotaUsage reports the volume's size and the ceiling; a ceiling has no usage.
+func (e *volumeSizeExceedsLimitError) QuotaUsage() (requested, used, limit int) {
+	return e.size, 0, e.limit
 }
 
 // withVolumeQuota is withCinderQuota for the routes that add ONE volume of a given size and
@@ -548,7 +630,8 @@ func withVolumeQuota(ctx context.Context, pool database.DB, projectID string, si
 }
 
 // sendQuotaError maps a quota refusal to the 413 / overLimit answer stock clients already
-// understand, and records the denial.
+// understand, with upstream's Retry-After: 0 (every QuotaError's header, exception.py:614-618), and
+// records the denial.
 //
 // The denial is the one refusal in this feature that IS logged (FR-029a): a project hitting
 // its ceiling is actionable by whoever configured the ceiling, and it is invisible to them
@@ -558,18 +641,36 @@ func withVolumeQuota(ctx context.Context, pool database.DB, projectID string, si
 //
 // Returns true when err was a quota refusal and a response has been sent.
 func sendQuotaError(c *gin.Context, err error) bool {
-	var qe *QuotaExceededError
-	if !errors.As(err, &qe) {
+	var (
+		qe       *QuotaExceededError
+		overflow *quotaOverflowError
+		tooLarge *volumeSizeExceedsLimitError
+		answer   *common.OpenStackError
+	)
+	denied := func() *zerolog.Event {
+		return log.Warn().Str("event", "quota_denied").Str("project_id", c.GetString("project_id"))
+	}
+	switch {
+	case errors.As(err, &qe):
+		denied().Str("resource", qe.Resource).Int("limit", qe.Limit).Int("in_use", qe.Usage).Int("requested", qe.Requested).
+			Msg("block-storage quota denied")
+		answer = common.NewQuotaExceededError(qe.Resource)
+	case errors.As(err, &overflow):
+		denied().Strs("resources", overflow.resources()).Msg("block-storage quota denied")
+		answer = overLimit(overflow.Error())
+	case errors.As(err, &tooLarge):
+		denied().Str("resource", tooLarge.QuotaResource()).Int("limit", tooLarge.limit).Int("requested", tooLarge.size).
+			Msg("block-storage quota denied")
+		answer = overLimit(tooLarge.Error())
+	default:
 		return false
 	}
-	log.Warn().
-		Str("event", "quota_denied").
-		Str("project_id", c.GetString("project_id")).
-		Str("resource", qe.Resource).
-		Int("limit", qe.Limit).
-		Int("in_use", qe.Usage).
-		Int("requested", qe.Requested).
-		Msg("block-storage quota denied")
-	common.SendError(c, common.NewQuotaExceededError(qe.Resource))
+	c.Header("Retry-After", "0")
+	common.SendError(c, answer)
 	return true
+}
+
+// overLimit is a QuotaError of upstream's whose message is its own sentence: 413 overLimit.
+func overLimit(message string) *common.OpenStackError {
+	return &common.OpenStackError{StatusCode: http.StatusRequestEntityTooLarge, Code: "overLimit", Message: message}
 }

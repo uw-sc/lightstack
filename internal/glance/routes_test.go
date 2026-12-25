@@ -36,13 +36,13 @@ func TestOldPathsAnswerAsUpstream(t *testing.T) {
 				code         int
 				allow        []string
 			}{
-				{http.MethodGet, "/cache/images", http.StatusMethodNotAllowed, []string{"DELETE", "PUT"}},
-				{http.MethodPut, "/cache/images/" + id, http.StatusNotFound, nil},
-				{http.MethodDelete, "/cache/images/" + id, http.StatusNotFound, nil},
-				{http.MethodGet, "/stores", http.StatusNotFound, nil},
-				{http.MethodGet, "/stores/info", http.StatusNotFound, nil},
-				{http.MethodGet, "/images/" + id + "/import", http.StatusMethodNotAllowed, []string{"POST"}},
-				{http.MethodPost, "/images/" + id + "/stage", http.StatusMethodNotAllowed, []string{"PUT"}},
+				{http.MethodGet, "/v2/cache/images", http.StatusMethodNotAllowed, []string{"DELETE", "PUT"}},
+				{http.MethodPut, "/v2/cache/images/" + id, http.StatusNotFound, nil},
+				{http.MethodDelete, "/v2/cache/images/" + id, http.StatusNotFound, nil},
+				{http.MethodGet, "/v2/stores", http.StatusNotFound, nil},
+				{http.MethodGet, "/v2/stores/info", http.StatusNotFound, nil},
+				{http.MethodGet, "/v2/images/" + id + "/import", http.StatusMethodNotAllowed, []string{"POST"}},
+				{http.MethodPost, "/v2/images/" + id + "/stage", http.StatusMethodNotAllowed, []string{"PUT"}},
 			} {
 				w := httptest.NewRecorder()
 				r.ServeHTTP(w, httptest.NewRequest(tc.method, tc.path, nil))
@@ -67,9 +67,9 @@ func TestUpstreamPathsAreRouted(t *testing.T) {
 				routed[ri.Method+" "+ri.Path] = true
 			}
 			for _, want := range []string{
-				"GET /info/import", "GET /info/stores", "GET /info/stores/detail",
-				"GET /cache", "DELETE /cache", "PUT /cache/:id", "DELETE /cache/:id",
-				"PUT /images/:id/stage",
+				"GET /v2/info/import", "GET /v2/info/stores", "GET /v2/info/stores/detail",
+				"GET /v2/cache", "DELETE /v2/cache", "PUT /v2/cache/:id", "DELETE /v2/cache/:id",
+				"PUT /v2/images/:id/stage",
 			} {
 				if !routed[want] {
 					t.Errorf("%s is not routed", want)

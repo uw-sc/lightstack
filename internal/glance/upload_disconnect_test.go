@@ -74,7 +74,7 @@ func TestUploadDisconnect(t *testing.T) {
 				}
 				for label, cut := range cuts {
 					id := importImage(t, "queued", "raw", "bare")
-					w := sendCut(r, http.MethodPut, "/images/"+id+"/file", cut)
+					w := sendCut(r, http.MethodPut, "/v2/images/"+id+"/file", cut)
 					if w.Code != wantFile || (wantFile == http.StatusBadRequest && !strings.Contains(w.Body.String(), wantStage)) {
 						t.Errorf("%s: cut upload = %d %s; want %d", label, w.Code, w.Body.String(), wantFile)
 					}
@@ -91,7 +91,7 @@ func TestUploadDisconnect(t *testing.T) {
 							}
 						}
 					}
-					if code, body := doReqBody(r, http.MethodPut, "/images/"+id+"/file", "abc", memberHdr()); code != http.StatusNoContent {
+					if code, body := doReqBody(r, http.MethodPut, "/v2/images/"+id+"/file", "abc", memberHdr()); code != http.StatusNoContent {
 						t.Errorf("%s: retry = %d %s; want 204", label, code, body)
 					}
 					if status, _, _ := claimOf(t, id); status != "active" {
@@ -99,7 +99,7 @@ func TestUploadDisconnect(t *testing.T) {
 					}
 
 					staged := importImage(t, "queued", "raw", "bare")
-					w = sendCut(r, http.MethodPut, "/images/"+staged+"/stage", cut)
+					w = sendCut(r, http.MethodPut, "/v2/images/"+staged+"/stage", cut)
 					if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), wantStage) {
 						t.Errorf("%s: cut stage = %d %s; want 400 %q", label, w.Code, w.Body.String(), wantStage)
 					}
@@ -110,7 +110,7 @@ func TestUploadDisconnect(t *testing.T) {
 
 				svc.uploadCap = 2
 				id := importImage(t, "queued", "raw", "bare")
-				if code, _ := doReqBody(r, http.MethodPut, "/images/"+id+"/file", "too long", memberHdr()); code != http.StatusRequestEntityTooLarge {
+				if code, _ := doReqBody(r, http.MethodPut, "/v2/images/"+id+"/file", "too long", memberHdr()); code != http.StatusRequestEntityTooLarge {
 					t.Errorf("over the cap = %d; want 413", code)
 				}
 			})

@@ -7,12 +7,14 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"github.com/cobaltcore-dev/lightstack/internal/common"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 
 	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
 )
 
 // The s3tokens/ec2tokens endpoints must fail closed for disabled identities,
@@ -105,9 +107,16 @@ func signedS3TokensBody(access, secret string) string {
 
 func postS3Tokens(t *testing.T, body string) *httptest.ResponseRecorder {
 	t.Helper()
+	return postSignedTokens(t, "/v3/s3tokens", body)
+}
+
+// postSignedTokens posts body to path, /v3/s3tokens or /v3/ec2tokens, as RGW does.
+func postSignedTokens(t *testing.T, path, body string) *httptest.ResponseRecorder {
+	t.Helper()
 	r := newRGWCompatRouter(false)
-	req := httptest.NewRequest(http.MethodPost, "/v3/s3tokens", strings.NewReader(body))
+	req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Test-Roles", common.RoleService) // RGW's own token (identity:s3tokens_validate)
 	w := httptest.NewRecorder()
 	r.ServeHTTP(w, req)
 	return w
@@ -167,6 +176,33 @@ func TestS3TokensDisabledProjectDenied(t *testing.T) {
 		t.Fatalf("disable project: %v", err)
 	}
 	assertMaskedS3Denial(t, postS3Tokens(t, signedS3TokensBody(access, secret)))
+}
+
+// TestS3TokensDisabledProjectDomainDenied: a project whose domain is disabled after the credential
+// was minted fails closed on both endpoints, as the token-issue paths refuse it (readProjectScope).
+func TestS3TokensDisabledProjectDomainDenied(t *testing.T) {
+	requireDB(t)
+	access, secret := seedS3DisabledIdentity(t)
+	domainID := uuid.NewString()
+	cleanupIdentityRow(t, "domains", domainID)
+	mustExecIdentity(t, `INSERT INTO domains (id, name, description, enabled) VALUES ($1, $2, '', true)`,
+		domainID, "s3-domain-"+domainID[:8])
+	mustExecIdentity(t, "UPDATE projects SET domain_id = $1 WHERE id = $2", domainID, s3DisabledProjectID)
+	t.Cleanup(func() {
+		testPool.Exec(context.Background(), "UPDATE projects SET domain_id = $1 WHERE id = $2", //nolint:errcheck // best-effort cleanup
+			defaultDomainID, s3DisabledProjectID)
+	})
+	paths := []string{"/v3/s3tokens", "/v3/ec2tokens"}
+	for _, path := range paths {
+		if w := postSignedTokens(t, path, signedS3TokensBody(access, secret)); w.Code != http.StatusOK {
+			t.Fatalf("%s, domain enabled: status = %d body=%s, want 200", path, w.Code, w.Body.String())
+		}
+	}
+
+	mustExecIdentity(t, "UPDATE domains SET enabled = false WHERE id = $1", domainID)
+	for _, path := range paths {
+		assertMaskedS3Denial(t, postSignedTokens(t, path, signedS3TokensBody(access, secret)))
+	}
 }
 
 func TestS3TokensRevokedProjectRoleDenied(t *testing.T) {

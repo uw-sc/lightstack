@@ -40,6 +40,9 @@ type adminWrite struct {
 var (
 	adminHdr  = map[string]string{"X-Test-Project": seededProjectID, "X-Test-Roles": "admin"}
 	memberHdr = map[string]string{"X-Test-Project": seededProjectID, "X-Test-Roles": "member"}
+	// managerHdr is the non-administrator who passes every persona these writes need (the QoS and
+	// metering writes are the manager's, SPEC-039), so their 404 is the project lock, not a role.
+	managerHdr = map[string]string{"X-Test-Project": seededProjectID, "X-Test-Roles": "manager"}
 )
 
 func put(path, body string) adminRequest  { return adminRequest{http.MethodPut, path, body} }
@@ -352,8 +355,8 @@ func TestAdministratorWritesEveryProject(t *testing.T) {
 		t.Run(w.name, func(t *testing.T) {
 			theirs := seedProjectResources(t, other, external)
 			req := w.request(t, r, own, theirs)
-			if code, body := doJSONReq(r, req.method, req.path, req.body, memberHdr); code != http.StatusNotFound {
-				t.Fatalf("member: %s %s: code=%d body=%s; want 404 (lock)", req.method, req.path, code, body)
+			if code, body := doJSONReq(r, req.method, req.path, req.body, managerHdr); code != http.StatusNotFound {
+				t.Fatalf("manager: %s %s: code=%d body=%s; want 404 (lock)", req.method, req.path, code, body)
 			}
 			code, body := doJSONReq(r, req.method, req.path, req.body, adminHdr)
 			if code != w.want {
@@ -451,7 +454,10 @@ func TestAdministratorCreatesForANamedProject(t *testing.T) {
 			if code, resp := doJSONReq(r, http.MethodPost, c.path, body(t, c, other), memberHdr); code != http.StatusBadRequest {
 				t.Errorf("member naming another project: code=%d body=%s; want 400", code, resp)
 			}
-			for _, tc := range []struct{ named, want string }{{other, other}, {"", seededProjectID}} {
+			// Every form uuid.Parse takes names the project and is stored canonical: PostgreSQL's uuid
+			// input refuses the urn form, SQLite matches only the canonical text (SRC-33).
+			for _, tc := range []struct{ named, want string }{{other, other}, {"", seededProjectID},
+				{"urn:uuid:" + other, other}, {"{" + strings.ToUpper(other) + "}", other}, {strings.ReplaceAll(other, "-", ""), other}} {
 				code, resp := doJSONReq(r, http.MethodPost, c.path, body(t, c, tc.named), adminHdr)
 				if code != http.StatusCreated {
 					t.Fatalf("administrator naming %q: code=%d body=%s; want 201", tc.named, code, resp)

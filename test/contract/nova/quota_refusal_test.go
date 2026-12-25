@@ -22,25 +22,23 @@ import (
 // quota would refuse the creates of tests running alongside.
 func TestNovaServerCreateOverQuotaIs403_Contract(t *testing.T) {
 	skipIfLightstackNotRunning(t)
-	adminProvider, _ := setupAdminClient(t)
-	member, projectID := freshProjectMember(t, adminProvider)
+	adminProvider, admin := setupAdminClient(t)
+	member := contract.CallerClientsOn(t, contract.NewProject(t), "member")
+	projectID := member.ProjectID
+	// The project's deletion leaves its quota rows (SPEC-035): the test removes its own.
+	t.Cleanup(func() { _ = quotasets.Delete(admin, projectID).Err })
 
-	admin, err := openstack.NewComputeV2(adminProvider, gophercloud.EndpointOpts{})
-	require.NoError(t, err)
 	detail, err := quotasets.GetDetail(admin, projectID).Extract()
 	require.NoError(t, err, "reading the project's quota")
 	used := detail.Instances.InUse
 	_, err = quotasets.Update(admin, projectID, quotasets.UpdateOpts{Instances: &used}).Extract()
 	require.NoError(t, err, "setting the instances quota to the project's usage")
-	// Deleting the project at the end takes its quota with it.
 
-	compute, err := openstack.NewComputeV2(member, gophercloud.EndpointOpts{})
-	require.NoError(t, err)
-	server, err := servers.Create(compute, servers.CreateOpts{
+	server, err := servers.Create(member.Compute, servers.CreateOpts{
 		Name: "spec028-over-quota", FlavorRef: "m1.small", ImageRef: publicTestImage(t, adminProvider),
 	}).Extract()
 	if err == nil {
-		_ = servers.Delete(compute, server.ID).ExtractErr()
+		_ = servers.Delete(member.Compute, server.ID).ExtractErr()
 		t.Fatalf("a server was created over the instance quota")
 	}
 	var unexpected gophercloud.ErrUnexpectedResponseCode

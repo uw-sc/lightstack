@@ -125,13 +125,15 @@ func TestImageShowFollowsGlanceVisibility(t *testing.T) {
 	f := newGlanceVisibilityFixture(t)
 	r := newGlanceTestRouter(t)
 
+	// The lookup also finds the ownerless private image, but get_image binds to its owner and its
+	// visibility, so it hides it from all but the administrator (SPEC-039).
 	visible := map[string]bool{
 		"own-private": true, "own-community": true, "own-queued": true,
-		"foreign-public": true, "foreign-community": true, "ownerless": true,
+		"foreign-public": true, "foreign-community": true,
 		"shared-accepted": true, "shared-pending": true, "shared-rejected": true,
 	}
 	for name, id := range f.ids {
-		code, body := doReq(r, http.MethodGet, "/images/"+id, hdr(f.caller, "member"))
+		code, body := doReq(r, http.MethodGet, "/v2/images/"+id, hdr(f.caller, "member"))
 		want := http.StatusNotFound
 		if visible[name] {
 			want = http.StatusOK
@@ -139,7 +141,7 @@ func TestImageShowFollowsGlanceVisibility(t *testing.T) {
 		if code != want {
 			t.Errorf("show %s as a member = %d %s; want %d", name, code, body, want)
 		}
-		if code, body := doReq(r, http.MethodGet, "/images/"+id, hdr(f.caller, "admin")); code != http.StatusOK {
+		if code, body := doReq(r, http.MethodGet, "/v2/images/"+id, hdr(f.caller, "admin")); code != http.StatusOK {
 			t.Errorf("show %s as an administrator = %d %s; want 200", name, code, body)
 		}
 	}
@@ -167,7 +169,7 @@ func TestImageListFollowsGlanceVisibility(t *testing.T) {
 		{"", "admin", sorted("own-private", "own-community", "own-queued", "foreign-private", "foreign-public",
 			"ownerless", "shared-accepted", "shared-pending", "shared-rejected", "shared-elsewhere", "private-stray-member")},
 	} {
-		code, body := doReq(r, http.MethodGet, "/images?"+tc.query, hdr(f.caller, tc.roles))
+		code, body := doReq(r, http.MethodGet, "/v2/images?"+tc.query, hdr(f.caller, tc.roles))
 		if code != http.StatusOK {
 			t.Fatalf("list ?%s as %s = %d %s", tc.query, tc.roles, code, body)
 		}
@@ -180,7 +182,7 @@ func TestImageListFollowsGlanceVisibility(t *testing.T) {
 		"visibility=everything": "Invalid visibility value: everything",
 		"member_status=maybe":   "Invalid status: maybe",
 	} {
-		code, body := doReq(r, http.MethodGet, "/images?"+query, hdr(f.caller, "member"))
+		code, body := doReq(r, http.MethodGet, "/v2/images?"+query, hdr(f.caller, "member"))
 		if code != http.StatusBadRequest || !strings.Contains(body, url.QueryEscape(want)) && !strings.Contains(body, want) {
 			t.Errorf("list ?%s = %d %s; want 400 %q", query, code, body, want)
 		}
@@ -195,7 +197,7 @@ func TestImageDownloadFollowsGlanceVisibility(t *testing.T) {
 
 	// An image with data, made through the API so the store holds it, then shared with
 	// the caller.
-	code, body := doReqBody(r, http.MethodPost, "/images",
+	code, body := doReqBody(r, http.MethodPost, "/v2/images",
 		`{"name":"gvis-download","disk_format":"raw","container_format":"bare"}`, hdr(f.owner, "member"))
 	if code != http.StatusCreated {
 		t.Fatalf("create = %d %s", code, body)
@@ -207,7 +209,7 @@ func TestImageDownloadFollowsGlanceVisibility(t *testing.T) {
 		t.Fatalf("no image id in %s (%v)", body, err)
 	}
 	f.ids["download"] = created.ID
-	upload := httptest.NewRequest(http.MethodPut, "/images/"+created.ID+"/file", strings.NewReader("image-bytes"))
+	upload := httptest.NewRequest(http.MethodPut, "/v2/images/"+created.ID+"/file", strings.NewReader("image-bytes"))
 	upload.Header.Set("Content-Type", "application/octet-stream")
 	for k, v := range hdr(f.owner, "member") {
 		upload.Header.Set(k, v)
@@ -226,10 +228,10 @@ func TestImageDownloadFollowsGlanceVisibility(t *testing.T) {
 	}
 
 	// The stub store hands back zeros of the uploaded length.
-	if code, body := doReq(r, http.MethodGet, "/images/"+created.ID+"/file", hdr(f.caller, "member")); code != http.StatusOK || len(body) != len("image-bytes") {
+	if code, body := doReq(r, http.MethodGet, "/v2/images/"+created.ID+"/file", hdr(f.caller, "member")); code != http.StatusOK || len(body) != len("image-bytes") {
 		t.Errorf("download as a member of the share = %d %q; want 200 with the image's %d bytes", code, body, len("image-bytes"))
 	}
-	if code, _ := doReq(r, http.MethodGet, "/images/"+created.ID+"/file", hdr(uuid.New().String(), "member")); code != http.StatusNotFound {
+	if code, _ := doReq(r, http.MethodGet, "/v2/images/"+created.ID+"/file", hdr(uuid.New().String(), "member")); code != http.StatusNotFound {
 		t.Errorf("download by a project it is not shared with = %d; want 404", code)
 	}
 }

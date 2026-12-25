@@ -47,18 +47,24 @@ func TestValidateTokenRejectsDisabledProjectDomain(t *testing.T) {
 			IssuedAt: jwt.NewNumericDate(time.Now()), ExpiresAt: jwt.NewNumericDate(time.Now().Add(time.Hour)),
 		},
 	})
+	// Identity's routes on this token's AuthService, an administrator calling them.
 	router := gin.New()
-	router.GET("/v3/auth/tokens", NewService(testPool, testRelease, auth).ValidateToken)
+	NewService(testPool, testRelease, auth).RegisterRoutes(&router.RouterGroup, ksPolicyAuth, passBody)
+	validate := map[string]string{
+		"X-Test-User": rgwCompatSeededAdminID, "X-Test-Project": projectID, "X-Test-Roles": "admin", "X-Subject-Token": token,
+	}
 	identityRouter := newIdentityTestRouter()
+	// want is what validating the token answers, as the auth middleware sees it; validate is
+	// GET /v3/auth/tokens' answer, for which a subject that does not validate is not found.
 	for _, tc := range []struct {
-		name    string
-		patch   string
-		enabled bool
-		want    int
+		name           string
+		patch          string
+		enabled        bool
+		want, validate int
 	}{
-		{"enabled", "", true, http.StatusOK},
-		{"disabled", `{"domain":{"enabled":false}}`, false, http.StatusUnauthorized},
-		{"re-enabled", `{"domain":{"enabled":true}}`, true, http.StatusOK},
+		{"enabled", "", true, http.StatusOK, http.StatusOK},
+		{"disabled", `{"domain":{"enabled":false}}`, false, http.StatusUnauthorized, http.StatusNotFound},
+		{"re-enabled", `{"domain":{"enabled":true}}`, true, http.StatusOK, http.StatusOK},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if tc.patch != "" {
@@ -84,8 +90,8 @@ func TestValidateTokenRejectsDisabledProjectDomain(t *testing.T) {
 					t.Errorf("validate disabled domain token: %v; want %d", err, tc.want)
 				}
 			}
-			if code, body := doReq(router, http.MethodGet, "/v3/auth/tokens", map[string]string{"X-Subject-Token": token}); code != tc.want {
-				t.Errorf("GET /v3/auth/tokens: %d %s; want %d", code, body, tc.want)
+			if code, body := doReq(router, http.MethodGet, "/v3/auth/tokens", validate); code != tc.validate {
+				t.Errorf("GET /v3/auth/tokens: %d %s; want %d", code, body, tc.validate)
 			}
 		})
 	}
@@ -105,6 +111,11 @@ func TestValidateTokenAllowsLegacyProjectWithoutDomain(t *testing.T) {
 	if _, err := testPool.Exec(t.Context(),
 		"INSERT INTO projects (id, name, domain_id, enabled) VALUES ($1, $2, NULL, NULL)",
 		projectID, "token-legacy-project-"+projectID[:8]); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := testPool.Exec(t.Context(),
+		"INSERT INTO role_assignments (user_id, project_id, role_id) VALUES ($1, $2, $3)",
+		rgwCompatSeededAdminID, projectID, rgwCompatMemberRoleID); err != nil {
 		t.Fatal(err)
 	}
 	auth := NewAuthService(testPool, rgwCompatTestSecret, time.Hour)

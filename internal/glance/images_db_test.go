@@ -79,18 +79,7 @@ func newGlanceTestRouterForService(t *testing.T, svc *Service) *gin.Engine {
 	// 405 with Allow, not gin.New()'s 404.
 	r.HandleMethodNotAllowed = true
 	r.NoMethod(middleware.MethodNotAllowedHandler())
-	r.Use(func(c *gin.Context) {
-		if p := c.GetHeader("X-Test-Project"); p != "" {
-			c.Set("project_id", p)
-		}
-		if userID := c.GetHeader("X-Test-User"); userID != "" {
-			c.Set("user_id", userID)
-		}
-		if roles := c.GetHeader("X-Test-Roles"); roles != "" {
-			c.Set("roles", strings.Split(roles, ","))
-		}
-	})
-	svc.RegisterRoutes(&r.RouterGroup)
+	svc.RegisterRoutes(&r.RouterGroup, glanceTestAuth)
 	return r
 }
 
@@ -146,7 +135,7 @@ func TestDeleteImageAuthz_DB(t *testing.T) {
 	r := newGlanceTestRouter(t)
 
 	// Non-owner, non-admin: can see the public image but may not delete it → 403, kept.
-	if code, body := doReq(r, http.MethodDelete, "/images/"+id, hdr("11111111-1111-1111-1111-111111111111", "member")); code != http.StatusForbidden {
+	if code, body := doReq(r, http.MethodDelete, "/v2/images/"+id, hdr("11111111-1111-1111-1111-111111111111", "member")); code != http.StatusForbidden {
 		t.Errorf("non-owner delete: code=%d body=%s; want 403", code, body)
 	}
 	if !imageExists(t, id) {
@@ -154,12 +143,12 @@ func TestDeleteImageAuthz_DB(t *testing.T) {
 	}
 
 	// Missing id → 404.
-	if code, body := doReq(r, http.MethodDelete, "/images/"+uuid.NewString(), hdr(seededProjectID, "member")); code != http.StatusNotFound {
+	if code, body := doReq(r, http.MethodDelete, "/v2/images/"+uuid.NewString(), hdr(seededProjectID, "member")); code != http.StatusNotFound {
 		t.Errorf("delete missing id: code=%d body=%s; want 404", code, body)
 	}
 
 	// Owner (no admin role) may delete → 204, row gone.
-	if code, body := doReq(r, http.MethodDelete, "/images/"+id, hdr(seededProjectID, "member")); code != http.StatusNoContent {
+	if code, body := doReq(r, http.MethodDelete, "/v2/images/"+id, hdr(seededProjectID, "member")); code != http.StatusNoContent {
 		t.Errorf("owner delete: code=%d body=%s; want 204", code, body)
 	}
 	if imageExists(t, id) {
@@ -187,10 +176,10 @@ func TestDeleteImageAdminBypass_DB(t *testing.T) {
 	const otherProject = "22222222-2222-2222-2222-222222222222"
 
 	// Same caller WITHOUT the admin role is refused — isolating the role as the variable.
-	if code, _ := doReq(r, http.MethodDelete, "/images/"+id, hdr(otherProject, "member")); code != http.StatusForbidden {
+	if code, _ := doReq(r, http.MethodDelete, "/v2/images/"+id, hdr(otherProject, "member")); code != http.StatusForbidden {
 		t.Fatalf("non-admin in another project: code=%d; want 403 (precondition)", code)
 	}
-	if code, body := doReq(r, http.MethodDelete, "/images/"+id, hdr(otherProject, "admin")); code != http.StatusNoContent {
+	if code, body := doReq(r, http.MethodDelete, "/v2/images/"+id, hdr(otherProject, "admin")); code != http.StatusNoContent {
 		t.Errorf("admin cross-project delete: code=%d body=%s; want 204", code, body)
 	}
 	if imageExists(t, id) {
@@ -231,7 +220,7 @@ func TestDeleteImageInUse_DB(t *testing.T) {
 		}
 		t.Cleanup(func() { testPool.Exec(ctx, "DELETE FROM instances WHERE id=$1", instID) })
 
-		if code, body := doReq(r, http.MethodDelete, "/images/"+imgID, owner); code != http.StatusConflict {
+		if code, body := doReq(r, http.MethodDelete, "/v2/images/"+imgID, owner); code != http.StatusConflict {
 			t.Errorf("delete image booted by an instance: code=%d body=%s; want 409", code, body)
 		}
 		if !imageExists(t, imgID) {
@@ -249,7 +238,7 @@ func TestDeleteImageInUse_DB(t *testing.T) {
 		}
 		t.Cleanup(func() { testPool.Exec(ctx, "DELETE FROM volumes WHERE id=$1", volID) })
 
-		if code, body := doReq(r, http.MethodDelete, "/images/"+imgID, owner); code != http.StatusConflict {
+		if code, body := doReq(r, http.MethodDelete, "/v2/images/"+imgID, owner); code != http.StatusConflict {
 			t.Errorf("delete image cloned to a volume: code=%d body=%s; want 409", code, body)
 		}
 		if !imageExists(t, imgID) {
@@ -269,9 +258,11 @@ func TestCreateImagePublicRetainsOwner_DB(t *testing.T) {
 	ctx := context.Background()
 	r := newGlanceTestRouter(t)
 
-	code, body := doReqBody(r, http.MethodPost, "/images",
+	// Publishing is the administrator's (publicize_image, SPEC-039); the image is still the
+	// project's, which the member's delete below proves.
+	code, body := doReqBody(r, http.MethodPost, "/v2/images",
 		`{"name":"dbimg-public","visibility":"public","disk_format":"qcow2","container_format":"bare"}`,
-		hdr(seededProjectID, "member"))
+		hdr(seededProjectID, "admin"))
 	if code != http.StatusCreated {
 		t.Fatalf("create public image: code=%d body=%s; want 201", code, body)
 	}
@@ -295,9 +286,9 @@ func TestCreateImagePublicRetainsOwner_DB(t *testing.T) {
 		t.Fatalf("images.project_id=%+v; want %s — a public image must keep its owner", owner, seededProjectID)
 	}
 
-	// Ownership is what delete authorization reads, so verify the whole chain: the
-	// creator (no admin role) deletes their own public image.
-	if code, body := doReq(r, http.MethodDelete, "/images/"+created.ID, hdr(seededProjectID, "member")); code != http.StatusNoContent {
+	// Ownership is what delete authorization reads, so verify the whole chain: a member of
+	// the creating project (no admin role) deletes its public image.
+	if code, body := doReq(r, http.MethodDelete, "/v2/images/"+created.ID, hdr(seededProjectID, "member")); code != http.StatusNoContent {
 		t.Errorf("owner delete: code=%d body=%s; want 204", code, body)
 	}
 	if imageExists(t, created.ID) {

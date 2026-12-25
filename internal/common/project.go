@@ -11,6 +11,16 @@ import (
 	"github.com/rs/zerolog/log"
 )
 
+// CallerProjectKey holds the project of the authenticated CALLER, as distinct from "project_id",
+// which handlers may rebind to the project being acted upon. The auth middleware sets it; the
+// logging middleware and the policy check (policy.go) read it.
+const CallerProjectKey = "caller_project_id"
+
+// CallerDomainKey holds the domain of the caller's project, which the token validation's liveness
+// check produces and the auth middleware sets (SPEC-039 R3). The policy check (policy.go, callerOf)
+// reads it for Identity's domain-bound rules; an unscoped token leaves it empty.
+const CallerDomainKey = "caller_domain_id"
+
 // ResolveProjectRef resolves a project reference to the id of an existing project.
 // It is the single shared implementation for every service that accepts a project in
 // a URL path — Nova's and Cinder's `os-quota-sets/{id}`, Neutron's `quotas/{id}` —
@@ -60,47 +70,42 @@ func ResolveProjectRef(ctx context.Context, pool database.DB, ref string) (strin
 
 // QuotaTargetProject resolves which project a quota request acts on — reads and writes
 // alike — from the `:id` path parameter the quota routes of all three services use:
-// Nova's `os-quota-sets/:id`, Cinder's `quota-sets/:id`, Neutron's `quotas/:id`. A write
+// Nova's `os-quota-sets/:id`, Cinder's `os-quota-sets/:id`, Neutron's `quotas/:id`. A write
 // that resolved its target any other way would let `default` name one project on GET
 // and another on PUT.
 //
-// A caller holding the `admin` role may address any project, by UUID or by name.
-// Everyone else may address only their own project. An explicit id naming another
-// project is a 403, as upstream's quota policies give it: Nova's
-// PROJECT_READER_OR_ADMIN, Cinder's SYSTEM_READER_OR_PROJECT_READER and Neutron's
-// get_quota. The refusal comes before any lookup, so it says nothing about whether the
-// project exists (SPEC-020 FR-002a, Constitution Art. V). The id is compared as a UUID,
-// so the dash-free form that keystone.rgw_compat_tenant_ids puts in token payloads still
-// names the caller's own project. The bare and `default` forms always mean "my project".
-// `default` is Lightstack's own alias for the caller's project (upstream has none), which
-// is why this helper is named for quotas rather than presented as a general
-// path-parameter resolver.
+// This helper refuses no one: who may name which project is decided before it is called, so a
+// refusal says nothing about whether the project exists (SPEC-020 FR-002a, Constitution Art. V).
+// Nova's and Cinder's quota routes check their rule before the handler on the path's project
+// (PathProjectTarget); Neutron's handler checks get_quota itself (neutron's quotaTarget). The
+// caller's own project (IsOwnQuotaTarget) resolves without a lookup; any other reference — a
+// UUID or a project name — is looked up, a not-found error when no such project exists
+// (SC-007a) and an internal error when the lookup itself fails.
 //
-// Returns a not-found error when an admin names a project that does not exist, so the
-// caller answers 404 (SC-007a), and an internal error when the lookup itself fails.
-//
-// It also returns a not-found error for an **unscoped** token. Keystone issues those (a token request
-// with no project carries no project and no roles), and the fall-back branch would then
-// hand the caller's empty project id to a `uuid`-typed column — "invalid input syntax for
-// type uuid", surfacing as a 500 on what is really a malformed request.
-//
-// pool is the calling service's pool. Only the admin branch queries it; every other
-// branch resolves from the request alone.
+// An **unscoped** token gets a not-found error. Keystone issues those (a token request
+// with no project carries no project and no roles), and its empty project id would reach
+// a `uuid`-typed column — "invalid input syntax for type uuid", surfacing as a 500 on what
+// is really a malformed request.
 func QuotaTargetProject(c *gin.Context, pool database.DB) (string, *OpenStackError) {
 	requested := c.Param("id")
 	caller := c.GetString("project_id")
 	switch {
-	case requested == "" || requested == "default":
-		// the caller's own project, below
-	case HasRole(c, RoleAdmin):
-		return ResolveProjectRef(c.Request.Context(), pool, requested)
-	case caller != "" && !sameProjectID(requested, caller):
-		return "", NewForbiddenError("Policy doesn't allow reading another project's quota. Admin role required.")
-	}
-	if caller == "" {
+	case caller == "":
 		return "", NewNotFoundError("project")
+	case IsOwnQuotaTarget(c):
+		return caller, nil
 	}
-	return caller, nil
+	return ResolveProjectRef(c.Request.Context(), pool, requested)
+}
+
+// IsOwnQuotaTarget reports whether a quota request's `:id` names the caller's own project: absent,
+// `default` — Lightstack's own alias for the caller's project (upstream has none), which is why
+// this is named for quotas rather than presented as a general path-parameter test — or the
+// caller's id, dashed or dash-free (the form keystone.rgw_compat_tenant_ids puts in token
+// payloads).
+func IsOwnQuotaTarget(c *gin.Context) bool {
+	requested := c.Param("id")
+	return requested == "" || requested == "default" || SameProjectID(requested, c.GetString("project_id"))
 }
 
 // TargetProjectAllowGone is QuotaTargetProject for a request about what a project leaves behind
@@ -117,10 +122,10 @@ func TargetProjectAllowGone(c *gin.Context, pool database.DB) (string, *OpenStac
 	return QuotaTargetProject(c, pool)
 }
 
-// sameProjectID reports whether a and b name the same project. They are compared as UUIDs,
+// SameProjectID reports whether a and b name the same project. They are compared as UUIDs,
 // so the dashed and dash-free forms of one id match; anything that is not a UUID must be
 // equal as given.
-func sameProjectID(a, b string) bool {
+func SameProjectID(a, b string) bool {
 	ua, errA := uuid.Parse(a)
 	ub, errB := uuid.Parse(b)
 	if errA != nil || errB != nil {

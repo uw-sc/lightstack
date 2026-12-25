@@ -190,7 +190,7 @@ func nonEmpty(values []string) []string {
 // A boolean or an integer that does not parse answers 400 InvalidInput, as upstream's converters do.
 func securityGroupListFilter(c *gin.Context) (*common.SQLFilter, *common.OpenStackError) {
 	f := &common.SQLFilter{}
-	projectScope(c, f, "project_id", ownedBy("project_id"))
+	projectScope(c, f, "project_id", ruleGetSecurityGroup, ownedBy("project_id"))
 	if refusal := filterByColumns(c, f, columnFilter{param: "id", column: "id"}, columnFilter{param: "name", column: "name"},
 		columnFilter{param: "description", column: "description"}); refusal != nil {
 		return nil, refusal

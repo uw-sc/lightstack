@@ -25,14 +25,24 @@ func (svc *Service) ensureDefaultOf(ctx context.Context, projectID string) error
 	return err
 }
 
-// listedProject is the project a group or rule listing concerns, upstream's: the first one an
-// administrator names (project_id, else tenant_id), else the caller's.
+// ensureListedDefault ensures the default group of the project a group or rule listing concerns
+// (listedProject) when the caller passes create_default_security_group on it, as upstream's
+// get_security_groups and get_security_group_rules do (securitygroups_db.py
+// _ensure_default_security_group): an administrator or a service for any project, a reader for their own.
+func (svc *Service) ensureListedDefault(c *gin.Context) error {
+	project := listedProject(c)
+	if !networkEnforcer.Allowed(c, ruleCreateDefaultSecurityGroup, targetOf(project)) {
+		return nil
+	}
+	return svc.ensureDefaultOf(c.Request.Context(), project)
+}
+
+// listedProject is the project a group or rule listing concerns, upstream's: the first one the query
+// names (project_id, else tenant_id), else the caller's.
 func listedProject(c *gin.Context) string {
-	if isAdmin(c) {
-		for _, key := range []string{"project_id", "tenant_id"} {
-			if named := nonEmpty(c.QueryArray(key)); len(named) > 0 {
-				return named[0]
-			}
+	for _, key := range []string{"project_id", "tenant_id"} {
+		if named := nonEmpty(c.QueryArray(key)); len(named) > 0 {
+			return named[0]
 		}
 	}
 	return c.GetString("project_id")

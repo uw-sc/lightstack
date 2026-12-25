@@ -11,14 +11,14 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// TestCinderGetQuotaSet_Contract tests GET /v3/:project/quota-sets/:id
+// TestCinderGetQuotaSet_Contract tests GET /v3/:project/os-quota-sets/:id
 func TestCinderGetQuotaSet_Contract(t *testing.T) {
 	skipIfLightstackNotRunning(t)
 
 	client := setupCinderClient(t)
 
 	// Use "default" project for quota lookup
-	url := client.ServiceURL("quota-sets", "default")
+	url := client.ServiceURL("os-quota-sets", "default")
 	req, err := http.NewRequest("GET", url, nil)
 	require.NoError(t, err)
 
@@ -43,7 +43,7 @@ func TestCinderGetQuotaSet_Contract(t *testing.T) {
 	assert.NotNil(t, result.QuotaSet["gigabytes"])
 }
 
-// TestCinderUpdateQuotaSet_Contract tests PUT /v3/:project/quota-sets/:id
+// TestCinderUpdateQuotaSet_Contract tests PUT /v3/:project/os-quota-sets/:id
 func TestCinderUpdateQuotaSet_Contract(t *testing.T) {
 	skipIfLightstackNotRunning(t)
 
@@ -59,7 +59,7 @@ func TestCinderUpdateQuotaSet_Contract(t *testing.T) {
 	body, _ := json.Marshal(payload)
 	// Use project UUID directly instead of name to avoid resolution issues
 	projectID := "00000000-0000-0000-0000-000000000002"
-	url := client.Endpoint + "quota-sets/" + projectID
+	url := client.Endpoint + "os-quota-sets/" + projectID
 	t.Logf("PUT URL: %s", url)
 	req, err := http.NewRequest("PUT", url, bytes.NewReader(body))
 	require.NoError(t, err)
@@ -85,7 +85,7 @@ func TestCinderUpdateQuotaSet_Contract(t *testing.T) {
 	assert.Equal(t, float64(2000), result.QuotaSet["gigabytes"])
 }
 
-// TestCinderDeleteQuotaSet_Contract tests DELETE /v3/:project/quota-sets/:id
+// TestCinderDeleteQuotaSet_Contract tests DELETE /v3/:project/os-quota-sets/:id
 func TestCinderDeleteQuotaSet_Contract(t *testing.T) {
 	skipIfLightstackNotRunning(t)
 
@@ -98,14 +98,14 @@ func TestCinderDeleteQuotaSet_Contract(t *testing.T) {
 		},
 	}
 	body, _ := json.Marshal(payload)
-	putURL := client.ServiceURL("quota-sets", "default")
+	putURL := client.ServiceURL("os-quota-sets", "default")
 	putReq, _ := http.NewRequest("PUT", putURL, bytes.NewReader(body))
 	putReq.Header.Set("X-Auth-Token", client.TokenID)
 	putReq.Header.Set("Content-Type", "application/json")
 	http.DefaultClient.Do(putReq)
 
 	// Delete (reset to defaults)
-	url := client.ServiceURL("quota-sets", "default")
+	url := client.ServiceURL("os-quota-sets", "default")
 	req, err := http.NewRequest("DELETE", url, nil)
 	require.NoError(t, err)
 

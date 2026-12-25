@@ -23,10 +23,11 @@ func TestOperatorSurfacesAdminOnly(t *testing.T) {
 	member := map[string]string{"X-Test-Project": project, "X-Test-Roles": "member"}
 	admin := map[string]string{"X-Test-Project": project, "X-Test-Roles": "admin"}
 
+	// Snapshot manage looks its volume up before its rule (SPEC-039 contract): a member naming no
+	// volume gets 404; operator_authz_regression_test.go refuses one naming a real volume.
 	memberDenied := []struct{ name, method, path, body string }{
 		{"create volume type", http.MethodPost, "/v3/types", `{"volume_type":{"name":"member-type"}}`},
 		{"manage a volume", http.MethodPost, "/v3/os-volume-manage", `{"volume":{"host":"h1","ref":{"source-name":"x"}}}`},
-		{"manage a snapshot", http.MethodPost, "/v3/os-snapshot-manage", `{"snapshot":{"volume_id":"00000000-0000-0000-0000-000000000000","ref":{"source-name":"x"}}}`},
 		{"list manageable volumes", http.MethodGet, "/v3/manageable_volumes", ""},
 		{"create a QoS spec", http.MethodPost, "/v3/qos-specs", `{"qos_specs":{"name":"member-qos"}}`},
 	}

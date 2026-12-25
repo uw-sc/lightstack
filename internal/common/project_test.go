@@ -13,24 +13,18 @@ import (
 )
 
 // TestQuotaTargetProject_ScopesWithoutTouchingTheDatabase covers every branch that
-// resolves from the request alone — the bare form, the `default` alias, and any
-// non-admin caller. These paths must NOT reach the database: a non-admin naming another
-// project is refused with upstream's 403 before anything is looked up, which is what
-// keeps the endpoint from being used to probe which projects exist (SPEC-020 FR-002a).
-//
-// The remaining branch — an admin naming another project — is a DB lookup through
-// ResolveProjectRef and is covered end-to-end per service by
-// {Nova,Neutron}QuotaTargetMustExist / QuotaTargetResolvesRealProject and cinder's
-// TestQuotaTargetMustExist. Reaching the DB here would make this a DB-gated test for
-// no extra coverage, so it deliberately asserts only the no-DB branches. Every case
-// passes a nil pool, so one that did reach the database would panic on the nil pool it
-// is given rather than pass quietly.
+// resolves from the request alone — the bare form, the `default` alias, and the caller's
+// own id. These paths must NOT reach the database. Who may name another project is the
+// route's rule (SPEC-039), checked before the handler and covered by each service's persona
+// test; naming another project is a lookup through ResolveProjectRef, covered end-to-end per
+// service by {Nova,Neutron}QuotaTargetMustExist / QuotaTargetResolvesRealProject and
+// cinder's TestQuotaTargetMustExist. Every case passes a nil pool, so one that did reach the
+// database would panic on the nil pool it is given rather than pass quietly.
 func TestQuotaTargetProject_ScopesWithoutTouchingTheDatabase(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
 	const caller = "00000000-0000-0000-0000-000000000002"
 	const callerDashFree = "00000000000000000000000000000002"
-	const foreign = "11111111-1111-1111-1111-111111111111"
 
 	cases := []struct {
 		name       string
@@ -51,29 +45,14 @@ func TestQuotaTargetProject_ScopesWithoutTouchingTheDatabase(t *testing.T) {
 			wantWhy: "`default` is Lightstack's alias for the caller's project, not a project named 'default'",
 		},
 		{
-			name: "non-admin naming its own project gets it", param: caller, roles: []string{"member"},
+			name: "naming its own project gets it", param: caller, roles: []string{"member"},
 			wantID:  caller,
-			wantWhy: "an explicit id that is the caller's own project is allowed",
+			wantWhy: "an explicit id that is the caller's own project needs no lookup",
 		},
 		{
-			name: "non-admin naming its own project dash-free gets it", param: callerDashFree, roles: []string{"member"},
+			name: "naming its own project dash-free gets it", param: callerDashFree, roles: []string{"member"},
 			wantID:  caller,
 			wantWhy: "keystone.rgw_compat_tenant_ids puts the dash-free id in token payloads; it is the same project",
-		},
-		{
-			name: "non-admin naming a foreign project is refused", param: foreign, roles: []string{"member"},
-			wantStatus: http.StatusForbidden,
-			wantWhy:    "upstream's quota policies 403 another project's target, before any lookup",
-		},
-		{
-			name: "caller with no roles at all is refused", param: foreign, roles: nil,
-			wantStatus: http.StatusForbidden,
-			wantWhy:    "absent roles must not be treated as admin",
-		},
-		{
-			name: "`admin` must match exactly, not by prefix", param: foreign, roles: []string{"administrator"},
-			wantStatus: http.StatusForbidden,
-			wantWhy:    "a role merely starting with 'admin' does not grant the override",
 		},
 	}
 

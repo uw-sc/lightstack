@@ -58,7 +58,7 @@ func TestPortFDBInThePortsTransaction(t *testing.T) {
 		svc, fdb, network, _ := setup(t)
 		fdb.err = errors.New("insert into vxlan_fdb_entries failed")
 		instance := uuid.NewString()
-		if _, err := svc.AllocatePortForInstance(context.Background(), InstancePort{NetworkID: network, ProjectID: seededProjectID, InstanceID: instance, SecurityGroupIDs: nil, CopyGroupsFrom: "", Admin: false}); err == nil {
+		if _, err := svc.AllocatePortForInstance(context.Background(), InstancePort{NetworkID: network, ProjectID: seededProjectID, InstanceID: instance, SecurityGroupIDs: nil, CopyGroupsFrom: "", MayAttachExternal: false}); err == nil {
 			t.Fatal("a failing row: the port was allocated")
 		}
 		var n int

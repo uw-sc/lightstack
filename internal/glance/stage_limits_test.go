@@ -41,7 +41,7 @@ func TestStageImageStreamsWithinLimit(t *testing.T) {
 		}
 		t.Cleanup(func() { testPool.Exec(context.Background(), "DELETE FROM images WHERE id=$1", id) })
 		reader := &stageReader{remaining: size + extra}
-		req := httptest.NewRequest(http.MethodPut, "/images/"+id+"/stage", reader)
+		req := httptest.NewRequest(http.MethodPut, "/v2/images/"+id+"/stage", reader)
 		for k, v := range hdr(seededProjectID, "member") {
 			req.Header.Set(k, v)
 		}

@@ -10,6 +10,15 @@ import (
 	"github.com/rs/zerolog/log"
 )
 
+// validTargetProject refuses a target_tenant that is neither a project id nor the wildcard '*', as
+// upstream's valid_target_project validator, before any policy (neutron/extensions/rbac.py).
+func validTargetProject(target string) *common.OpenStackError {
+	if target == "*" || uuid.Validate(target) == nil {
+		return nil
+	}
+	return invalidInput("'" + target + "' is not a valid target project ID; expected a UUID or '*'")
+}
+
 // CreateRBACPolicy handles POST /v2.0/rbac-policies. The policy belongs to the project an
 // administrator names, or else to the caller's (SPEC-033 FR-058).
 func (svc *Service) CreateRBACPolicy(c *gin.Context) {
@@ -28,8 +37,17 @@ func (svc *Service) CreateRBACPolicy(c *gin.Context) {
 		common.SendError(c, common.NewBadRequestError("invalid request body"))
 		return
 	}
+	if refusal := validTargetProject(req.RBACPolicy.TargetTenant); refusal != nil {
+		common.SendError(c, refusal)
+		return
+	}
 	projectID, ok := svc.ownerOf(c, req.RBACPolicy.ProjectID, req.RBACPolicy.TenantID)
 	if !ok {
+		return
+	}
+	// Every attribute of the create carries a rule, so all four enter its match rule (§3.1, §3.2).
+	if !svc.authorize(c, targetOf(projectID), ruleCreateRBACObjectType, ruleCreateRBACObjectID,
+		rbacTargetTenantRule("create_rbac_policy", req.RBACPolicy.TargetTenant), rbacActionRule(req.RBACPolicy.Action)) {
 		return
 	}
 
@@ -63,7 +81,7 @@ func (svc *Service) CreateRBACPolicy(c *gin.Context) {
 // project's for an administrator, narrowed by project_id/tenant_id (SPEC-033 FR-057).
 func (svc *Service) ListRBACPolicies(c *gin.Context) {
 	f := &common.SQLFilter{}
-	projectScope(c, f, "project_id", ownedBy("project_id"))
+	projectScope(c, f, "project_id", ruleGetRBACPolicy, ownedBy("project_id"))
 	rows, err := svc.pool.Query(c.Request.Context(), `
 		SELECT id, project_id, object_type, object_id, target_tenant, action
 		FROM rbac_policies`+f.Where()+`
@@ -114,10 +132,13 @@ func (svc *Service) GetRBACPolicy(c *gin.Context) {
 		SELECT project_id, object_type, object_id, target_tenant, action
 		FROM rbac_policies
 		WHERE id = $1 AND `+common.OwnerOrAdmin("project_id", "$2", "$3")+`
-	`, policyID, projectID, isAdmin(c)).Scan(&projectID, &objectType, &objectID, &targetTenant, &action)
+	`, policyID, projectID, globalScope(c)).Scan(&projectID, &objectType, &objectID, &targetTenant, &action)
 
 	if err != nil {
 		common.SendError(c, common.NewNotFoundError("RBAC policy"))
+		return
+	}
+	if !svc.authorize(c, targetOf(projectID)) {
 		return
 	}
 
@@ -136,7 +157,6 @@ func (svc *Service) GetRBACPolicy(c *gin.Context) {
 // UpdateRBACPolicy handles PUT /v2.0/rbac-policies/:id
 func (svc *Service) UpdateRBACPolicy(c *gin.Context) {
 	policyID := c.Param("id")
-	projectID := c.GetString("project_id")
 
 	var req struct {
 		RBACPolicy struct {
@@ -153,6 +173,10 @@ func (svc *Service) UpdateRBACPolicy(c *gin.Context) {
 	u := &common.SQLUpdate{}
 
 	if req.RBACPolicy.TargetTenant != nil {
+		if refusal := validTargetProject(*req.RBACPolicy.TargetTenant); refusal != nil {
+			common.SendError(c, refusal)
+			return
+		}
 		u.Set("target_tenant", *req.RBACPolicy.TargetTenant)
 	}
 
@@ -164,8 +188,11 @@ func (svc *Service) UpdateRBACPolicy(c *gin.Context) {
 	}
 	u.Set("updated_at", time.Now())
 
-	query := "UPDATE rbac_policies SET " + u.Assignments() +
-		" WHERE id = " + u.Arg(policyID) + " AND " + common.OwnerOrAdmin("project_id", u.Arg(projectID), u.Arg(isAdmin(c)))
+	// target_tenant given enters the match rule, on its value (§3.1).
+	if !svc.authorizeResource(c, rbacPolicyKind, policyID, rbacTargetTenantRule("update_rbac_policy", *req.RBACPolicy.TargetTenant)) {
+		return
+	}
+	query := "UPDATE rbac_policies SET " + u.Assignments() + " WHERE id = " + u.Arg(policyID)
 
 	_, err := svc.pool.Exec(c.Request.Context(), query, u.Args()...)
 
@@ -182,12 +209,11 @@ func (svc *Service) UpdateRBACPolicy(c *gin.Context) {
 // DeleteRBACPolicy handles DELETE /v2.0/rbac-policies/:id
 func (svc *Service) DeleteRBACPolicy(c *gin.Context) {
 	policyID := c.Param("id")
-	projectID := c.GetString("project_id")
 
-	result, err := svc.pool.Exec(c.Request.Context(),
-		"DELETE FROM rbac_policies WHERE id = $1 AND "+common.OwnerOrAdmin("project_id", "$2", "$3"),
-		policyID, projectID, isAdmin(c),
-	)
+	if !svc.authorizeResource(c, rbacPolicyKind, policyID) {
+		return
+	}
+	result, err := svc.pool.Exec(c.Request.Context(), "DELETE FROM rbac_policies WHERE id::text = $1", policyID)
 
 	if err != nil {
 		log.Error().Err(err).Str("operation", "delete_rbac_policy").Msg("failed to delete RBAC policy")

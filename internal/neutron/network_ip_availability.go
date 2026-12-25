@@ -1,18 +1,26 @@
 package neutron
 
 import (
+	"errors"
 	"net/http"
 
 	"github.com/cobaltcore-dev/lightstack/internal/common"
+	"github.com/cobaltcore-dev/lightstack/internal/database"
 	"github.com/gin-gonic/gin"
 	"github.com/rs/zerolog/log"
 )
 
-// ListNetworkIPAvailabilities lists IP availability for the caller's project's networks, every
-// project's for an administrator, narrowed by project_id/tenant_id (SPEC-033 FR-057).
+// ListNetworkIPAvailabilities lists IP availability for every project's networks to an administrator
+// or a service, narrowed by project_id/tenant_id (SPEC-033 FR-057), and nothing to anyone else:
+// upstream's plugin reads every network, and get_network_ip_availability, administrator or service,
+// filters them, never refuses (contracts §5).
 func (svc *Service) ListNetworkIPAvailabilities(c *gin.Context) {
+	if !mayRead(c, ruleGetNetworkIPAvailability) {
+		c.JSON(http.StatusOK, gin.H{"network_ip_availabilities": []gin.H{}})
+		return
+	}
 	f := &common.SQLFilter{}
-	projectScope(c, f, "n.project_id", ownedBy("n.project_id"))
+	narrowToProjects(c, f, "n.project_id")
 
 	// Query networks with subnet information
 	rows, err := svc.pool.Query(c.Request.Context(), `
@@ -73,18 +81,24 @@ func (svc *Service) ListNetworkIPAvailabilities(c *gin.Context) {
 // GetNetworkIPAvailability returns IP availability for a specific network
 func (svc *Service) GetNetworkIPAvailability(c *gin.Context) {
 	networkID := c.Param("id")
-	projectID := c.GetString("project_id")
 
-	// Verify network exists and belongs to project, any project's for an administrator (SPEC-033
-	// FR-057); the answer names the network's project.
+	// Any project's network, as upstream's plugin reads it; get_network_ip_availability then hides it
+	// from anyone but an administrator or a service with the bare 404 (contracts §5). The answer names
+	// the network's project.
 	var name, owner string
 	err := svc.pool.QueryRow(c.Request.Context(),
-		"SELECT name, COALESCE(project_id::text, '') FROM networks WHERE id = $1 AND "+common.OwnerOrAdmin("project_id", "$2", "$3"),
-		networkID, projectID, isAdmin(c),
+		"SELECT name, COALESCE(project_id::text, '') FROM networks WHERE id::text = $1", networkID,
 	).Scan(&name, &owner)
-
-	if err != nil {
+	if errors.Is(err, database.ErrNoRows) {
 		common.SendError(c, common.NewNotFoundError("network"))
+		return
+	}
+	if err != nil {
+		log.Error().Err(err).Str("operation", "get_network_ip_availability").Msg("failed to read the network")
+		common.SendError(c, common.NewInternalServerError("failed to get network IP availability"))
+		return
+	}
+	if !svc.authorize(c, targetOf(owner)) {
 		return
 	}
 

@@ -4,9 +4,9 @@ import (
 	"context"
 	"fmt"
 	"net/http"
-	"strings"
 	"testing"
 
+	"github.com/cobaltcore-dev/lightstack/internal/common/policytest"
 	"github.com/cobaltcore-dev/lightstack/pkg/hypervisor"
 	"github.com/gin-gonic/gin"
 )
@@ -47,9 +47,7 @@ func newLifecycleService(t *testing.T) (*Service, *gin.Engine, *hypervisor.VMMan
 		if u := c.GetHeader("X-Test-User"); u != "" {
 			c.Set("user_id", u)
 		}
-		if roles := c.GetHeader("X-Test-Roles"); roles != "" {
-			c.Set("roles", strings.Split(roles, ","))
-		}
+		c.Set("roles", policytest.HeaderRoles(c))
 	})
 	svc.RegisterRoutes(&r.RouterGroup)
 	return svc, r, mgr
@@ -225,7 +223,7 @@ func TestStubModeLifecycleUnchanged(t *testing.T) {
 	r.Use(func(c *gin.Context) {
 		c.Set("project_id", c.GetHeader("X-Test-Project"))
 		c.Set("user_id", c.GetHeader("X-Test-User"))
-		c.Set("roles", strings.Split(c.GetHeader("X-Test-Roles"), ","))
+		c.Set("roles", policytest.HeaderRoles(c))
 	})
 	svc.RegisterRoutes(&r.RouterGroup)
 
@@ -339,16 +337,12 @@ func TestResetStateAcceptsOnlyActiveAndError(t *testing.T) {
 		return code, stored
 	}
 
-	// Accepted, and stored in the canonical uppercase the rest of the product uses.
-	//
-	// Case-insensitively, which is deliberately laxer than upstream's enum: a caller that
-	// sent "ACTIVE" had it stored by the old pass-through, so refusing it now would remove
-	// behaviour rather than add correctness.
+	// Accepted, and stored in the canonical uppercase the rest of the product uses. Only as
+	// upstream's schema spells them (schemas/admin_actions.py reset_state, enum ['active',
+	// 'error']): it is checked before the server is looked up, so "ACTIVE" is the schema's 400.
 	for _, tc := range []struct{ send, want string }{
 		{"active", "ACTIVE"},
 		{"error", "ERROR"},
-		{"ACTIVE", "ACTIVE"},
-		{"Error", "ERROR"},
 	} {
 		code, stored := reset(t, tc.send)
 		if code != http.StatusAccepted {
@@ -360,7 +354,7 @@ func TestResetStateAcceptsOnlyActiveAndError(t *testing.T) {
 	}
 
 	// Refused, and — the half that matters — nothing written.
-	for _, state := range []string{"shutoff", "SHUTOFF", "banana", "'; DROP--", "build", "deleted"} {
+	for _, state := range []string{"ACTIVE", "Error", "shutoff", "SHUTOFF", "banana", "'; DROP--", "build", "deleted"} {
 		before := func() string {
 			var s string
 			_ = testPool.QueryRow(t.Context(), `SELECT status FROM instances WHERE id = $1`, id).Scan(&s)
@@ -374,5 +368,45 @@ func TestResetStateAcceptsOnlyActiveAndError(t *testing.T) {
 			t.Errorf("state=%q was refused but the status changed from %q to %q; a refusal must write nothing",
 				state, before, stored)
 		}
+	}
+}
+
+// An action is recorded once its work has begun, as upstream records it (_record_action_start,
+// compute/api.py) after its checks — schema, policy, lookup, check_instance_state — and before the
+// compute work: a refusal leaves no record, a failure of the work itself does. A reboot of a guest the
+// hypervisor no longer has fails after it began (409); a start of a running guest is refused before
+// (409, upstream's InstanceInvalidState).
+func TestLifecycleActionRecordedOnceItsWorkBegan(t *testing.T) {
+	requireDB(t)
+	_, r, mgr := newLifecycleService(t)
+	records := func(t *testing.T, id string) int {
+		t.Helper()
+		var n int
+		if err := testPool.QueryRow(t.Context(),
+			"SELECT count(*) FROM instance_actions WHERE instance_id = $1", id).Scan(&n); err != nil {
+			t.Fatalf("counting action records: %v", err)
+		}
+		return n
+	}
+
+	running, _ := seedLifecycleInstance(t, mgr, "spec039-record-refused")
+	code, body := doReq(r, http.MethodPost, "/v2.1/servers/"+running+"/action", `{"os-start": null}`, lifecycleHdr())
+	if code != http.StatusConflict {
+		t.Fatalf("os-start of a running guest = %d %s; want 409", code, body)
+	}
+	if n := records(t, running); n != 0 {
+		t.Errorf("os-start refused before its work began: %d action records; want none", n)
+	}
+
+	absent, domainID := seedLifecycleInstance(t, mgr, "spec039-record-failed")
+	if err := mgr.DeleteVM(t.Context(), domainID); err != nil {
+		t.Fatalf("removing the stub guest: %v", err)
+	}
+	code, body = doReq(r, http.MethodPost, "/v2.1/servers/"+absent+"/action", `{"reboot": {"type": "SOFT"}}`, lifecycleHdr())
+	if code != http.StatusConflict {
+		t.Fatalf("reboot of an absent guest = %d %s; want 409", code, body)
+	}
+	if n := records(t, absent); n != 1 {
+		t.Errorf("reboot failed after its work began: %d action records; want 1", n)
 	}
 }

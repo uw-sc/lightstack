@@ -3,7 +3,6 @@ package nova_test
 import (
 	"bytes"
 	"encoding/json"
-	"fmt"
 	"net/http"
 	"strings"
 	"testing"
@@ -11,8 +10,6 @@ import (
 	"github.com/google/uuid"
 	"github.com/gophercloud/gophercloud"
 	"github.com/gophercloud/gophercloud/openstack"
-	"github.com/gophercloud/gophercloud/openstack/identity/v3/projects"
-	"github.com/gophercloud/gophercloud/openstack/identity/v3/users"
 	"github.com/gophercloud/gophercloud/openstack/networking/v2/networks"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -122,7 +119,7 @@ func TestNovaCreateRefusesForeignNetwork_Contract(t *testing.T) {
 	// A private network of the administrator's own project...
 	foreign := createPrivateNetwork(t, adminProvider, "spec025-foreign-net-"+uuid.NewString()[:8])
 	// ...and a caller from another project, holding nothing but the member role there.
-	memberToken := memberOfAFreshProject(t, adminProvider)
+	memberToken := contract.CallerClientsOn(t, contract.NewProject(t), "member").Provider.TokenID
 	requireTokenLacksAdmin(t, memberToken)
 	image := firstImageID(t, memberToken)
 
@@ -174,52 +171,4 @@ func createPrivateNetwork(t *testing.T, provider *gophercloud.ProviderClient, na
 	require.NoError(t, err, "creating the network")
 	t.Cleanup(func() { _ = networks.Delete(client, network.ID).ExtractErr() })
 	return network.ID
-}
-
-// memberOfAFreshProject creates a project and a user holding only the member role on it,
-// both deleted at the end, and returns a token scoped to that project. The names are
-// this run's own, so an interrupted run's leftovers cannot collide with them.
-func memberOfAFreshProject(t *testing.T, adminProvider *gophercloud.ProviderClient) string {
-	t.Helper()
-	member, _ := freshProjectMember(t, adminProvider)
-	return member.TokenID
-}
-
-// freshProjectMember is memberOfAFreshProject returning the member's authenticated
-// provider and the project's id.
-func freshProjectMember(t *testing.T, adminProvider *gophercloud.ProviderClient) (*gophercloud.ProviderClient, string) {
-	t.Helper()
-	identity, err := openstack.NewIdentityV3(adminProvider, gophercloud.EndpointOpts{})
-	require.NoError(t, err)
-	suffix := uuid.NewString()[:8]
-
-	project, err := projects.Create(identity, projects.CreateOpts{
-		Name: "spec025-foreign-" + suffix, DomainID: "default",
-	}).Extract()
-	require.NoError(t, err, "creating the second project")
-	t.Cleanup(func() { _ = projects.Delete(identity, project.ID).ExtractErr() })
-
-	const password = "testpass123"
-	user, err := users.Create(identity, users.CreateOpts{
-		Name: "spec025-member-" + suffix, DomainID: "default", Password: password, Enabled: gophercloud.Enabled,
-	}).Extract()
-	require.NoError(t, err, "creating the member user")
-	t.Cleanup(func() { _ = users.Delete(identity, user.ID).ExtractErr() })
-
-	grantURL := fmt.Sprintf("%s/projects/%s/users/%s/roles/%s",
-		authURL, project.ID, user.ID, resolveRoleIDByName(t, adminProvider, "member"))
-	grantReq, err := http.NewRequest(http.MethodPut, grantURL, nil)
-	require.NoError(t, err)
-	grantReq.Header.Set("X-Auth-Token", adminProvider.TokenID)
-	grantResp, err := http.DefaultClient.Do(grantReq)
-	require.NoError(t, err)
-	_ = grantResp.Body.Close()
-	require.Equal(t, http.StatusNoContent, grantResp.StatusCode, "granting the member role")
-
-	member, err := openstack.AuthenticatedClient(gophercloud.AuthOptions{
-		IdentityEndpoint: authURL, Username: user.Name, Password: password,
-		TenantID: project.ID, DomainName: domainName,
-	})
-	require.NoError(t, err, "authenticating as the member")
-	return member, project.ID
 }

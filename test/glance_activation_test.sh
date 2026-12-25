@@ -10,8 +10,32 @@ GREEN='\033[0;32m'
 NC='\033[0m' # No Color
 
 # Base URLs
-AUTH_URL="${OS_AUTH_URL:-http://localhost:5001/v3}"
+AUTH_URL="${OS_AUTH_URL:-http://localhost:35357/v3}"
 GLANCE_URL="${OS_IMAGE_URL:-http://localhost:9292}"
+
+FAILURES=0
+
+# check NAME CONDITION... : PASS or FAIL for a condition, counting the failures.
+check() {
+  local name=$1; shift
+  if "$@"; then
+    echo -e "${GREEN}PASS${NC}: $name"
+  else
+    echo -e "${RED}FAIL${NC}: $name"
+    FAILURES=$((FAILURES + 1))
+  fi
+}
+
+# status METHOD PATH [CURL-ARGS...] : the HTTP status of an authenticated Glance call.
+status() {
+  local method=$1 path=$2; shift 2
+  curl -s -o /dev/null -w '%{http_code}' -X "$method" -H "X-Auth-Token: $TOKEN" "$@" "$GLANCE_URL/v2$path"
+}
+
+# image_status : the test image's status.
+image_status() {
+  curl -s -H "X-Auth-Token: $TOKEN" "$GLANCE_URL/v2/images/$IMAGE_ID" | jq -r '.status'
+}
 
 echo "=== Glance Image Activation Test ==="
 
@@ -63,60 +87,35 @@ if [ "$IMAGE_ID" = "null" ] || [ -z "$IMAGE_ID" ]; then
 fi
 echo -e "${GREEN}OK${NC}: Image created: $IMAGE_ID"
 
-# Verify initial status is active
-STATUS=$(curl -s -X GET "$GLANCE_URL/v2/images/$IMAGE_ID" \
-  -H "X-Auth-Token: $TOKEN" | jq -r '.status')
-if [ "$STATUS" = "queued" ] || [ "$STATUS" = "active" ]; then
-  echo -e "${GREEN}OK${NC}: Initial status: $STATUS"
-else
-  echo -e "${RED}FAIL${NC}: Unexpected initial status: $STATUS"
-fi
+# Glance deactivates an active image only (domain/__init__.py): upload its data first.
+CODE=$(status PUT "/images/$IMAGE_ID/file" -H "Content-Type: application/octet-stream" \
+  --data-binary "lightstack activation test")
+check "Upload image data (HTTP $CODE)" test "$CODE" = 204
+STATUS=$(image_status)
+check "Active after the upload (got $STATUS)" test "$STATUS" = active
 
 # Test 1: Deactivate image
 echo "Test 1: Deactivate image"
-curl -s -X POST "$GLANCE_URL/v2/images/$IMAGE_ID/actions/deactivate" \
-  -H "X-Auth-Token: $TOKEN" \
-  -w "%{http_code}" | grep -q "204\|200"
-if [ $? -eq 0 ]; then
-  echo -e "${GREEN}PASS${NC}: Deactivate image"
-else
-  echo -e "${RED}FAIL${NC}: Deactivate image"
-fi
-
-# Verify status is deactivated
-STATUS=$(curl -s -X GET "$GLANCE_URL/v2/images/$IMAGE_ID" \
-  -H "X-Auth-Token: $TOKEN" | jq -r '.status')
-if [ "$STATUS" = "deactivated" ]; then
-  echo -e "${GREEN}PASS${NC}: Image status is deactivated"
-else
-  echo -e "${RED}FAIL${NC}: Expected deactivated status, got: $STATUS"
-fi
+CODE=$(status POST "/images/$IMAGE_ID/actions/deactivate")
+check "Deactivate image (HTTP $CODE)" test "$CODE" = 204
+STATUS=$(image_status)
+check "Image status is deactivated (got $STATUS)" test "$STATUS" = deactivated
 
 # Test 2: Reactivate image
 echo "Test 2: Reactivate image"
-curl -s -X POST "$GLANCE_URL/v2/images/$IMAGE_ID/actions/reactivate" \
-  -H "X-Auth-Token: $TOKEN" \
-  -w "%{http_code}" | grep -q "204\|200"
-if [ $? -eq 0 ]; then
-  echo -e "${GREEN}PASS${NC}: Reactivate image"
-else
-  echo -e "${RED}FAIL${NC}: Reactivate image"
-fi
-
-# Verify status is back to active
-STATUS=$(curl -s -X GET "$GLANCE_URL/v2/images/$IMAGE_ID" \
-  -H "X-Auth-Token: $TOKEN" | jq -r '.status')
-if [ "$STATUS" = "active" ] || [ "$STATUS" = "queued" ]; then
-  echo -e "${GREEN}PASS${NC}: Image status is active/queued"
-else
-  echo -e "${RED}FAIL${NC}: Expected active status, got: $STATUS"
-fi
+CODE=$(status POST "/images/$IMAGE_ID/actions/reactivate")
+check "Reactivate image (HTTP $CODE)" test "$CODE" = 204
+STATUS=$(image_status)
+check "Image status is active again (got $STATUS)" test "$STATUS" = active
 
 # Cleanup
 echo "Cleaning up..."
-curl -s -X DELETE "$GLANCE_URL/v2/images/$IMAGE_ID" \
-  -H "X-Auth-Token: $TOKEN" > /dev/null
+status DELETE "/images/$IMAGE_ID" > /dev/null
 echo -e "${GREEN}OK${NC}: Cleanup complete"
 
 echo "=== Test Summary ==="
-echo "All Glance image activation tests completed"
+if [ "$FAILURES" -gt 0 ]; then
+  echo -e "${RED}$FAILURES Glance image activation check(s) failed${NC}"
+  exit 1
+fi
+echo "All Glance image activation tests passed"

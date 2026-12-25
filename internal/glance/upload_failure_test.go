@@ -42,7 +42,7 @@ func TestUploadFailsWhenStateCannotBeRecorded(t *testing.T) {
 			t.Cleanup(func() {
 				testPool.Exec(context.Background(), fmt.Sprintf("DROP TRIGGER %s ON images; DROP FUNCTION %s();", name, name))
 			})
-			code, body := doReqBody(newGlanceTestRouter(t), http.MethodPut, "/images/"+id+"/file", "test image", hdr(seededProjectID, "member"))
+			code, body := doReqBody(newGlanceTestRouter(t), http.MethodPut, "/v2/images/"+id+"/file", "test image", hdr(seededProjectID, "member"))
 			if code < 500 {
 				t.Errorf("failed state write returned %d %s; want 5xx", code, body)
 			}
@@ -106,7 +106,7 @@ func TestUploadFinaliseAfterTheSweepKilledTheImage(t *testing.T) {
 	requireDB(t)
 	svc := newGlanceTestService(t)
 	id := importImage(t, "queued", "raw", "bare")
-	req := httptest.NewRequest(http.MethodPut, "/images/"+id+"/file", &killingReader{t: t, id: id})
+	req := httptest.NewRequest(http.MethodPut, "/v2/images/"+id+"/file", &killingReader{t: t, id: id})
 	req.Header.Set("Content-Type", "application/octet-stream")
 	for k, v := range memberHdr() {
 		req.Header.Set(k, v)
